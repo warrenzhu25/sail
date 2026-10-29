@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
 pub(crate) use message::{DriverMessage, TaskStatus};
-pub use options::{AdaptiveCoalesceOptions, DriverComponents, DriverOptions};
+pub use options::{AdaptiveCoalesceOptions, DriverComponents, DriverOptions, SkewJoinOptions};
 use sail_celeborn::lifecycle::LocalLifecycleManager;
 use sail_common::actor::ActorHandle;
 use sail_object_store::VendedObjectStores;

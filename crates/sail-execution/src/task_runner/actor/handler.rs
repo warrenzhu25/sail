@@ -22,7 +22,7 @@ use crate::id::{
 use crate::stream::error::TaskStreamError;
 use crate::stream::reader::TaskStreamSource;
 use crate::stream::writer::{TaskStreamChannelSink, TaskStreamSink};
-use crate::task::definition::{TaskDefinition, TaskOutputLocator};
+use crate::task::definition::{FileSlice, TaskDefinition, TaskOutputLocator};
 use crate::task::stats::TaskShuffleStats;
 use crate::task_runner::monitor::TaskMonitor;
 use crate::task_runner::preparation::TaskPreparation;
@@ -601,6 +601,7 @@ impl TaskRunnerActor {
     pub(super) fn handle_fetch_storage_stream(
         &mut self,
         key: TaskStreamKey,
+        slice: Option<FileSlice>,
         schema: Arc<Schema>,
         context: Arc<TaskContext>,
         result: oneshot::Sender<ExecutionResult<TaskStreamSource>>,
@@ -614,7 +615,7 @@ impl TaskRunnerActor {
         let output = self
             .extensions
             .storage_streams()
-            .and_then(|streams| streams.fetch_stream(key, schema, &context));
+            .and_then(|streams| streams.fetch_stream(key, slice, schema, &context));
         let _ = result.send(output);
         ActorAction::Continue
     }

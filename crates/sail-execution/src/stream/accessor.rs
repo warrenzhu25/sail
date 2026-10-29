@@ -22,7 +22,7 @@ use crate::stream::writer::{
     TaskStreamWriter,
 };
 use crate::task::definition::{
-    TaskInput, TaskInputKey, TaskInputLocator, TaskOutput, TaskOutputLocator,
+    FileSlice, TaskInput, TaskInputKey, TaskInputLocator, TaskOutput, TaskOutputLocator,
 };
 use crate::task_runner::{TaskRunnerActor, TaskRunnerMessage};
 
@@ -225,12 +225,14 @@ impl TaskStreamAccessor {
     async fn fetch_storage_stream(
         &self,
         key: TaskStreamKey,
+        slice: Option<FileSlice>,
         schema: SchemaRef,
     ) -> Result<TaskStreamSource> {
         let (result, rx) = oneshot::channel();
         self.receive(
             TaskRunnerMessage::FetchStorageStream {
                 key,
+                slice,
                 schema,
                 context: self.context.clone(),
                 result,
@@ -319,13 +321,15 @@ impl TaskStreamReader for MultiChannelTaskStreamReader {
                 }))
                 .await?
             }
-            TaskInputLocator::Storage { keys } => {
+            TaskInputLocator::Storage { keys, slices } => {
                 let keys = keys.get(partition).ok_or_else(|| {
                     DataFusionError::Execution(format!("input partition {partition} not found"))
                 })?;
+                let slice = slices.get(partition).copied().flatten();
                 try_join_all(keys.iter().map(|key| {
                     self.streams.fetch_storage_stream(
                         key.task_stream_key(self.key.job_id, self.input.stage),
+                        slice,
                         self.schema.clone(),
                     )
                 }))
