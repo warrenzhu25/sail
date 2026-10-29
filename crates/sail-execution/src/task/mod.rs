@@ -2,6 +2,7 @@
 
 pub mod definition;
 pub mod scheduling;
+pub mod stats;
 
 #[expect(clippy::allow_attributes)]
 pub mod r#gen {

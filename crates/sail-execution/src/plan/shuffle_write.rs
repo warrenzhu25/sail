@@ -30,6 +30,7 @@ use sail_python_udf::error::PyErrExtractor;
 
 use crate::plan::shuffle_buffer::{Round, ShuffleBuffer};
 use crate::stream::writer::{TaskStreamSink, TaskStreamWriteState, TaskStreamWriter};
+use crate::task::stats::TaskShuffleStats;
 
 /// The partitioning scheme for shuffle output.
 ///
@@ -420,12 +421,13 @@ impl ShuffleWriteExec {
     ) -> Self {
         let partitioning = partitioning.normalize();
         let properties = Arc::new(PlanProperties::new(
-            EquivalenceProperties::new(Arc::new(Schema::empty())),
+            EquivalenceProperties::new(TaskShuffleStats::schema()),
             // The shuffle write plan has the same number of partitions as the input plan.
             // For each partition that are executed, the data is further partitioned according to
             // the shuffle partitioning, resulting in multiple output streams.
             // These output streams are written to locations managed by the worker,
-            // while the return value of `.execute()` is always an empty stream.
+            // while the return value of `.execute()` is a single batch containing
+            // the per-channel shuffle statistics (see [`TaskShuffleStats`]).
             Partitioning::UnknownPartitioning(plan.output_partitioning().partition_count()),
             EmissionType::Final,
             Boundedness::Unbounded {
@@ -527,7 +529,6 @@ impl ExecutionPlan for ShuffleWriteExec {
             num_input_partitions,
             &stream.schema(),
         )?;
-        let empty = RecordBatch::new_empty(self.schema());
         let channels = self.partitioning.partition_count();
         let buffer = ShuffleBuffer::try_new(
             &self.partitioning.payload_schema(&stream.schema()),
@@ -539,11 +540,11 @@ impl ExecutionPlan for ShuffleWriteExec {
         // The rows of unbounded input are written as they arrive.
         let unbounded = self.plan.properties().boundedness.is_unbounded();
         let output = futures::stream::once(async move {
-            shuffle_write(
+            let stats = shuffle_write(
                 writer, stream, partition, channels, router, buffer, unbounded,
             )
             .await?;
-            Ok(empty)
+            stats.to_record_batch()
         });
         Ok(Box::pin(RecordBatchStreamAdapter::new(
             self.schema(),
@@ -560,7 +561,8 @@ async fn shuffle_write(
     mut router: Router,
     mut buffer: ShuffleBuffer,
     unbounded: bool,
-) -> Result<()> {
+) -> Result<TaskShuffleStats> {
+    let mut stats = TaskShuffleStats::new(channels);
     let mut sink = writer.open(partition).await?;
     let result = async {
         let mut rows = vec![];
@@ -570,18 +572,22 @@ async fn shuffle_write(
                 continue;
             }
             let rounds = router.push(batch, &mut rows, &mut buffer, unbounded)?;
-            if !write_rounds(sink.as_mut(), rounds, channels).await? {
+            if !write_rounds(sink.as_mut(), rounds, channels, &mut stats).await? {
                 return Ok::<_, datafusion::error::DataFusionError>(false);
             }
         }
-        write_rounds(sink.as_mut(), buffer.flush()?, channels).await
+        write_rounds(sink.as_mut(), buffer.flush()?, channels, &mut stats).await
     }
     .await;
     match result {
-        Ok(true) => sink.commit().await,
+        Ok(true) => {
+            sink.commit().await?;
+            Ok(stats)
+        }
         Ok(false) => {
             // TODO: model successful early-stop separately from error-triggered aborts
-            sink.abort().await
+            sink.abort().await?;
+            Ok(stats)
         }
         Err(error) => {
             let cause = CommonErrorCause::new::<PyErrExtractor>(&error);
@@ -596,10 +602,13 @@ async fn write_rounds(
     sink: &mut dyn TaskStreamSink,
     rounds: Vec<Round>,
     channels: usize,
+    stats: &mut TaskShuffleStats,
 ) -> Result<bool> {
     for round in rounds {
         let mut batches = vec![None; channels];
         for (channel, batch) in round {
+            stats.channel_bytes[channel] += batch.get_array_memory_size() as u64;
+            stats.channel_records[channel] += batch.num_rows() as u64;
             batches[channel] = Some(batch);
         }
         if sink.write(batches).await? == TaskStreamWriteState::Closed {
@@ -2378,4 +2387,40 @@ mod tests {
 
     mod memory;
     mod probe;
+
+    #[tokio::test]
+    async fn reports_per_channel_shuffle_stats() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)]));
+        let batch = |n: i32| {
+            RecordBatch::try_new(
+                schema.clone(),
+                vec![Arc::new(Int32Array::from((0..n).collect::<Vec<_>>()))],
+            )
+        };
+        let input =
+            MemorySourceConfig::try_new_exec(&[vec![batch(10)?, batch(7)?]], schema.clone(), None)?;
+        let capture = Arc::new(Mutex::new(Capture::default()));
+        let writer = Arc::new(CaptureWriter {
+            capture: Arc::clone(&capture),
+            state: TaskStreamWriteState::Active,
+        });
+        let plan = ShuffleWriteExec::new(input, writer, ShufflePartitioning::RoundRobinRow(3));
+        assert_eq!(plan.schema(), TaskShuffleStats::schema());
+        let context = TaskContext::default().with_session_config(session_config());
+        let batches = collect(plan.execute(0, Arc::new(context))?).await?;
+        assert_eq!(batches.len(), 1);
+        let stats = TaskShuffleStats::try_from_record_batch(&batches[0])?
+            .ok_or_else(|| datafusion::common::DataFusionError::Internal("no stats".into()))?;
+        let written = capture
+            .lock()
+            .await
+            .channels
+            .iter()
+            .map(|batches| batches.iter().map(|b| b.num_rows() as u64).sum::<u64>())
+            .collect::<Vec<_>>();
+        assert_eq!(stats.channel_records, written);
+        assert_eq!(stats.channel_records.iter().sum::<u64>(), 17);
+        assert!(stats.channel_bytes.iter().all(|x| *x > 0));
+        Ok(())
+    }
 }

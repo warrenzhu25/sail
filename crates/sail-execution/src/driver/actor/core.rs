@@ -188,6 +188,7 @@ impl Actor for DriverActor {
                 status,
                 message,
                 cause,
+                shuffle_stats,
                 sequence,
             } => self.handle_update_task(
                 ctx,
@@ -196,6 +197,7 @@ impl Actor for DriverActor {
                     status,
                     message,
                     cause,
+                    shuffle_stats,
                     sequence,
                 },
             ),

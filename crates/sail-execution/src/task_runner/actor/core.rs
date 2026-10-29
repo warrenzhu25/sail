@@ -68,7 +68,8 @@ impl Actor for TaskRunnerActor {
                 status,
                 message,
                 cause,
-            } => self.handle_report_task_status(ctx, key, status, message, cause),
+                shuffle_stats,
+            } => self.handle_report_task_status(ctx, key, status, message, cause, shuffle_stats),
             TaskRunnerMessage::FlushFailedStorageRoutes { reply } => {
                 self.handle_flush_failed_storage_routes(ctx, reply)
             }

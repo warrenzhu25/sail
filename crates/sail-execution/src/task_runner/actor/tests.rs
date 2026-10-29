@@ -740,6 +740,7 @@ fn early_preparation_failure_wakes_pending_reader_immediately_and_skips_running(
             TaskStatus::Running,
             None,
             None,
+            None,
         );
         assert_eq!(direct.sequence()?, seq_before);
         assert!(direct.runner.deferred_running.contains(&key));
@@ -751,6 +752,7 @@ fn early_preparation_failure_wakes_pending_reader_immediately_and_skips_running(
             TaskStatus::Failed,
             Some("prep failed".into()),
             Some(CommonErrorCause::CommitStateUnknown("ambiguous".into())),
+            None,
         );
         // Only the single `Failed` report was forwarded; `Running` was never sent.
         assert_eq!(direct.sequence()?, seq_before + 1);
@@ -804,6 +806,7 @@ fn stop_task_during_preparation_and_before_running_report_allows_clean_retry()
             TaskStatus::Running,
             None,
             None,
+            None,
         );
         assert_eq!(direct.sequence()?, seq_before);
         assert!(!direct.runner.deferred_running.contains(&key0));
@@ -814,6 +817,7 @@ fn stop_task_during_preparation_and_before_running_report_allows_clean_retry()
             key0,
             TaskStatus::Canceled,
             Some("task canceled".into()),
+            None,
             None,
         );
         assert!(futures::poll!(direct_reader.next()).is_pending());
@@ -919,6 +923,7 @@ async fn blocking_task_forwards_running_status_immediately_without_deferral()
         TaskStatus::Running,
         None,
         None,
+        None,
     );
     assert_eq!(direct.sequence()?, seq_before + 1);
     assert!(!direct.runner.deferred_running.contains(&key));
@@ -959,6 +964,7 @@ async fn pre_admission_timeout_on_channel_zero_suppresses_running_and_fails_chan
         TaskStatus::Running,
         None,
         None,
+        None,
     );
     assert_eq!(direct.sequence()?, seq_before);
     assert!(direct.runner.deferred_running.contains(&key));
@@ -988,6 +994,7 @@ async fn pre_admission_timeout_on_channel_zero_suppresses_running_and_fails_chan
         TaskStatus::Failed,
         Some("create stream failed".into()),
         Some(CommonErrorCause::Execution("create stream failed".into())),
+        None,
     );
     assert_eq!(direct.sequence()?, seq_before + 1);
     assert!(!direct.runner.extensions.local_streams.is_task_pending(&key));
@@ -1121,6 +1128,7 @@ async fn job_local_stream_cleanup_and_close_job_clear_pending_and_deferred_runni
             &mut direct.ctx,
             key.clone(),
             TaskStatus::Running,
+            None,
             None,
             None,
         );
@@ -1325,6 +1333,7 @@ fn early_preparation_failure_retains_cause_for_unfetched_channels_after_late_sto
             TaskStatus::Failed,
             Some("prep failed".into()),
             Some(CommonErrorCause::CommitStateUnknown("ambiguous".into())),
+            None,
         );
         let Some(Err(ch0_err)) = ch0.next().await else {
             return Err("channel 0 must wake immediately on TaskStatus::Failed".into());
@@ -1343,6 +1352,7 @@ fn early_preparation_failure_retains_cause_for_unfetched_channels_after_late_sto
             key0,
             TaskStatus::Canceled,
             Some("task canceled".into()),
+            None,
             None,
         );
 
@@ -1368,6 +1378,7 @@ fn early_preparation_failure_retains_cause_for_unfetched_channels_after_late_sto
             TaskStatus::Failed,
             Some("fast prep failure".into()),
             Some(CommonErrorCause::CommitStateUnknown("fast-fail".into())),
+            None,
         );
         direct.runner.handle_stop_task(&mut direct.ctx, key1);
 
@@ -1512,6 +1523,7 @@ async fn handle_report_task_status_bounds_huge_message_and_cause_sent_to_driver(
             TaskStatus::Failed,
             Some(raw_message),
             Some(raw_cause),
+            None,
         );
 
         let request = rx.recv().await.ok_or("missing first task status report")?;
@@ -1577,6 +1589,7 @@ async fn handle_report_task_status_bounds_huge_message_and_cause_sent_to_driver(
                 "\0".repeat(1024 * 1024)
             )),
             Some(raw_aborted),
+            None,
         );
         let request2 = rx.recv().await.ok_or("missing second task status report")?;
         let captured_message2 = request2

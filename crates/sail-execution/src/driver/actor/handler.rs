@@ -32,6 +32,7 @@ use crate::id::{
 use crate::stream::error::TaskStreamError;
 use crate::stream::reader::TaskStreamSource;
 use crate::task::scheduling::{TaskAssignment, TaskAssignmentGetter, TaskStreamAssignment};
+use crate::task::stats::TaskShuffleStats;
 use crate::task_runner::{TaskBatchContext, TaskRunnerMessage};
 use crate::worker::WorkerTaskBatch;
 
@@ -40,6 +41,7 @@ pub(super) struct TaskStatusUpdate {
     pub(super) status: TaskStatus,
     pub(super) message: Option<String>,
     pub(super) cause: Option<CommonErrorCause>,
+    pub(super) shuffle_stats: Option<TaskShuffleStats>,
     pub(super) sequence: Option<u64>,
 }
 
@@ -282,6 +284,7 @@ impl DriverActor {
             status,
             message,
             cause,
+            shuffle_stats,
             sequence,
         } = update;
         if let Some(sequence) = sequence {
@@ -305,6 +308,23 @@ impl DriverActor {
             TaskStatus::Succeeded => {
                 self.job_scheduler
                     .update_task(&key, TaskState::Succeeded, message, cause);
+                if let Some(stats) = shuffle_stats {
+                    self.job_scheduler.update_task_shuffle_stats(&key, stats);
+                    if log::log_enabled!(log::Level::Debug)
+                        && let Some(stats) = self
+                            .job_scheduler
+                            .get_stage_shuffle_stats(key.job_id, key.stage)
+                    {
+                        debug!(
+                            "job {} stage {} shuffle output: {} bytes, {} records, {} channels",
+                            key.job_id,
+                            key.stage,
+                            stats.channel_bytes.iter().sum::<u64>(),
+                            stats.channel_records.iter().sum::<u64>(),
+                            stats.channel_bytes.len(),
+                        );
+                    }
+                }
                 self.unassign_task(ctx, &key);
                 self.refresh_job(ctx, key.job_id);
                 self.run_tasks(ctx);
@@ -397,6 +417,7 @@ impl DriverActor {
                     status: TaskStatus::Failed,
                     message: Some(message),
                     cause: Some(cause),
+                    shuffle_stats: None,
                     sequence: None,
                 })
             }
@@ -485,6 +506,7 @@ impl DriverActor {
                             status: TaskStatus::Failed,
                             message: Some(e.to_string()),
                             cause: Some(CommonErrorCause::new::<PyErrExtractor>(&e)),
+                            shuffle_stats: None,
                             sequence: None,
                         });
                     }
@@ -765,6 +787,7 @@ impl DriverActor {
                         status: TaskStatus::Failed,
                         message: Some("task region not found".into()),
                         cause: None,
+                        shuffle_stats: None,
                         sequence: None,
                     });
                     continue;
@@ -812,6 +835,7 @@ impl DriverActor {
                             status: TaskStatus::Failed,
                             message: Some(message.clone()),
                             cause: Some(cause.clone()),
+                            shuffle_stats: None,
                             sequence: None,
                         });
                     }
@@ -894,6 +918,7 @@ impl DriverActor {
                                     status: TaskStatus::Failed,
                                     message: Some(error.to_string()),
                                     cause: Some(CommonErrorCause::new::<PyErrExtractor>(&error)),
+                                    shuffle_stats: None,
                                     sequence: None,
                                 })
                                 .await;
@@ -1078,6 +1103,7 @@ mod tests {
                     status,
                     message: None,
                     cause: None,
+                    shuffle_stats: None,
                     sequence: Some(seq),
                 },
             );
@@ -1393,6 +1419,7 @@ mod tests {
                     status: statuses[i % statuses.len()],
                     message: None,
                     cause: None,
+                    shuffle_stats: None,
                     sequence: None,
                 },
             );
@@ -1418,6 +1445,7 @@ mod tests {
                     status: statuses[i % statuses.len()],
                     message: None,
                     cause: None,
+                    shuffle_stats: None,
                     sequence: None,
                 },
             );
@@ -1439,6 +1467,7 @@ mod tests {
                     status: statuses[i % statuses.len()],
                     message: None,
                     cause: None,
+                    shuffle_stats: None,
                     sequence: None,
                 },
             );

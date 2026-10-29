@@ -16,6 +16,7 @@ use crate::id::{JobId, TaskAttempt, TaskKey, TaskStreamKey, TaskStreamKeySet, Wo
 use crate::stream::reader::TaskStreamSource;
 use crate::stream::writer::{TaskStreamChannelSink, TaskStreamSink};
 use crate::task::definition::TaskDefinition;
+use crate::task::stats::TaskShuffleStats;
 use crate::worker::WorkerLocation;
 use crate::worker::r#gen::JobSession;
 
@@ -49,6 +50,8 @@ pub enum TaskRunnerMessage {
         status: TaskStatus,
         message: Option<String>,
         cause: Option<CommonErrorCause>,
+        /// The shuffle output statistics reported for a succeeded task.
+        shuffle_stats: Option<TaskShuffleStats>,
     },
     /// Flushes any pending or in-flight worker `NotIssued` storage-route failure
     /// reports to the driver (bounded by `min(2s, task_stream_creation_timeout / 2)`)
@@ -198,6 +201,7 @@ impl SpanAssociation for TaskRunnerMessage {
                 status,
                 message,
                 cause,
+                shuffle_stats: _,
             } => {
                 properties.push((SpanAttribute::EXECUTION_JOB_ID, job_id.to_string()));
                 properties.push((SpanAttribute::EXECUTION_STAGE, stage.to_string()));
