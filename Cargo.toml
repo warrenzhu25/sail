@@ -96,6 +96,7 @@ aws-smithy-async = "1.2.14"
 clap = { version = "4.6.1", features = ["derive"] }
 num_enum = "0.7.6"
 num-traits = "0.2.19"
+libc = "0.2.189"
 log = "0.4.31"
 env_logger = "0.11.10"
 fastrace = { version = "0.7.18", features = ["enable"] }
@@ -150,7 +151,6 @@ bitflags = "2.12.1"
 libloading = "0.9.0"
 thrift = { version = "0.25.0", default-features = false }
 insta = { version = "1.49.0", features = ["glob", "filters"] }
-libc = "0.2.189"
 
 ######
 # The versions of the following dependencies are managed manually.
