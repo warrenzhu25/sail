@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+mod adaptive;
 mod core;
 mod options;
 mod state;
