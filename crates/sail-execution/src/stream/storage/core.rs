@@ -3,12 +3,14 @@
 use std::io::Cursor;
 use std::sync::Arc;
 
+use bytes::Bytes;
 use datafusion::arrow::array::RecordBatch;
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::arrow::error::ArrowError;
 use datafusion::arrow::ipc::reader::StreamReader;
 use datafusion::arrow::ipc::writer::{IpcWriteOptions, StreamWriter};
 use datafusion::common::{DataFusionError, Result};
+use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion::execution::TaskContext;
 use futures::{StreamExt, TryStreamExt};
 use object_store::path::Path;
@@ -21,6 +23,9 @@ use crate::shuffle::ShuffleCompression;
 use crate::stream::error::TaskStreamError;
 use crate::stream::reader::TaskStreamSource;
 use crate::stream::writer::{TaskStreamChannelSink, TaskStreamWriteState};
+
+const STORAGE_FRAME_MAGIC: &[u8; 8] = b"SAILSHF1";
+const STORAGE_FRAME_HEADER_LEN: usize = STORAGE_FRAME_MAGIC.len() + std::mem::size_of::<u32>();
 
 /// Object-storage implementation for a blocking shuffle stream. Every task attempt owns a
 /// directory, allowing retries to be selected by the task scheduler without overwriting an
@@ -65,13 +70,16 @@ impl StorageStreamManager {
             .compression
             .ipc_write_options()
             .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let reservation =
+            MemoryConsumer::new("StorageStreamSink").register(context.memory_pool());
         Ok(Box::new(StorageStreamSink::new(
             store,
             prefix,
             schema,
             options,
             self.max_file_size,
-        )?))
+            reservation,
+        )))
     }
 
     pub(crate) fn fetch_stream(
@@ -124,7 +132,8 @@ impl StorageStreamManager {
                                 .bytes()
                                 .await
                                 .map_err(|e| TaskStreamError::External(Arc::new(e)))?;
-                            let reader = StreamReader::try_new(Cursor::new(bytes), None)
+                            let payload = decode_storage_frame(bytes, &location)?;
+                            let reader = StreamReader::try_new(Cursor::new(payload), None)
                                 .map_err(|e| TaskStreamError::External(Arc::new(e)))?;
                             state.reader = Some(Box::new(reader));
                         }
@@ -217,6 +226,7 @@ struct StorageStreamSink {
     writer: Option<StreamWriter<Vec<u8>>>,
     file_index: usize,
     has_batches: bool,
+    reservation: MemoryReservation,
 }
 
 impl StorageStreamSink {
@@ -226,59 +236,98 @@ impl StorageStreamSink {
         schema: SchemaRef,
         options: IpcWriteOptions,
         max_file_size: usize,
-    ) -> Result<Self> {
-        let writer =
-            StreamWriter::try_new_with_options(Vec::new(), schema.as_ref(), options.clone())
-                .map_err(|e| DataFusionError::External(Box::new(e)))?;
-        Ok(Self {
+        reservation: MemoryReservation,
+    ) -> Self {
+        Self {
             store,
             prefix,
             schema,
             options,
             max_file_size,
-            writer: Some(writer),
+            writer: None,
             file_index: 0,
             has_batches: false,
-        })
+            reservation,
+        }
     }
 
     fn new_writer(&self) -> Result<StreamWriter<Vec<u8>>> {
-        StreamWriter::try_new_with_options(Vec::new(), self.schema.as_ref(), self.options.clone())
+        let mut buffer = Vec::new();
+        buffer.extend_from_slice(&[0u8; STORAGE_FRAME_HEADER_LEN]);
+        StreamWriter::try_new_with_options(buffer, self.schema.as_ref(), self.options.clone())
             .map_err(|e| DataFusionError::External(Box::new(e)))
+    }
+
+    fn update_reservation(&mut self, buffer_size: usize) -> Result<()> {
+        let reserved = self.reservation.size();
+        if buffer_size > reserved {
+            if let Err(error) = self.reservation.try_grow(buffer_size - reserved) {
+                self.writer = None;
+                self.has_batches = false;
+                self.reservation.free();
+                return Err(error);
+            }
+        } else if buffer_size < reserved {
+            self.reservation.shrink(reserved - buffer_size);
+        }
+        Ok(())
     }
 
     async fn flush_file(&mut self) -> Result<()> {
         if !self.has_batches {
+            self.writer = None;
+            self.reservation.free();
             return Ok(());
         }
         let mut writer = self.writer.take().ok_or_else(|| {
             DataFusionError::Internal("storage shuffle writer is not present".to_string())
         })?;
-        writer
+        self.has_batches = false;
+        let finish_result = writer
             .finish()
-            .map_err(|e| DataFusionError::External(Box::new(e)))?;
-        let bytes = writer
-            .into_inner()
-            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            .map_err(|e| DataFusionError::External(Box::new(e)));
+        if let Err(error) = finish_result {
+            self.reservation.free();
+            return Err(error);
+        }
+        let mut bytes = match writer.into_inner() {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                self.reservation.free();
+                return Err(DataFusionError::External(Box::new(error)));
+            }
+        };
+        finalize_storage_frame(&mut bytes)?;
         let path = self
             .prefix
             .clone()
             .join(format!("part-{:020}.arrow", self.file_index));
-        self.store
+        let put_result = self
+            .store
             .put(&path, PutPayload::from(bytes))
             .await
-            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            .map_err(|e| DataFusionError::External(Box::new(e)));
+        self.reservation.free();
+        put_result?;
         self.file_index += 1;
-        self.has_batches = false;
-        self.writer = Some(self.new_writer()?);
         Ok(())
+    }
+}
+
+impl Drop for StorageStreamSink {
+    fn drop(&mut self) {
+        self.writer = None;
+        self.reservation.free();
     }
 }
 
 #[tonic::async_trait]
 impl TaskStreamChannelSink for StorageStreamSink {
     async fn write(&mut self, batch: RecordBatch) -> Result<TaskStreamWriteState> {
-        let result = (|| -> Result<bool> {
+        if self.writer.is_none() {
+            self.writer = Some(self.new_writer()?);
+        }
+        let buffer_size = {
             let writer = self.writer.as_mut().ok_or_else(|| {
                 DataFusionError::Internal("storage shuffle writer is not present".to_string())
             })?;
@@ -286,9 +335,10 @@ impl TaskStreamChannelSink for StorageStreamSink {
                 .write(&batch)
                 .map_err(|e| DataFusionError::External(Box::new(e)))?;
             self.has_batches = true;
-            Ok(writer.get_ref().len() >= self.max_file_size)
-        })();
-        if result? {
+            writer.get_ref().len()
+        };
+        self.update_reservation(buffer_size)?;
+        if buffer_size >= self.max_file_size {
             self.flush_file().await?;
         }
         Ok(TaskStreamWriteState::Active)
@@ -298,7 +348,10 @@ impl TaskStreamChannelSink for StorageStreamSink {
         self.flush_file().await
     }
 
-    async fn abort(self: Box<Self>) -> Result<()> {
+    async fn abort(mut self: Box<Self>) -> Result<()> {
+        self.writer = None;
+        self.has_batches = false;
+        self.reservation.free();
         let locations = self
             .store
             .list(Some(&self.prefix))
@@ -311,6 +364,51 @@ impl TaskStreamChannelSink for StorageStreamSink {
             .map_err(|e| DataFusionError::External(Box::new(e)))?;
         Ok(())
     }
+}
+
+fn finalize_storage_frame(bytes: &mut [u8]) -> Result<()> {
+    if bytes.len() < STORAGE_FRAME_HEADER_LEN {
+        return Err(DataFusionError::Internal(format!(
+            "storage shuffle frame buffer too small: {} bytes",
+            bytes.len()
+        )));
+    }
+    let checksum = crc32fast::hash(&bytes[STORAGE_FRAME_HEADER_LEN..]);
+    bytes[..STORAGE_FRAME_MAGIC.len()].copy_from_slice(STORAGE_FRAME_MAGIC);
+    bytes[STORAGE_FRAME_MAGIC.len()..STORAGE_FRAME_HEADER_LEN]
+        .copy_from_slice(&checksum.to_le_bytes());
+    Ok(())
+}
+
+fn decode_storage_frame(bytes: Bytes, location: &Path) -> std::result::Result<Bytes, TaskStreamError> {
+    if !bytes.starts_with(STORAGE_FRAME_MAGIC) {
+        return Ok(bytes);
+    }
+    if bytes.len() < STORAGE_FRAME_HEADER_LEN {
+        return Err(TaskStreamError::External(Arc::new(
+            DataFusionError::IoError(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "storage shuffle checksum mismatch: truncated frame header ({} bytes) for {location}",
+                    bytes.len()
+                ),
+            )),
+        )));
+    }
+    let expected = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+    let payload = bytes.slice(STORAGE_FRAME_HEADER_LEN..);
+    let actual = crc32fast::hash(&payload);
+    if actual != expected {
+        return Err(TaskStreamError::External(Arc::new(
+            DataFusionError::IoError(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "storage shuffle checksum mismatch for {location}: expected {expected:08x}, actual {actual:08x}"
+                ),
+            )),
+        )));
+    }
+    Ok(payload)
 }
 
 fn stream_prefix(url: &Url, key: &TaskStreamKey, session_id: &str) -> ExecutionResult<Path> {
@@ -341,7 +439,55 @@ fn shuffle_prefix(
 #[expect(clippy::unwrap_used)]
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
+    use datafusion::arrow::array::Int32Array;
+    use datafusion::arrow::datatypes::{DataType, Field, Schema};
+    use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+    use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+    use datafusion::prelude::SessionConfig;
+    use object_store::memory::InMemory;
+    use sail_common_datafusion::error::CommonErrorCause;
+
     use super::*;
+
+    fn test_schema() -> SchemaRef {
+        Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)]))
+    }
+
+    fn test_batch(values: Vec<i32>) -> RecordBatch {
+        let schema = test_schema();
+        RecordBatch::try_new(schema, vec![Arc::new(Int32Array::from(values))]).unwrap()
+    }
+
+    fn test_key(channel: usize) -> TaskStreamKey {
+        TaskStreamKey {
+            job_id: JobId::from(1),
+            stage: 2,
+            partition: 3,
+            attempt: 4,
+            channel,
+        }
+    }
+
+    fn test_context(store: Arc<InMemory>, pool: Arc<dyn MemoryPool>) -> TaskContext {
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_pool(pool)
+            .build_arc()
+            .unwrap();
+        let url = Url::parse("memory:///").unwrap();
+        runtime.register_object_store(&url, store);
+        TaskContext::new(
+            None,
+            "session-1".to_string(),
+            SessionConfig::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            runtime,
+        )
+    }
 
     #[test]
     fn shuffle_prefix_decodes_url_path() {
@@ -355,13 +501,7 @@ mod tests {
     #[test]
     fn stream_prefix_includes_channel() {
         let url = Url::parse("memory:///shuffle").unwrap();
-        let key = TaskStreamKey {
-            job_id: JobId::from(1),
-            stage: 2,
-            partition: 3,
-            attempt: 4,
-            channel: 5,
-        };
+        let key = test_key(5);
         let prefix = stream_prefix(&url, &key, "session-1").unwrap();
         assert_eq!(
             prefix,
@@ -373,13 +513,7 @@ mod tests {
     fn missing_storage_path_is_invalid() {
         let manager =
             StorageStreamManager::new(None, "session-1".to_string(), 1, ShuffleCompression::None);
-        let key = TaskStreamKey {
-            job_id: JobId::from(1),
-            stage: 2,
-            partition: 3,
-            attempt: 4,
-            channel: 5,
-        };
+        let key = test_key(5);
         let error = manager
             .store_and_prefix(&key, &TaskContext::default())
             .unwrap_err();
@@ -387,5 +521,280 @@ mod tests {
             error.to_string(),
             "invalid argument: missing shuffle storage path"
         );
+    }
+
+    #[tokio::test]
+    async fn round_trip_with_checksum_uncompressed_and_compressed() {
+        for compression in [
+            ShuffleCompression::None,
+            ShuffleCompression::Lz4,
+            ShuffleCompression::Zstd,
+        ] {
+            let store = Arc::new(InMemory::new());
+            let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1024 * 1024));
+            let context = test_context(Arc::clone(&store), Arc::clone(&pool));
+            let manager = StorageStreamManager::new(
+                Some("memory:///shuffle".to_string()),
+                "session-1".to_string(),
+                1024 * 1024,
+                compression,
+            );
+            let key = test_key(0);
+            let schema = test_schema();
+            let expected = vec![
+                test_batch((0..128).collect()),
+                test_batch((128..256).collect()),
+            ];
+
+            let mut sink = manager
+                .create_stream(key.clone(), Arc::clone(&schema), &context)
+                .unwrap();
+            for batch in &expected {
+                sink.write(batch.clone()).await.unwrap();
+            }
+            sink.commit().await.unwrap();
+            assert_eq!(pool.reserved(), 0);
+
+            // Stored object starts with the integrity frame magic header.
+            let (_, prefix) = manager.store_and_prefix(&key, &context).unwrap();
+            let file_path = prefix.join("part-00000000000000000000.arrow");
+            let stored = store.get(&file_path).await.unwrap().bytes().await.unwrap();
+            assert!(stored.starts_with(STORAGE_FRAME_MAGIC));
+
+            let actual = manager
+                .fetch_stream(key, schema, &context)
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn corrupted_shuffle_file_triggers_checksum_mismatch() {
+        let store = Arc::new(InMemory::new());
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1024 * 1024));
+        let context = test_context(Arc::clone(&store), Arc::clone(&pool));
+        let manager = StorageStreamManager::new(
+            Some("memory:///shuffle".to_string()),
+            "session-1".to_string(),
+            1024 * 1024,
+            ShuffleCompression::None,
+        );
+        let key = test_key(1);
+        let schema = test_schema();
+
+        let mut sink = manager
+            .create_stream(key.clone(), Arc::clone(&schema), &context)
+            .unwrap();
+        sink.write(test_batch(vec![300, 301, 302, 303]))
+            .await
+            .unwrap();
+        sink.commit().await.unwrap();
+
+        // Flip a bit in a data value (300 -> 301) so Arrow IPC would otherwise decode silently.
+        let (_, prefix) = manager.store_and_prefix(&key, &context).unwrap();
+        let file_path = prefix.join("part-00000000000000000000.arrow");
+        let mut bytes = store
+            .get(&file_path)
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap()
+            .to_vec();
+        let needle = 300i32.to_le_bytes();
+        let payload = &bytes[STORAGE_FRAME_HEADER_LEN..];
+        let offset = payload
+            .windows(needle.len())
+            .position(|w| w == needle)
+            .unwrap();
+        bytes[STORAGE_FRAME_HEADER_LEN + offset] ^= 0x01;
+        store.put(&file_path, PutPayload::from(bytes)).await.unwrap();
+
+        let error = manager
+            .fetch_stream(key, schema, &context)
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("storage shuffle checksum mismatch"),
+            "unexpected error: {error}"
+        );
+        assert!(CommonErrorCause::from(error).is_retryable());
+    }
+
+    #[tokio::test]
+    async fn truncated_framed_header_triggers_checksum_error() {
+        let store = Arc::new(InMemory::new());
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1024 * 1024));
+        let context = test_context(Arc::clone(&store), Arc::clone(&pool));
+        let manager = StorageStreamManager::new(
+            Some("memory:///shuffle".to_string()),
+            "session-1".to_string(),
+            1024 * 1024,
+            ShuffleCompression::None,
+        );
+        let key = test_key(2);
+        let schema = test_schema();
+        let (_, prefix) = manager.store_and_prefix(&key, &context).unwrap();
+        let file_path = prefix.join("part-00000000000000000000.arrow");
+        store
+            .put(&file_path, PutPayload::from_static(b"SAILSHF1\x01\x02"))
+            .await
+            .unwrap();
+
+        let error = manager
+            .fetch_stream(key, schema, &context)
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("storage shuffle checksum mismatch"),
+            "unexpected error: {error}"
+        );
+        assert!(CommonErrorCause::from(error).is_retryable());
+    }
+
+    #[tokio::test]
+    async fn legacy_unframed_ipc_file_is_readable() {
+        let store = Arc::new(InMemory::new());
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1024 * 1024));
+        let context = test_context(Arc::clone(&store), Arc::clone(&pool));
+        let manager = StorageStreamManager::new(
+            Some("memory:///shuffle".to_string()),
+            "session-1".to_string(),
+            1024 * 1024,
+            ShuffleCompression::None,
+        );
+        let key = test_key(3);
+        let schema = test_schema();
+        let batch = test_batch(vec![10, 20, 30]);
+
+        let mut writer = StreamWriter::try_new(Vec::new(), schema.as_ref()).unwrap();
+        writer.write(&batch).unwrap();
+        writer.finish().unwrap();
+        let raw_ipc = writer.into_inner().unwrap();
+
+        let (_, prefix) = manager.store_and_prefix(&key, &context).unwrap();
+        let file_path = prefix.join("part-00000000000000000000.arrow");
+        store
+            .put(&file_path, PutPayload::from(raw_ipc))
+            .await
+            .unwrap();
+
+        let actual = manager
+            .fetch_stream(key, schema, &context)
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(actual, vec![batch]);
+    }
+
+    #[tokio::test]
+    async fn multiple_framed_files_are_read_in_order() {
+        let store = Arc::new(InMemory::new());
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1024 * 1024));
+        let context = test_context(Arc::clone(&store), Arc::clone(&pool));
+        // max_file_size = 1 forces each batch into its own framed file.
+        let manager = StorageStreamManager::new(
+            Some("memory:///shuffle".to_string()),
+            "session-1".to_string(),
+            1,
+            ShuffleCompression::None,
+        );
+        let key = test_key(4);
+        let schema = test_schema();
+        let batches = vec![
+            test_batch(vec![1]),
+            test_batch(vec![2]),
+            test_batch(vec![3]),
+            test_batch(vec![4]),
+        ];
+
+        let mut sink = manager
+            .create_stream(key.clone(), Arc::clone(&schema), &context)
+            .unwrap();
+        for batch in &batches {
+            sink.write(batch.clone()).await.unwrap();
+        }
+        sink.commit().await.unwrap();
+
+        let actual = manager
+            .fetch_stream(key, schema, &context)
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(actual, batches);
+    }
+
+    #[tokio::test]
+    async fn memory_pool_reservation_tracks_buffer_and_enforces_limit() {
+        let store = Arc::new(InMemory::new());
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1024 * 1024));
+        let context = test_context(Arc::clone(&store), Arc::clone(&pool));
+        let schema = test_schema();
+        let batch = test_batch((0..256).collect());
+
+        // Measure the buffered size of a single batch so max_file_size triggers on the 2nd batch.
+        let probe_manager = StorageStreamManager::new(
+            Some("memory:///shuffle".to_string()),
+            "session-1".to_string(),
+            1024 * 1024,
+            ShuffleCompression::None,
+        );
+        let mut probe_sink = probe_manager
+            .create_stream(test_key(10), Arc::clone(&schema), &context)
+            .unwrap();
+        assert_eq!(pool.reserved(), 0);
+        probe_sink.write(batch.clone()).await.unwrap();
+        let one_batch_reserved = pool.reserved();
+        assert!(one_batch_reserved > 0);
+        // Dropping the sink without commit frees the reservation.
+        drop(probe_sink);
+        assert_eq!(pool.reserved(), 0);
+
+        let manager = StorageStreamManager::new(
+            Some("memory:///shuffle".to_string()),
+            "session-1".to_string(),
+            one_batch_reserved + 1,
+            ShuffleCompression::None,
+        );
+        let mut sink = manager
+            .create_stream(test_key(11), Arc::clone(&schema), &context)
+            .unwrap();
+        assert_eq!(pool.reserved(), 0);
+
+        // First write buffers without flushing.
+        sink.write(batch.clone()).await.unwrap();
+        assert_eq!(pool.reserved(), one_batch_reserved);
+
+        // Second write exceeds max_file_size and flushes to ObjectStore, releasing memory.
+        sink.write(batch.clone()).await.unwrap();
+        assert_eq!(pool.reserved(), 0);
+
+        // Third write buffers again, then commit flushes and releases memory.
+        sink.write(batch.clone()).await.unwrap();
+        assert!(pool.reserved() > 0);
+        sink.commit().await.unwrap();
+        assert_eq!(pool.reserved(), 0);
+
+        // Under a tiny GreedyMemoryPool, writing fails cleanly with ResourcesExhausted.
+        let tiny_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64));
+        let tiny_context = test_context(Arc::clone(&store), Arc::clone(&tiny_pool));
+        let mut tiny_sink = manager
+            .create_stream(test_key(12), schema, &tiny_context)
+            .unwrap();
+        let error = tiny_sink.write(batch).await.unwrap_err();
+        assert!(
+            matches!(error, DataFusionError::ResourcesExhausted(_)),
+            "expected ResourcesExhausted, got: {error:?}"
+        );
+        assert_eq!(tiny_pool.reserved(), 0);
     }
 }
