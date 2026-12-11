@@ -1,3 +1,5 @@
+> **在线阅读**：[单页完整版 Markdown（浏览器直接预览）](sail-study-guide-full.md) · [Kindle EPUB 下载（2:1 等宽字体）](sail-study-guide-zh-CN.epub)
+
 > **零门槛先修**：如果直接读源码较吃力，建议先浏览 [原理与架构设计博客系列（通俗入门版）](../blog-zh-CN/README.md)。
 
 # LakeSail（`sail`）原理与核心源码深度导读
