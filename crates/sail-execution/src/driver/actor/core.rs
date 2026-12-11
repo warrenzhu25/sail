@@ -63,6 +63,7 @@ impl Actor for DriverActor {
             vended_object_stores,
             activated: false,
             task_sequences: HashMap::new(),
+            dynamic_filters: Default::default(),
             shutdown_notifier: None,
         }
     }
@@ -223,6 +224,11 @@ impl Actor for DriverActor {
             DriverMessage::CelebornGetLifecycleManager { result } => {
                 self.handle_celeborn_get_lifecycle_manager(result)
             }
+            DriverMessage::ReportDynamicFilterUpdate {
+                key,
+                filter_id,
+                payload,
+            } => self.handle_report_dynamic_filter_update(ctx, key, filter_id, payload),
             DriverMessage::Shutdown { result } => self.handle_shutdown(ctx, result),
         }
     }

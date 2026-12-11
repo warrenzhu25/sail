@@ -12,7 +12,7 @@ use crate::driver::job_scheduler::topology::JobTopology;
 use crate::driver::output::{JobOutputManager, JobOutputOutcome};
 use crate::error::{ExecutionError, ExecutionResult};
 use crate::job_graph::JobGraph;
-use crate::job_runner::constrain_job_context;
+use crate::job_runner::constrain_job_context_with_dynamic_filter;
 use crate::task::definition::FileSlice;
 use crate::task::stats::TaskShuffleStats;
 use crate::worker::r#gen::JobSession;
@@ -88,10 +88,20 @@ impl JobState {
 }
 
 impl JobDescriptor {
+    #[cfg(test)]
     pub fn try_new(
         graph: JobGraph,
         state: JobState,
         context: Arc<TaskContext>,
+    ) -> ExecutionResult<Self> {
+        Self::try_new_with_options(graph, state, context, false)
+    }
+
+    pub fn try_new_with_options(
+        graph: JobGraph,
+        state: JobState,
+        context: Arc<TaskContext>,
+        allow_join_dynamic_filter_pushdown: bool,
     ) -> ExecutionResult<Self> {
         let stages = graph
             .stages()
@@ -107,7 +117,8 @@ impl JobDescriptor {
         let topology = JobTopology::try_new(&graph)?;
         let regions = TaskRegionDescriptor::new_regions(&topology);
         let range_shuffles = vec![RangeShuffleState::Sampling; graph.range_shuffles().len()];
-        let context = constrain_job_context(context);
+        let context =
+            constrain_job_context_with_dynamic_filter(context, allow_join_dynamic_filter_pushdown);
         let session = Arc::new(JobSession::capture(context.session_config().options())?);
         Ok(Self {
             context,

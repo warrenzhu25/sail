@@ -16,6 +16,7 @@ pub use options::{TaskRunnerComponents, TaskRunnerExtensions, TaskRunnerPlacemen
 use sail_common::runtime::RuntimeHandle;
 use tokio::sync::oneshot;
 
+use crate::dynamic_filter::DynamicFilterRegistry;
 use crate::id::{JobId, TaskKey};
 use crate::task_runner::registry::TaskRegistry;
 use crate::worker::WorkerStorageState;
@@ -30,6 +31,8 @@ pub struct TaskRunnerActor {
     tasks: TaskRegistry,
     /// The task context of each job that runs on this worker, built from the driver session.
     job_contexts: HashMap<JobId, Arc<TaskContext>>,
+    /// Per-job registry of consumer dynamic filters and cached remote updates.
+    dynamic_filters: Arc<DynamicFilterRegistry>,
     /// Isolated storage state on a worker for its single bound driver session.
     storage_session: Option<WorkerStorageState>,
     extensions: TaskRunnerExtensions,

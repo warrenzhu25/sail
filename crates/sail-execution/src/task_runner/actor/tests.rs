@@ -1481,6 +1481,16 @@ async fn handle_report_task_status_bounds_huge_message_and_cause_sent_to_driver(
         ) -> Result<Response<ReportFailedStorageRoutesResponse>, Status> {
             Ok(Response::new(ReportFailedStorageRoutesResponse {}))
         }
+
+        async fn report_dynamic_filter_update(
+            &self,
+            _request: Request<crate::driver::r#gen::ReportDynamicFilterUpdateRequest>,
+        ) -> Result<Response<crate::driver::r#gen::ReportDynamicFilterUpdateResponse>, Status>
+        {
+            Ok(Response::new(
+                crate::driver::r#gen::ReportDynamicFilterUpdateResponse {},
+            ))
+        }
     }
 
     with_timeout(async {

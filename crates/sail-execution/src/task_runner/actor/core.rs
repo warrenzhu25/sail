@@ -36,6 +36,7 @@ impl Actor for TaskRunnerActor {
             deferred_running: Default::default(),
             tasks: Default::default(),
             job_contexts: Default::default(),
+            dynamic_filters: Default::default(),
             storage_session,
             extensions,
             placement,
@@ -141,6 +142,16 @@ impl Actor for TaskRunnerActor {
                 self.handle_clean_up_celeborn_streams(ctx, job_id, stage)
             }
             TaskRunnerMessage::CloseJob { job_id } => self.handle_close_job(job_id),
+            TaskRunnerMessage::ReportDynamicFilterUpdate {
+                key,
+                filter_id,
+                payload,
+            } => self.handle_report_dynamic_filter_update(ctx, key, filter_id, payload),
+            TaskRunnerMessage::PushDynamicFilterUpdate {
+                job_id,
+                filter_id,
+                payload,
+            } => self.handle_push_dynamic_filter_update(job_id, filter_id, payload),
             TaskRunnerMessage::Shutdown => self.handle_shutdown(),
         }
     }

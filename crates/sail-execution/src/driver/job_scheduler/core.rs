@@ -55,6 +55,14 @@ use crate::task::stats::TaskShuffleStats;
 use crate::worker::r#gen::JobSession;
 
 impl JobScheduler {
+    pub fn get_job_graph(&self, job_id: JobId) -> Option<&JobGraph> {
+        self.jobs.get(&job_id).map(|job| &job.graph)
+    }
+
+    pub fn get_job_context(&self, job_id: JobId) -> Option<Arc<TaskContext>> {
+        self.jobs.get(&job_id).map(|job| Arc::clone(&job.context))
+    }
+
     fn next_job_id(&mut self) -> ExecutionResult<JobId> {
         self.job_id_generator.generate()
     }
@@ -94,7 +102,12 @@ impl JobScheduler {
             self.shutdown.clone(),
             access_cleanups.clone(),
         );
-        let mut descriptor = JobDescriptor::try_new(graph, JobState::Running { output }, context)?;
+        let mut descriptor = JobDescriptor::try_new_with_options(
+            graph,
+            JobState::Running { output },
+            context,
+            self.options.enable_distributed_dynamic_filter_pushdown,
+        )?;
         descriptor.abort_cleanups = abort_cleanups;
         descriptor.access_cleanups = access_cleanups;
         cleanup_guard.defuse();

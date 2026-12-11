@@ -72,6 +72,25 @@ message ReportMetricsRequest {
 message ReportMetricsResponse {
 }
 
+message ReportDynamicFilterUpdateRequest {
+  uint64 driver_id = 1;
+  uint64 job_id = 2;
+  uint64 stage = 3;
+  uint64 partition = 4;
+  uint64 attempt = 5;
+  uint64 filter_id = 6;
+  // Encoded PhysicalExprNode representing the producer's current predicate.
+  // Omitted when only signaling completion with a no-op predicate.
+  optional bytes expr = 7;
+  // Encoded Arrow Schema used to decode `expr`.
+  optional bytes schema = 8;
+  // Whether this producer has finished producing updates for this filter.
+  bool is_complete = 9;
+}
+
+message ReportDynamicFilterUpdateResponse {
+}
+
 // Structured identifier for the table that owns a storage route.
 message TableOwnerKey {
   string catalog = 1;
@@ -172,4 +191,6 @@ service DriverService {
   // Report `NotIssued` storage routes on a worker that observed access-related failures
   // when falling back to environment credentials.
   rpc ReportFailedStorageRoutes(ReportFailedStorageRoutesRequest) returns (ReportFailedStorageRoutesResponse) {}
+  // Report a dynamic filter predicate update or completion from a producer task.
+  rpc ReportDynamicFilterUpdate(ReportDynamicFilterUpdateRequest) returns (ReportDynamicFilterUpdateResponse) {}
 }

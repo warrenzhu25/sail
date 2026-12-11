@@ -11,7 +11,9 @@ use datafusion::common::{Result, ScalarValue, plan_datafusion_err, plan_err};
 use datafusion::datasource::sink::DataSinkExec;
 use datafusion::logical_expr::physical_planning_context::ScalarSubqueryResults;
 use datafusion::logical_expr::{HigherOrderUDF, LambdaParametersProgress, ValueOrLambda};
-use datafusion::physical_expr::expressions::{LambdaExpr, LambdaVariable, Literal};
+use datafusion::physical_expr::expressions::{
+    DynamicFilterPhysicalExpr, LambdaExpr, LambdaVariable, Literal,
+};
 use datafusion::physical_expr::{HigherOrderFunctionExpr, PhysicalExpr};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::aggregates::AggregateExec;
@@ -44,6 +46,24 @@ pub(super) const MAX_EMPTY_GROUPING_SETS: usize = 65_536;
 #[derive(Default)]
 pub(super) struct RemotePhysicalProtoConverter {
     decoded_expressions: RefCell<HashMap<u64, Arc<dyn PhysicalExpr>>>,
+}
+
+impl RemotePhysicalProtoConverter {
+    /// Returns all `DynamicFilterPhysicalExpr` instances decoded by this converter, keyed by
+    /// their stable `expression_id`.
+    pub(super) fn decoded_dynamic_filters(&self) -> HashMap<u64, Arc<DynamicFilterPhysicalExpr>> {
+        self.decoded_expressions
+            .borrow()
+            .iter()
+            .filter_map(|(&id, expr)| {
+                let cloned: Arc<dyn PhysicalExpr> = Arc::clone(expr);
+                let any: Arc<dyn std::any::Any + Send + Sync> = cloned;
+                any.downcast::<DynamicFilterPhysicalExpr>()
+                    .ok()
+                    .map(|df| (id, df))
+            })
+            .collect()
+    }
 }
 
 impl Debug for RemotePhysicalProtoConverter {

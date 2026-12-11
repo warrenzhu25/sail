@@ -15,6 +15,7 @@ pub struct JobSchedulerOptions {
     pub task_max_attempts: usize,
     pub shuffle_backend: ShuffleBackendKind,
     pub adaptive_coalesce: Option<AdaptiveCoalesceOptions>,
+    pub enable_distributed_dynamic_filter_pushdown: bool,
 }
 
 impl From<&DriverOptions> for JobSchedulerOptions {
@@ -25,6 +26,8 @@ impl From<&DriverOptions> for JobSchedulerOptions {
             task_max_attempts: options.task_max_attempts,
             shuffle_backend: options.shuffle_backend.clone(),
             adaptive_coalesce: options.adaptive_coalesce,
+            enable_distributed_dynamic_filter_pushdown: options
+                .enable_distributed_dynamic_filter_pushdown,
         }
     }
 }

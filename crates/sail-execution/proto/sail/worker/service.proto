@@ -144,9 +144,25 @@ message StopWorkerRequest {
 message StopWorkerResponse {
 }
 
+message PushDynamicFilterUpdateRequest {
+  uint64 job_id = 1;
+  uint64 filter_id = 2;
+  // Encoded PhysicalExprNode representing the combined predicate.
+  // Omitted when only signaling completion with a no-op predicate.
+  optional bytes expr = 3;
+  // Encoded Arrow Schema used to decode `expr`.
+  optional bytes schema = 4;
+  // Whether the dynamic filter is complete and no further updates will arrive.
+  bool is_complete = 5;
+}
+
+message PushDynamicFilterUpdateResponse {
+}
+
 service WorkerService {
   rpc RunTaskBatch(RunTaskBatchRequest) returns (RunTaskBatchResponse) {}
   rpc StopTask(StopTaskRequest) returns (StopTaskResponse) {}
   rpc CleanUpJob(CleanUpJobRequest) returns (CleanUpJobResponse) {}
   rpc StopWorker(StopWorkerRequest) returns (StopWorkerResponse) {}
+  rpc PushDynamicFilterUpdate(PushDynamicFilterUpdateRequest) returns (PushDynamicFilterUpdateResponse) {}
 }

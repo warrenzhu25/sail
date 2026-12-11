@@ -5,6 +5,7 @@ use std::sync::Arc;
 use prost::Message;
 use sail_object_store::StorageRoutes;
 
+use crate::dynamic_filter::DynamicFilterUpdatePayload;
 use crate::error::ExecutionResult;
 use crate::id::{JobId, TaskAttempt, TaskKey};
 use crate::rpc::{ClientHandle, ClientOptions, ClientService};
@@ -13,8 +14,9 @@ use crate::task::definition::TaskDefinition;
 use crate::worker::WorkerLocation;
 use crate::worker::r#gen::worker_service_client::WorkerServiceClient;
 use crate::worker::r#gen::{
-    CleanUpJobRequest, CleanUpJobResponse, JobSession, RunTaskBatchRequest, RunTaskBatchResponse,
-    StopTaskRequest, StopTaskResponse, StopWorkerRequest, StopWorkerResponse,
+    CleanUpJobRequest, CleanUpJobResponse, JobSession, PushDynamicFilterUpdateRequest,
+    PushDynamicFilterUpdateResponse, RunTaskBatchRequest, RunTaskBatchResponse, StopTaskRequest,
+    StopTaskResponse, StopWorkerRequest, StopWorkerResponse,
 };
 
 #[derive(Clone)]
@@ -122,6 +124,29 @@ impl WorkerClient {
         let request = StopWorkerRequest {};
         let response = self.inner.get().await?.stop_worker(request).await?;
         let StopWorkerResponse {} = response.into_inner();
+        Ok(())
+    }
+
+    pub async fn push_dynamic_filter_update(
+        &self,
+        job_id: JobId,
+        filter_id: u64,
+        payload: DynamicFilterUpdatePayload,
+    ) -> ExecutionResult<()> {
+        let request = PushDynamicFilterUpdateRequest {
+            job_id: job_id.into(),
+            filter_id,
+            expr: payload.expr,
+            schema: payload.schema,
+            is_complete: payload.is_complete,
+        };
+        let response = self
+            .inner
+            .get()
+            .await?
+            .push_dynamic_filter_update(request)
+            .await?;
+        let PushDynamicFilterUpdateResponse {} = response.into_inner();
         Ok(())
     }
 }

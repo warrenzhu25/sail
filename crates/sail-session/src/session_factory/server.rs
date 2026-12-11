@@ -168,6 +168,16 @@ impl ServerSessionFactory {
         self.apply_optimizer_config(&mut config)?;
         if cluster {
             apply_cluster_constraints(config.options_mut());
+            if self
+                .config
+                .optimizer
+                .enable_distributed_dynamic_filter_pushdown
+            {
+                config
+                    .options_mut()
+                    .optimizer
+                    .enable_join_dynamic_filter_pushdown = true;
+            }
         }
         let config = self.mutator.mutate_config(config, info)?;
         Ok(config)
@@ -265,15 +275,19 @@ impl ServerSessionFactory {
         optimizer.hash_join_single_partition_threshold_rows =
             self.config.optimizer.broadcast_join_threshold_rows;
         // DataFusion's hash-join dynamic filter assumes every plan partition reports to
-        // process-local state. Cluster execution uses independently decoded task plans, so keep
-        // join filters disabled while allowing task-local TopK and aggregate filters.
+        // process-local state. In cluster execution, join dynamic filter pushdown is gated
+        // behind `optimizer.enable_distributed_dynamic_filter_pushdown` (routed through the
+        // driver across stage boundaries), while task-local TopK and aggregate filters stay on.
         if matches!(
             self.config.mode,
             ExecutionMode::LocalCluster
                 | ExecutionMode::LocalProcessCluster
                 | ExecutionMode::KubernetesCluster
         ) {
-            optimizer.enable_join_dynamic_filter_pushdown = false;
+            optimizer.enable_join_dynamic_filter_pushdown = self
+                .config
+                .optimizer
+                .enable_distributed_dynamic_filter_pushdown;
         }
         Ok(())
     }

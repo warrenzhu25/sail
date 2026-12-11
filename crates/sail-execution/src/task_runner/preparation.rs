@@ -17,16 +17,20 @@ use datafusion_proto::protobuf::PhysicalPlanNode;
 use futures::{StreamExt, TryStreamExt};
 use log::debug;
 use sail_common::actor::ActorHandle;
+use sail_common::runtime::RuntimeHandle;
 use sail_common_datafusion::extension::{TaskAttemptNumber, task_context_with_extension};
 use sail_common_datafusion::schema_evolution::SchemaEvolutionPhysicalExprAdapterFactory;
 use sail_telemetry::telemetry::global_metrics;
 use sail_telemetry::{TracingExecOptions, trace_execution_plan};
-use tokio_util::sync::CancellationToken;
+use tokio_util::sync::{CancellationToken, DropGuard};
 
+use crate::dynamic_filter::{
+    DynamicFilterRegistry, extract_plan_dynamic_filters, watch_producer_dynamic_filter,
+};
 use crate::error::{ExecutionError, ExecutionResult};
 use crate::id::{TaskKey, TaskKeyDisplay};
 use crate::plan::{ShuffleReadExec, ShuffleWriteExec, StageInputExec};
-use crate::proto::{RemoteExecutionCodec, proto_to_physical_plan};
+use crate::proto::{RemoteExecutionCodec, proto_to_physical_plan_with_dynamic_filters};
 use crate::stream::accessor::TaskStreamFactory;
 use crate::task::definition::{TaskDefinition, TaskInput, TaskOutput};
 use crate::task_runner::TaskRunnerActor;
@@ -34,6 +38,8 @@ use crate::task_runner::TaskRunnerActor;
 pub(super) struct TaskPreparation {
     pub session_id: String,
     pub handle: ActorHandle<TaskRunnerActor>,
+    pub runtime: RuntimeHandle,
+    pub dynamic_filters: Arc<DynamicFilterRegistry>,
     pub celeborn: bool,
 }
 
@@ -61,7 +67,18 @@ impl TaskPreparation {
     ) -> ExecutionResult<SendableRecordBatchStream> {
         let context =
             task_context_with_extension(&context, Arc::new(TaskAttemptNumber(key.attempt)));
-        let plan = proto_to_physical_plan(&context, &RemoteExecutionCodec, proto)?;
+        let (plan, decoded_filters) =
+            proto_to_physical_plan_with_dynamic_filters(&context, &RemoteExecutionCodec, proto)?;
+        let plan_filters = extract_plan_dynamic_filters(&plan, decoded_filters);
+        for (filter_id, filter) in plan_filters.consumers {
+            self.dynamic_filters.register_consumer(
+                key.job_id,
+                filter_id,
+                filter,
+                &context,
+                &RemoteExecutionCodec,
+            )?;
+        }
         let plan = self.rewrite_file_scans(plan)?;
         let plan = self.rewrite_shuffle(
             key,
@@ -98,8 +115,20 @@ impl TaskPreparation {
                 "task canceled during preparation".into(),
             ));
         }
+        let mut watcher_guards = Vec::with_capacity(plan_filters.producers.len());
+        for (filter_id, producer) in plan_filters.producers {
+            let watcher_cancel = CancellationToken::new();
+            watcher_guards.push(watcher_cancel.clone().drop_guard());
+            self.runtime.primary().spawn(watch_producer_dynamic_filter(
+                self.handle.clone(),
+                key.clone(),
+                filter_id,
+                producer,
+                watcher_cancel,
+            ));
+        }
         let stream = plan.execute(key.partition, context)?;
-        Ok(release_unexecuted_on_drop(stream, reads))
+        Ok(release_unexecuted_on_drop(stream, reads, watcher_guards))
     }
 
     fn rewrite_file_scans(
@@ -178,13 +207,14 @@ impl TaskPreparation {
     }
 }
 
-/// Releases the inputs the task never executed once its stream is dropped,
-/// which happens when the task succeeds, fails, or is canceled.
+/// Releases the inputs the task never executed and cancels producer dynamic filter watchers
+/// once its stream is dropped, which happens when the task succeeds, fails, or is canceled.
 fn release_unexecuted_on_drop(
     stream: SendableRecordBatchStream,
     reads: Vec<ShuffleReadExec>,
+    watcher_guards: Vec<DropGuard>,
 ) -> SendableRecordBatchStream {
-    struct Guard(Vec<ShuffleReadExec>);
+    struct Guard(Vec<ShuffleReadExec>, #[allow(dead_code)] Vec<DropGuard>);
 
     impl Drop for Guard {
         fn drop(&mut self) {
@@ -194,7 +224,7 @@ fn release_unexecuted_on_drop(
         }
     }
 
-    let guard = Guard(reads);
+    let guard = Guard(reads, watcher_guards);
     let schema = stream.schema();
     Box::pin(RecordBatchStreamAdapter::new(
         schema,

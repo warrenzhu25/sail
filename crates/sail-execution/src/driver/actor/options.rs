@@ -37,6 +37,7 @@ pub struct DriverOptions {
     pub task_max_attempts: usize,
     pub shuffle_backend: ShuffleBackendKind,
     pub adaptive_coalesce: Option<AdaptiveCoalesceOptions>,
+    pub enable_distributed_dynamic_filter_pushdown: bool,
     pub rpc_retry_strategy: RetryStrategy,
     pub runtime: RuntimeHandle,
 }
@@ -128,6 +129,9 @@ impl DriverOptions {
                     ),
                 }
             }),
+            enable_distributed_dynamic_filter_pushdown: config
+                .optimizer
+                .enable_distributed_dynamic_filter_pushdown,
             runtime,
         })
     }

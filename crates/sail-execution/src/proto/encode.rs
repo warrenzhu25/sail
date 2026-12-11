@@ -51,10 +51,13 @@ pub fn encode_remote_physical_plan(
             }
         })
         .data()?;
-    // TODO(distributed-execution): Route dynamic-filter updates and completion from each producer
-    // to every consumer with the same expression ID across stage boundaries, including
-    // attempt-scoped recreation on retry and route cleanup on cancellation.
+    // Cross-stage dynamic filter updates and completion are routed by `crate::dynamic_filter`
+    // using the stable `expression_id` encoded on each `DynamicFilterPhysicalExpr`.
     try_encode_physical_plan(codec, plan)
+}
+
+pub fn encode_remote_schema(schema: &Schema) -> Result<Vec<u8>> {
+    try_encode_schema(schema)
 }
 
 pub fn encode_remote_physical_expr(

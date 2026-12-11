@@ -20,6 +20,7 @@ use tonic::Code;
 use crate::driver::worker_pool::state::WorkerState;
 use crate::driver::worker_pool::{WorkerDescriptor, WorkerPool, WorkerPoolOptions};
 use crate::driver::{DriverActor, DriverMessage, TaskStatus};
+use crate::dynamic_filter::DynamicFilterUpdatePayload;
 use crate::error::{ExecutionError, ExecutionResult};
 use crate::id::{JobId, TaskKey, TaskKeyDisplay, TaskStreamKeySet, WorkerId};
 use crate::rpc::ClientOptions;
@@ -475,6 +476,40 @@ impl WorkerPool {
         let key = key.clone();
         ctx.spawn(async move {
             if let Err(e) = client.stop_task(key.clone()).await {
+                Self::log_worker_control_error(&operation, worker_id, &e);
+            }
+        });
+    }
+
+    pub fn push_dynamic_filter_update(
+        &mut self,
+        ctx: &mut ActorContext<DriverActor>,
+        worker_id: WorkerId,
+        job_id: JobId,
+        filter_id: u64,
+        payload: DynamicFilterUpdatePayload,
+    ) {
+        let Some(worker) = self.workers.get_mut(&worker_id) else {
+            debug!("skipping dynamic filter push to unknown worker {worker_id}");
+            return;
+        };
+        let operation = format!("push dynamic filter {filter_id} for job {job_id}");
+        if let Err(e) = Self::track_worker_activity(ctx, worker_id, worker, &self.options) {
+            debug!("{operation}: worker {worker_id} was already inactive: {e}");
+            return;
+        }
+        let client = match Self::get_client_set(worker_id, worker, &self.options) {
+            Ok(x) => x.core,
+            Err(e) => {
+                Self::log_worker_control_error(&operation, worker_id, &e);
+                return;
+            }
+        };
+        ctx.spawn(async move {
+            if let Err(e) = client
+                .push_dynamic_filter_update(job_id, filter_id, payload)
+                .await
+            {
                 Self::log_worker_control_error(&operation, worker_id, &e);
             }
         });

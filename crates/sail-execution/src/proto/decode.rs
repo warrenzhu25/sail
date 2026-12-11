@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use datafusion::arrow::datatypes::{Field, FieldRef, Schema};
 use datafusion::common::{Result, plan_datafusion_err};
 use datafusion::execution::TaskContext;
 use datafusion::logical_expr::HigherOrderUDF;
+use datafusion::physical_expr::expressions::DynamicFilterPhysicalExpr;
 use datafusion::physical_expr::{Partitioning, PhysicalExpr};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion_proto::generated::datafusion_common as gen_datafusion_common;
@@ -57,6 +59,10 @@ pub fn decode_remote_physical_expr(
     schema: &Schema,
 ) -> Result<Arc<dyn PhysicalExpr>> {
     try_decode_physical_expr(ctx, codec, buf, schema)
+}
+
+pub fn decode_remote_schema(buf: &[u8]) -> Result<Schema> {
+    try_decode_schema(buf)
 }
 
 pub fn decode_remote_partitioning(
@@ -116,6 +122,21 @@ pub(super) fn try_decode_physical_plan_with_converter(
     proto_to_physical_plan_with_converter(ctx, codec, proto_converter, &plan)
 }
 
+pub(crate) fn proto_to_physical_plan_with_dynamic_filters(
+    ctx: &TaskContext,
+    codec: &dyn PhysicalExtensionCodec,
+    plan: &PhysicalPlanNode,
+) -> Result<(
+    Arc<dyn ExecutionPlan>,
+    HashMap<u64, Arc<DynamicFilterPhysicalExpr>>,
+)> {
+    let converter = RemotePhysicalProtoConverter::default();
+    let plan = proto_to_physical_plan_with_converter(ctx, codec, &converter, plan)?;
+    let filters = converter.decoded_dynamic_filters();
+    Ok((plan, filters))
+}
+
+#[allow(dead_code)]
 pub(crate) fn proto_to_physical_plan(
     ctx: &TaskContext,
     codec: &dyn PhysicalExtensionCodec,

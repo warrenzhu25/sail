@@ -7,14 +7,16 @@ use prost::Message;
 use sail_common::actor::ActorHandle;
 use tonic::{Request, Response, Status};
 
+use crate::dynamic_filter::DynamicFilterUpdatePayload;
 use crate::error::{ExecutionError, ExecutionResult};
 use crate::id::{TaskAttempt, TaskKey};
 use crate::task::definition::TaskDefinition;
 use crate::task_runner::{TaskBatchContext, TaskRunnerActor, TaskRunnerMessage};
 use crate::worker::r#gen::worker_service_server::WorkerService;
 use crate::worker::r#gen::{
-    CleanUpJobRequest, CleanUpJobResponse, RunTaskBatchRequest, RunTaskBatchResponse,
-    StopTaskRequest, StopTaskResponse, StopWorkerRequest, StopWorkerResponse,
+    CleanUpJobRequest, CleanUpJobResponse, PushDynamicFilterUpdateRequest,
+    PushDynamicFilterUpdateResponse, RunTaskBatchRequest, RunTaskBatchResponse, StopTaskRequest,
+    StopTaskResponse, StopWorkerRequest, StopWorkerResponse,
 };
 use crate::worker::{WorkerActor, WorkerMessage};
 
@@ -163,5 +165,31 @@ impl WorkerService for WorkerServer {
         let response = StopWorkerResponse {};
         debug!("{response:?}");
         Ok(Response::new(response))
+    }
+
+    async fn push_dynamic_filter_update(
+        &self,
+        request: Request<PushDynamicFilterUpdateRequest>,
+    ) -> Result<Response<PushDynamicFilterUpdateResponse>, Status> {
+        let PushDynamicFilterUpdateRequest {
+            job_id,
+            filter_id,
+            expr,
+            schema,
+            is_complete,
+        } = request.into_inner();
+        self.task_runner
+            .send(TaskRunnerMessage::PushDynamicFilterUpdate {
+                job_id: job_id.into(),
+                filter_id,
+                payload: DynamicFilterUpdatePayload {
+                    expr,
+                    schema,
+                    is_complete,
+                },
+            })
+            .await
+            .map_err(ExecutionError::from)?;
+        Ok(Response::new(PushDynamicFilterUpdateResponse {}))
     }
 }

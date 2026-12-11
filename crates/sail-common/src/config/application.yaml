@@ -1268,6 +1268,15 @@
     types pass through to the client.
   experimental: true
 
+- key: optimizer.enable_distributed_dynamic_filter_pushdown
+  type: boolean
+  default: "false"
+  description: |
+    Whether to enable cross-stage join dynamic filter pushdown in cluster execution mode.
+    When enabled, join dynamic filter updates are routed from producer tasks through the
+    driver to consumer tasks across stage boundaries for file and row-group pruning.
+  experimental: true
+
 - key: spark.session_timeout_secs
   type: number
   default: "900"

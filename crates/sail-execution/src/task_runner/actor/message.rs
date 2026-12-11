@@ -11,6 +11,7 @@ use sail_object_store::StorageRoutes;
 use tokio::sync::oneshot;
 
 use crate::driver::TaskStatus;
+use crate::dynamic_filter::DynamicFilterUpdatePayload;
 use crate::error::ExecutionResult;
 use crate::id::{JobId, TaskAttempt, TaskKey, TaskStreamKey, TaskStreamKeySet, WorkerId};
 use crate::stream::reader::TaskStreamSource;
@@ -138,6 +139,16 @@ pub enum TaskRunnerMessage {
     CloseJob {
         job_id: JobId,
     },
+    ReportDynamicFilterUpdate {
+        key: TaskKey,
+        filter_id: u64,
+        payload: DynamicFilterUpdatePayload,
+    },
+    PushDynamicFilterUpdate {
+        job_id: JobId,
+        filter_id: u64,
+        payload: DynamicFilterUpdatePayload,
+    },
     Shutdown,
 }
 
@@ -146,6 +157,8 @@ impl SpanAssociation for TaskRunnerMessage {
         match self {
             Self::RunTaskBatch { .. } => "RunTaskBatch",
             Self::CloseJob { .. } => "CloseJob",
+            Self::ReportDynamicFilterUpdate { .. } => "ReportDynamicFilterUpdate",
+            Self::PushDynamicFilterUpdate { .. } => "PushDynamicFilterUpdate",
             Self::StopTask { .. } => "StopTask",
             Self::ReportTaskStatus { .. } => "ReportTaskStatus",
             Self::FlushFailedStorageRoutes { .. } => "FlushFailedStorageRoutes",
@@ -174,8 +187,23 @@ impl SpanAssociation for TaskRunnerMessage {
                 properties.push((SpanAttribute::EXECUTION_JOB_ID, job_id.to_string()));
                 properties.push((SpanAttribute::EXECUTION_STAGE, stage.to_string()));
             }
-            Self::CloseJob { job_id } => {
+            Self::CloseJob { job_id } | Self::PushDynamicFilterUpdate { job_id, .. } => {
                 properties.push((SpanAttribute::EXECUTION_JOB_ID, job_id.to_string()));
+            }
+            Self::ReportDynamicFilterUpdate {
+                key:
+                    TaskKey {
+                        job_id,
+                        stage,
+                        partition,
+                        attempt,
+                    },
+                ..
+            } => {
+                properties.push((SpanAttribute::EXECUTION_JOB_ID, job_id.to_string()));
+                properties.push((SpanAttribute::EXECUTION_STAGE, stage.to_string()));
+                properties.push((SpanAttribute::EXECUTION_PARTITION, partition.to_string()));
+                properties.push((SpanAttribute::EXECUTION_ATTEMPT, attempt.to_string()));
             }
             Self::StopTask {
                 key:

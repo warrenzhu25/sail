@@ -915,6 +915,7 @@ pub struct OptimizerConfig {
     pub enable_window_topn: bool,
     pub share_cte_definitions: bool,
     pub expand_views_at_output: bool,
+    pub enable_distributed_dynamic_filter_pushdown: bool,
     pub broadcast_join_threshold_bytes: usize,
     pub broadcast_join_threshold_rows: usize,
 }

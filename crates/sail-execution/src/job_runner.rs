@@ -144,15 +144,31 @@ pub fn apply_cluster_constraints(options: &mut ConfigOptions) {
 /// Reapplies [`apply_cluster_constraints`] to a job's driver task context when a session
 /// command (such as `SET datafusion.optimizer.enable_dynamic_filter_pushdown = true`) has
 /// re-enabled an option that cluster execution must keep disabled.
+#[cfg(test)]
 pub(crate) fn constrain_job_context(context: Arc<TaskContext>) -> Arc<TaskContext> {
+    constrain_job_context_with_dynamic_filter(context, false)
+}
+
+pub(crate) fn constrain_job_context_with_dynamic_filter(
+    context: Arc<TaskContext>,
+    allow_join_dynamic_filter_pushdown: bool,
+) -> Arc<TaskContext> {
     let options = context.session_config().options();
+    let keep_join_df =
+        allow_join_dynamic_filter_pushdown && options.optimizer.enable_join_dynamic_filter_pushdown;
     if !options.execution.enable_nlj_coordinated_fallback
-        && !options.optimizer.enable_join_dynamic_filter_pushdown
+        && (keep_join_df || !options.optimizer.enable_join_dynamic_filter_pushdown)
     {
         return context;
     }
     let mut config = context.session_config().clone();
     apply_cluster_constraints(config.options_mut());
+    if keep_join_df {
+        config
+            .options_mut()
+            .optimizer
+            .enable_join_dynamic_filter_pushdown = true;
+    }
     Arc::new(TaskContext::new(
         context.task_id(),
         context.session_id(),
@@ -870,6 +886,29 @@ mod tests {
                     let _ = tx.send(());
                 }
                 Ok(Response::new(StopWorkerResponse {}))
+            }
+
+            async fn push_dynamic_filter_update(
+                &self,
+                request: Request<crate::worker::r#gen::PushDynamicFilterUpdateRequest>,
+            ) -> Result<Response<crate::worker::r#gen::PushDynamicFilterUpdateResponse>, Status>
+            {
+                let req = request.into_inner();
+                self.task_runner
+                    .send(TaskRunnerMessage::PushDynamicFilterUpdate {
+                        job_id: req.job_id.into(),
+                        filter_id: req.filter_id,
+                        payload: crate::dynamic_filter::DynamicFilterUpdatePayload {
+                            expr: req.expr,
+                            schema: req.schema,
+                            is_complete: req.is_complete,
+                        },
+                    })
+                    .await
+                    .map_err(ExecutionError::from)?;
+                Ok(Response::new(
+                    crate::worker::r#gen::PushDynamicFilterUpdateResponse {},
+                ))
             }
         }
 

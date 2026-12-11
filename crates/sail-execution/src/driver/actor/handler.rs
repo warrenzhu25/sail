@@ -24,11 +24,13 @@ use crate::driver::job_scheduler::{JobAction, TaskState};
 use crate::driver::output::{JobOutputItem, JobOutputOutcome};
 use crate::driver::worker_scaler::{WorkerLaunchRequest, WorkerRetryRequest};
 use crate::driver::{DriverMessage, TaskStatus};
+use crate::dynamic_filter::{DynamicFilterTarget, DynamicFilterUpdatePayload};
 use crate::error::{ExecutionError, ExecutionResult};
 use crate::id::{
     JobId, TaskAttempt, TaskKey, TaskKeyDisplay, TaskStreamKey, TaskStreamKeyDisplay,
     TaskStreamKeySet, WorkerId,
 };
+use crate::proto::RemoteExecutionCodec;
 use crate::stream::error::TaskStreamError;
 use crate::stream::reader::TaskStreamSource;
 use crate::task::scheduling::{TaskAssignment, TaskAssignmentGetter, TaskStreamAssignment};
@@ -289,6 +291,9 @@ impl DriverActor {
             .job_scheduler
             .accept_job(ctx, plan, context, access_cleanups);
         if let Ok((job_id, _)) = &out {
+            if let Some(graph) = self.job_scheduler.get_job_graph(*job_id) {
+                self.dynamic_filters.register_job(*job_id, graph);
+            }
             self.refresh_job(ctx, *job_id);
             self.run_tasks(ctx);
             self.reconcile_worker_demands(ctx);
@@ -368,6 +373,12 @@ impl DriverActor {
             TaskStatus::Failed => {
                 // Some canceled tasks may report failed status due to closed streams,
                 // but it is fine to handle them as failed tasks again.
+                self.dynamic_filters.reset_producer_attempt(
+                    key.job_id,
+                    key.stage,
+                    key.partition,
+                    key.attempt,
+                );
                 self.job_scheduler
                     .update_task(&key, TaskState::Failed, message, cause);
                 self.unassign_task(ctx, &key);
@@ -378,6 +389,12 @@ impl DriverActor {
             TaskStatus::Canceled => {
                 // The task attempt state should already be "canceled" but we update it
                 // for the message and cause.
+                self.dynamic_filters.reset_producer_attempt(
+                    key.job_id,
+                    key.stage,
+                    key.partition,
+                    key.attempt,
+                );
                 self.job_scheduler
                     .update_task(&key, TaskState::Canceled, message, cause);
                 // Task cancellation must have been initiated by the driver itself,
@@ -499,6 +516,76 @@ impl DriverActor {
         ActorAction::Continue
     }
 
+    pub(super) fn handle_report_dynamic_filter_update(
+        &mut self,
+        ctx: &mut ActorContext<Self>,
+        key: TaskKey,
+        filter_id: u64,
+        payload: DynamicFilterUpdatePayload,
+    ) -> ActorAction {
+        let Some(job_ctx) = self.job_scheduler.get_job_context(key.job_id) else {
+            return ActorAction::Continue;
+        };
+        match self.dynamic_filters.report_update(
+            key.job_id,
+            key.stage,
+            key.partition,
+            key.attempt,
+            filter_id,
+            payload,
+            &job_ctx,
+            &RemoteExecutionCodec,
+        ) {
+            Ok(pushes) => {
+                for (target, push_payload) in pushes {
+                    self.push_dynamic_filter_to_target(
+                        ctx,
+                        target,
+                        key.job_id,
+                        filter_id,
+                        push_payload,
+                    );
+                }
+            }
+            Err(error) => {
+                warn!(
+                    "failed to process dynamic filter {filter_id} update for {}: {error}",
+                    TaskKeyDisplay(&key)
+                );
+            }
+        }
+        ActorAction::Continue
+    }
+
+    fn push_dynamic_filter_to_target(
+        &mut self,
+        ctx: &mut ActorContext<Self>,
+        target: DynamicFilterTarget,
+        job_id: JobId,
+        filter_id: u64,
+        payload: DynamicFilterUpdatePayload,
+    ) {
+        match target {
+            DynamicFilterTarget::Driver => {
+                if let Some(task_runner) = self.task_runner.clone() {
+                    ctx.spawn(async move {
+                        let _ = task_runner
+                            .send(TaskRunnerMessage::PushDynamicFilterUpdate {
+                                job_id,
+                                filter_id,
+                                payload,
+                            })
+                            .await;
+                    });
+                }
+            }
+            DynamicFilterTarget::Worker(worker_id) => {
+                self.worker_pool
+                    .push_dynamic_filter_update(ctx, worker_id, job_id, filter_id, payload);
+            }
+        }
+    }
+
     pub(super) fn handle_shutdown(
         &mut self,
         _ctx: &mut ActorContext<Self>,
@@ -523,6 +610,9 @@ impl DriverActor {
         job_id: JobId,
         outcome: JobOutputOutcome,
     ) {
+        for (target, filter_id, payload) in self.dynamic_filters.clean_up_job(job_id) {
+            self.push_dynamic_filter_to_target(ctx, target, job_id, filter_id, payload);
+        }
         for action in self.job_scheduler.clean_up_job(job_id, outcome) {
             self.run_job_action(ctx, action);
         }
@@ -880,6 +970,16 @@ impl DriverActor {
             for key in &keys {
                 self.job_scheduler
                     .update_task(key, TaskState::Scheduled, None, None);
+            }
+            let target = match worker_id {
+                Some(worker_id) => DynamicFilterTarget::Worker(worker_id),
+                None => DynamicFilterTarget::Driver,
+            };
+            let replays = self
+                .dynamic_filters
+                .register_consumer_target(job_id, stage, target);
+            for (filter_id, payload) in replays {
+                self.push_dynamic_filter_to_target(ctx, target, job_id, filter_id, payload);
             }
             let tasks = keys
                 .into_iter()

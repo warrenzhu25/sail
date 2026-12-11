@@ -12,12 +12,14 @@ use tonic::{Request, Response, Status};
 use crate::driver::r#gen::driver_service_server::DriverService;
 use crate::driver::r#gen::{
     GetStorageCredentialsRequest, GetStorageCredentialsResponse, RegisterWorkerRequest,
-    RegisterWorkerResponse, ReportFailedStorageRoutesRequest, ReportFailedStorageRoutesResponse,
-    ReportMetricsRequest, ReportMetricsResponse, ReportTaskStatusRequest, ReportTaskStatusResponse,
+    RegisterWorkerResponse, ReportDynamicFilterUpdateRequest, ReportDynamicFilterUpdateResponse,
+    ReportFailedStorageRoutesRequest, ReportFailedStorageRoutesResponse, ReportMetricsRequest,
+    ReportMetricsResponse, ReportTaskStatusRequest, ReportTaskStatusResponse,
     ReportWorkerHeartbeatRequest, ReportWorkerHeartbeatResponse, ReportWorkerKnownPeersRequest,
     ReportWorkerKnownPeersResponse,
 };
 use crate::driver::{DriverMessage, DriverRegistryAccessor, r#gen};
+use crate::dynamic_filter::DynamicFilterUpdatePayload;
 use crate::error::ExecutionError;
 use crate::id::{DriverId, TaskKey, WorkerId};
 use crate::storage::{decode_driver_owner, decode_route_target};
@@ -264,5 +266,43 @@ impl DriverService for DriverServer {
             .await
             .map_err(|error| Status::internal(error.to_string()))?;
         Ok(Response::new(ReportMetricsResponse {}))
+    }
+
+    async fn report_dynamic_filter_update(
+        &self,
+        request: Request<ReportDynamicFilterUpdateRequest>,
+    ) -> Result<Response<ReportDynamicFilterUpdateResponse>, Status> {
+        let ReportDynamicFilterUpdateRequest {
+            driver_id,
+            job_id,
+            stage,
+            partition,
+            attempt,
+            filter_id,
+            expr,
+            schema,
+            is_complete,
+        } = request.into_inner();
+        let message = DriverMessage::ReportDynamicFilterUpdate {
+            key: TaskKey {
+                job_id: job_id.into(),
+                stage: stage as usize,
+                partition: partition as usize,
+                attempt: attempt as usize,
+            },
+            filter_id,
+            payload: DynamicFilterUpdatePayload {
+                expr,
+                schema,
+                is_complete,
+            },
+        };
+        self.registry
+            .get(DriverId::from(driver_id))
+            .await?
+            .send(message)
+            .await
+            .map_err(ExecutionError::from)?;
+        Ok(Response::new(ReportDynamicFilterUpdateResponse {}))
     }
 }

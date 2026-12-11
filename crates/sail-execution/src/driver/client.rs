@@ -14,12 +14,14 @@ use crate::driver::r#gen::{
     CelebornPartitionLocation, CelebornRegisterShuffleRequest, CelebornRegisterShuffleResponse,
     CelebornReportMetricsRequest, CelebornReviveRequest, CelebornReviveResponse,
     CelebornUnregisterShuffleRequest, GetStorageCredentialsRequest, RegisterWorkerRequest,
-    RegisterWorkerResponse, ReportFailedStorageRoutesRequest, ReportFailedStorageRoutesResponse,
-    ReportMetricsRequest, ReportMetricsResponse, ReportTaskStatusRequest, ReportTaskStatusResponse,
+    RegisterWorkerResponse, ReportDynamicFilterUpdateRequest, ReportDynamicFilterUpdateResponse,
+    ReportFailedStorageRoutesRequest, ReportFailedStorageRoutesResponse, ReportMetricsRequest,
+    ReportMetricsResponse, ReportTaskStatusRequest, ReportTaskStatusResponse,
     ReportWorkerHeartbeatRequest, ReportWorkerHeartbeatResponse, ReportWorkerKnownPeersRequest,
     ReportWorkerKnownPeersResponse,
 };
 use crate::driver::{TaskStatus, r#gen};
+use crate::dynamic_filter::DynamicFilterUpdatePayload;
 use crate::error::{ExecutionError, ExecutionResult};
 use crate::id::{DriverId, TaskKey, WorkerId};
 use crate::rpc::{ClientHandle, ClientOptions, ClientService};
@@ -349,6 +351,33 @@ impl DriverClient {
             }))
             .await?;
         let ReportMetricsResponse {} = response.into_inner();
+        Ok(())
+    }
+
+    pub async fn report_dynamic_filter_update(
+        &self,
+        key: TaskKey,
+        filter_id: u64,
+        payload: DynamicFilterUpdatePayload,
+    ) -> ExecutionResult<()> {
+        let request = Request::new(ReportDynamicFilterUpdateRequest {
+            driver_id: self.driver_id.into(),
+            job_id: key.job_id.into(),
+            stage: key.stage as u64,
+            partition: key.partition as u64,
+            attempt: key.attempt as u64,
+            filter_id,
+            expr: payload.expr,
+            schema: payload.schema,
+            is_complete: payload.is_complete,
+        });
+        let response = self
+            .inner
+            .get()
+            .await?
+            .report_dynamic_filter_update(request)
+            .await?;
+        let ReportDynamicFilterUpdateResponse {} = response.into_inner();
         Ok(())
     }
 }

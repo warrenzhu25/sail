@@ -19,6 +19,7 @@ use tokio::time::Instant;
 use crate::driver::r#gen;
 use crate::driver::output::JobOutputOutcome;
 use crate::driver::worker_scaler::WorkerRetryRequest;
+use crate::dynamic_filter::DynamicFilterUpdatePayload;
 use crate::error::ExecutionResult;
 use crate::id::{JobId, TaskKey, TaskStreamKey, TaskStreamKeySet, WorkerId};
 use crate::stream::reader::TaskStreamSource;
@@ -112,6 +113,11 @@ pub enum DriverMessage {
     CelebornGetLifecycleManager {
         result: oneshot::Sender<Option<ActorHandle<LifecycleManagerActor>>>,
     },
+    ReportDynamicFilterUpdate {
+        key: TaskKey,
+        filter_id: u64,
+        payload: DynamicFilterUpdatePayload,
+    },
     Shutdown {
         result: Option<oneshot::Sender<()>>,
     },
@@ -181,6 +187,7 @@ impl SpanAssociation for DriverMessage {
             DriverMessage::FetchDriverStream { .. } => "FetchDriverStream",
             DriverMessage::FetchWorkerStreams { .. } => "FetchWorkerStreams",
             DriverMessage::CelebornGetLifecycleManager { .. } => "CelebornGetLifecycleManager",
+            DriverMessage::ReportDynamicFilterUpdate { .. } => "ReportDynamicFilterUpdate",
             DriverMessage::Shutdown { .. } => "Shutdown",
         };
         name.into()
@@ -318,6 +325,21 @@ impl SpanAssociation for DriverMessage {
                 p.push((SpanAttribute::EXECUTION_STAGE, stage.to_string()));
             }
             DriverMessage::CelebornGetLifecycleManager { result: _ } => {}
+            DriverMessage::ReportDynamicFilterUpdate {
+                key:
+                    TaskKey {
+                        job_id,
+                        stage,
+                        partition,
+                        attempt,
+                    },
+                ..
+            } => {
+                p.push((SpanAttribute::EXECUTION_JOB_ID, job_id.to_string()));
+                p.push((SpanAttribute::EXECUTION_STAGE, stage.to_string()));
+                p.push((SpanAttribute::EXECUTION_PARTITION, partition.to_string()));
+                p.push((SpanAttribute::EXECUTION_ATTEMPT, attempt.to_string()));
+            }
             DriverMessage::Shutdown { .. } => {}
         }
         p.into_iter().map(|(k, v)| (k.into(), v.into()))

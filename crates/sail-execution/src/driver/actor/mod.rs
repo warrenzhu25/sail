@@ -19,6 +19,7 @@ use crate::driver::job_scheduler::JobScheduler;
 use crate::driver::task_assigner::TaskAssigner;
 use crate::driver::worker_pool::WorkerPool;
 use crate::driver::worker_scaler::WorkerScaler;
+use crate::dynamic_filter::DynamicFilterCoordinator;
 use crate::id::TaskKey;
 use crate::task_runner::TaskRunnerActor;
 
@@ -43,6 +44,8 @@ pub struct DriverActor {
     /// The sequence number corresponding to the last task status update from the worker.
     /// A different sequence number is tracked for each attempt.
     task_sequences: HashMap<TaskKey, u64>,
+    /// Cross-stage dynamic filter routing and aggregation state per job.
+    dynamic_filters: DynamicFilterCoordinator,
     /// An optional channel to signal that the driver has stopped.
     shutdown_notifier: Option<oneshot::Sender<()>>,
 }

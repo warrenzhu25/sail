@@ -15,10 +15,12 @@ use sail_common_datafusion::error::CommonErrorCause;
 use tokio::sync::oneshot;
 
 use crate::driver::{DriverMessage, TaskStatus};
+use crate::dynamic_filter::DynamicFilterUpdatePayload;
 use crate::error::{ExecutionError, ExecutionResult};
 use crate::id::{
     JobId, TaskAttempt, TaskKey, TaskKeyDisplay, TaskStreamKey, TaskStreamKeySet, WorkerId,
 };
+use crate::proto::RemoteExecutionCodec;
 use crate::stream::error::TaskStreamError;
 use crate::stream::reader::TaskStreamSource;
 use crate::stream::writer::{TaskStreamChannelSink, TaskStreamSink};
@@ -112,7 +114,12 @@ impl TaskRunnerActor {
         )?);
         // Build the job context so task preparation converts the plan with the job's options.
         let context = match context {
-            TaskBatchContext::Driver(context) => context,
+            TaskBatchContext::Driver(context) => {
+                self.job_contexts
+                    .entry(job_id)
+                    .or_insert_with(|| Arc::clone(&context));
+                context
+            }
             TaskBatchContext::Worker { session, .. } => {
                 let TaskRunnerPlacement::Worker { context, .. } = &self.placement else {
                     return Err(ExecutionError::InternalError(
@@ -146,6 +153,8 @@ impl TaskRunnerActor {
             let stream = TaskPreparation {
                 session_id: self.session_id.clone(),
                 handle: ctx.handle().clone(),
+                runtime: self.runtime.clone(),
+                dynamic_filters: Arc::clone(&self.dynamic_filters),
                 celeborn: self.extensions.celeborn_streams.is_some(),
             }
             .stream(
@@ -209,9 +218,77 @@ impl TaskRunnerActor {
     pub(super) fn handle_close_job(&mut self, job_id: JobId) -> ActorAction {
         self.tasks.close_job(job_id);
         self.job_contexts.remove(&job_id);
+        self.dynamic_filters.close_job(job_id);
         self.extensions.local_streams.remove_streams(job_id, None);
         self.signals.retain(|key, _| key.job_id != job_id);
         self.deferred_running.retain(|key| key.job_id != job_id);
+        ActorAction::Continue
+    }
+
+    pub(super) fn handle_report_dynamic_filter_update(
+        &mut self,
+        ctx: &mut ActorContext<Self>,
+        key: TaskKey,
+        filter_id: u64,
+        payload: DynamicFilterUpdatePayload,
+    ) -> ActorAction {
+        if self.tasks.is_canceled(&key) || self.tasks.is_job_closed(key.job_id) {
+            return ActorAction::Continue;
+        }
+        match &self.placement {
+            TaskRunnerPlacement::Driver { driver } => {
+                let driver = driver.clone();
+                ctx.spawn(async move {
+                    let _ = driver
+                        .send(DriverMessage::ReportDynamicFilterUpdate {
+                            key,
+                            filter_id,
+                            payload,
+                        })
+                        .await;
+                });
+            }
+            TaskRunnerPlacement::Worker { driver, .. } => {
+                let client = driver.core.clone();
+                ctx.spawn(async move {
+                    if let Err(error) = client
+                        .report_dynamic_filter_update(key.clone(), filter_id, payload)
+                        .await
+                    {
+                        warn!(
+                            "failed to report dynamic filter {filter_id} update for {}: {error}",
+                            TaskKeyDisplay(&key)
+                        );
+                    }
+                });
+            }
+        }
+        ActorAction::Continue
+    }
+
+    pub(super) fn handle_push_dynamic_filter_update(
+        &mut self,
+        job_id: JobId,
+        filter_id: u64,
+        payload: DynamicFilterUpdatePayload,
+    ) -> ActorAction {
+        if self.tasks.is_job_closed(job_id) {
+            return ActorAction::Continue;
+        }
+        let context = self
+            .job_contexts
+            .get(&job_id)
+            .cloned()
+            .unwrap_or_else(|| Arc::new(TaskContext::default()));
+        if let Err(error) = self.dynamic_filters.apply_remote_update(
+            job_id,
+            filter_id,
+            payload,
+            &context,
+            &RemoteExecutionCodec,
+        ) {
+            warn!("failed to apply dynamic filter {filter_id} update for job {job_id}: {error}");
+        }
         ActorAction::Continue
     }
 
