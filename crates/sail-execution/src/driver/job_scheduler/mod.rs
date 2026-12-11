@@ -3,6 +3,7 @@
 pub(crate) mod adaptive;
 mod core;
 pub(crate) mod options;
+pub(crate) mod speculation;
 pub(crate) mod state;
 mod topology;
 

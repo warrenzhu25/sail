@@ -24,6 +24,7 @@ use sail_data_source::listing::staged_commit::{StagedFileWriteCommitExec, Staged
 use sail_python_udf::error::PyErrExtractor;
 use sail_system_store::SystemEvent;
 use sail_telemetry::events::SystemEventReporter;
+use tokio::time::Instant;
 use uuid::Uuid;
 
 use crate::driver::DriverActor;
@@ -32,7 +33,7 @@ use crate::driver::job_scheduler::state::{
     TaskRegionState, TaskState,
 };
 use crate::driver::job_scheduler::topology::{TaskRegionTopology, TaskTopology};
-use crate::driver::job_scheduler::{JobAction, JobScheduler, JobState, adaptive};
+use crate::driver::job_scheduler::{JobAction, JobScheduler, JobState, adaptive, speculation};
 use crate::driver::output::{JobOutputOutcome, build_job_output};
 use crate::error::{ExecutionError, ExecutionResult};
 use crate::id::{JobId, TaskKey, TaskKeyDisplay, TaskStreamKey};
@@ -238,6 +239,17 @@ impl JobScheduler {
         message: Option<String>,
         cause: Option<CommonErrorCause>,
     ) {
+        self.update_task_at(key, state, message, cause, Instant::now());
+    }
+
+    pub(crate) fn update_task_at(
+        &mut self,
+        key: &TaskKey,
+        state: TaskState,
+        message: Option<String>,
+        cause: Option<CommonErrorCause>,
+        now: Instant,
+    ) {
         let event_reporter = self.event_reporter.clone();
         let session_id = self.options.session_id.clone();
         let Some(attempt) = self
@@ -251,6 +263,22 @@ impl JobScheduler {
             return;
         };
         attempt.state = attempt.state.consolidate(state);
+        match attempt.state {
+            TaskState::Running => {
+                if attempt.started_at.is_none() {
+                    attempt.started_at = Some(now);
+                }
+            }
+            TaskState::Succeeded => {
+                if attempt.duration.is_none() {
+                    attempt.duration = attempt
+                        .started_at
+                        .map(|started| now.saturating_duration_since(started));
+                }
+            }
+            TaskState::Created | TaskState::Scheduled | TaskState::Failed | TaskState::Canceled => {
+            }
+        }
         attempt.messages.extend(message);
         if let Some(cause) = cause {
             attempt.cause = Some(cause);
@@ -264,6 +292,32 @@ impl JobScheduler {
             status: attempt.state.status().to_string(),
             updated_at: Utc::now(),
         });
+    }
+
+    /// Returns whether any job is currently in the [`JobState::Running`] state.
+    pub fn has_active_jobs(&self) -> bool {
+        self.jobs
+            .values()
+            .any(|job| matches!(job.state, JobState::Running { .. }))
+    }
+
+    /// Identifies straggler tasks in active stages and creates speculative backup attempts.
+    pub fn find_speculative_tasks(
+        &mut self,
+        now: Instant,
+        assignments: &dyn TaskAssignmentGetter,
+    ) -> Vec<TaskRegion> {
+        let Some(options) = self.options.speculation else {
+            return vec![];
+        };
+        speculation::find_speculative_tasks(
+            &mut self.jobs,
+            &options,
+            now,
+            assignments,
+            &self.event_reporter,
+            &self.options.session_id,
+        )
     }
 
     /// Records the shuffle output statistics reported by a succeeded task attempt.
@@ -497,7 +551,8 @@ impl JobScheduler {
     fn update_task_regions(job: &mut JobDescriptor, task_max_attempts: usize) {
         for (r, region) in job.topology.regions.iter().enumerate() {
             let failed = region.tasks.iter().any(|t| {
-                let attempts = &job.stages[t.stage].tasks[t.partition].attempts;
+                let task = &job.stages[t.stage].tasks[t.partition];
+                let attempts = &task.attempts;
                 // A terminal cause can arrive after the attempt was canceled or replaced.
                 if attempts.iter().any(|attempt| {
                     attempt
@@ -507,9 +562,12 @@ impl JobScheduler {
                 }) {
                     return true;
                 }
+                if task.has_active_attempt() || task.latest_succeeded_attempt().is_some() {
+                    return false;
+                }
                 if let Some(attempt) = attempts.last()
                     && matches!(attempt.state, TaskState::Failed | TaskState::Canceled)
-                    && attempts.len() >= task_max_attempts
+                    && attempts.iter().filter(|a| !a.speculative).count() >= task_max_attempts
                 {
                     return true;
                 }
@@ -521,9 +579,8 @@ impl JobScheduler {
             }
             let succeeded = region.tasks.iter().all(|t| {
                 job.stages[t.stage].tasks[t.partition]
-                    .attempts
-                    .last()
-                    .is_some_and(|x| matches!(x.state, TaskState::Succeeded))
+                    .latest_succeeded_attempt()
+                    .is_some()
             });
             if succeeded {
                 job.regions[r].state = TaskRegionState::Succeeded;
@@ -541,17 +598,55 @@ impl JobScheduler {
     ) -> Vec<JobAction> {
         let mut actions = vec![];
 
+        // When any attempt of a task succeeds (e.g., primary or speculative backup),
+        // cancel all slower sibling attempts cleanly without failing the task or stage.
+        for (s, stage) in job.stages.iter_mut().enumerate() {
+            if !matches!(stage.state, StageState::Active) {
+                continue;
+            }
+            for (p, task) in stage.tasks.iter_mut().enumerate() {
+                if task.latest_succeeded_attempt().is_none() {
+                    continue;
+                }
+                for (a, attempt) in task.attempts.iter_mut().enumerate() {
+                    if !attempt.state.is_terminal() {
+                        attempt.state = TaskState::Canceled;
+                        event_reporter.report(SystemEvent::TaskUpdated {
+                            session_id: session_id.to_string(),
+                            job_id: u64::from(job_id),
+                            stage: s as u64,
+                            partition: p as u64,
+                            attempt: a as u64,
+                            status: attempt.state.status().to_string(),
+                            updated_at: Utc::now(),
+                        });
+                        actions.push(JobAction::CancelTask {
+                            key: TaskKey {
+                                job_id,
+                                stage: s,
+                                partition: p,
+                                attempt: a,
+                            },
+                        });
+                    }
+                }
+            }
+        }
+
         for region in &job.topology.regions {
             let failed = region.tasks.iter().any(|t| {
-                let attempts = &job.stages[t.stage].tasks[t.partition].attempts;
+                let task = &job.stages[t.stage].tasks[t.partition];
+                let attempts = &task.attempts;
                 attempts.iter().any(|attempt| {
                     attempt
                         .cause
                         .as_ref()
                         .is_some_and(|cause| !cause.is_retryable())
-                }) || attempts
-                    .last()
-                    .is_some_and(|attempt| matches!(attempt.state, TaskState::Failed))
+                }) || (!task.has_active_attempt()
+                    && task.latest_succeeded_attempt().is_none()
+                    && attempts
+                        .last()
+                        .is_some_and(|attempt| matches!(attempt.state, TaskState::Failed)))
             });
 
             if failed {
@@ -670,13 +765,12 @@ impl JobScheduler {
                 continue;
             }
 
-            if region.tasks.iter().any(|t| {
-                job.stages[t.stage].tasks[t.partition]
-                    .attempts
-                    .last()
-                    .is_some_and(|x| !x.state.is_terminal())
-            }) {
-                // The latest task attempt is still active, so the region must have been
+            if region
+                .tasks
+                .iter()
+                .any(|t| job.stages[t.stage].tasks[t.partition].has_active_attempt())
+            {
+                // An active task attempt exists, so the region must have been
                 // scheduled already.
                 continue;
             }
@@ -689,6 +783,9 @@ impl JobScheduler {
                     cause: None,
                     job_output_fetched: false,
                     shuffle_stats: None,
+                    started_at: None,
+                    duration: None,
+                    speculative: false,
                 });
                 event_reporter.report(SystemEvent::TaskCreated {
                     session_id: session_id.to_string(),
@@ -772,7 +869,14 @@ impl JobScheduler {
                 .filter(|entries| !entries.is_empty())
             {
                 let affinity = Self::compute_task_set_affinity(job, &entries);
-                tasks.push((key.placement, TaskSet { entries, affinity }));
+                tasks.push((
+                    key.placement,
+                    TaskSet {
+                        entries,
+                        affinity,
+                        excluded_workers: vec![],
+                    },
+                ));
             }
         }
 
@@ -855,9 +959,10 @@ impl JobScheduler {
             let partitions = stage.plan.output_partitioning().partition_count();
             let channels = stage.distribution.channels();
             for (p, task) in job.stages[s].tasks[..partitions].iter_mut().enumerate() {
-                let Some((attempt, head)) = task.attempts.split_last_mut() else {
+                let Some(attempt_idx) = task.effective_attempt() else {
                     continue;
                 };
+                let attempt = &mut task.attempts[attempt_idx];
                 if !matches!(attempt.state, TaskState::Running | TaskState::Succeeded)
                     || attempt.job_output_fetched
                 {
@@ -869,7 +974,7 @@ impl JobScheduler {
                         job_id,
                         stage: s,
                         partition: p,
-                        attempt: head.len(),
+                        attempt: attempt_idx,
                         channel: c,
                     });
                 }
@@ -1204,7 +1309,7 @@ impl JobScheduler {
         job.stages
             .get(stage)
             .and_then(|stage| stage.tasks.get(partition))
-            .and_then(|task| task.attempts.split_last().map(|(_, head)| head.len()))
+            .and_then(|task| task.effective_attempt())
     }
 }
 
@@ -2207,6 +2312,9 @@ pub(super) mod tests {
             cause,
             job_output_fetched: false,
             shuffle_stats: None,
+            started_at: None,
+            duration: None,
+            speculative: false,
         };
         for _ in 0..2 {
             job.stages[0].tasks[0].attempts.push(attempt(
@@ -2355,6 +2463,9 @@ pub(super) mod tests {
             cause: None,
             job_output_fetched: false,
             shuffle_stats: None,
+            started_at: None,
+            duration: None,
+            speculative: false,
         };
         for stage in &mut job.stages {
             for task in &mut stage.tasks {
@@ -2641,6 +2752,9 @@ pub(super) mod tests {
             cause,
             job_output_fetched: false,
             shuffle_stats: None,
+            started_at: None,
+            duration: None,
+            speculative: false,
         };
 
         // Stage 0 partitions (0, 0) and (0, 1) each fail twice while consumer Stage 1 (1, 0)
@@ -3300,6 +3414,9 @@ pub(super) mod tests {
                 channel_bytes: vec![bytes, 2 * bytes],
                 channel_records: vec![1, 2],
             }),
+            started_at: None,
+            duration: None,
+            speculative: false,
         };
         let stage = &mut job.stages[0];
         assert_eq!(stage.tasks.len(), 2);
@@ -3490,6 +3607,9 @@ pub(super) mod tests {
                         channel_bytes: vec![bytes],
                         channel_records: vec![1],
                     }),
+                    started_at: None,
+                    duration: None,
+                    speculative: false,
                 });
             }
         }

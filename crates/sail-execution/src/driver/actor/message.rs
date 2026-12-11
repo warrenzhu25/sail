@@ -93,6 +93,8 @@ pub enum DriverMessage {
     ProbePendingTask {
         key: TaskKey,
     },
+    /// Periodically checks active stages for straggler tasks when speculation is enabled.
+    CheckSpeculation,
     /// The number of partitions that the driver has read from the split points of a
     /// range shuffle.
     RangeSplitPointsRead {
@@ -183,6 +185,7 @@ impl SpanAssociation for DriverMessage {
             DriverMessage::CleanUpJob { .. } => "CleanUpJob",
             DriverMessage::UpdateTask { .. } => "UpdateTask",
             DriverMessage::ProbePendingTask { .. } => "ProbePendingTask",
+            DriverMessage::CheckSpeculation => "CheckSpeculation",
             DriverMessage::RangeSplitPointsRead { .. } => "RangeSplitPointsRead",
             DriverMessage::FetchDriverStream { .. } => "FetchDriverStream",
             DriverMessage::FetchWorkerStreams { .. } => "FetchWorkerStreams",
@@ -340,6 +343,7 @@ impl SpanAssociation for DriverMessage {
                 p.push((SpanAttribute::EXECUTION_PARTITION, partition.to_string()));
                 p.push((SpanAttribute::EXECUTION_ATTEMPT, attempt.to_string()));
             }
+            DriverMessage::CheckSpeculation => {}
             DriverMessage::Shutdown { .. } => {}
         }
         p.into_iter().map(|(k, v)| (k.into(), v.into()))

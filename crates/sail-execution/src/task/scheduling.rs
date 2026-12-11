@@ -34,6 +34,9 @@ pub struct TaskSet {
     /// used by the task assigner to prefer the same worker across repeated queries for cache
     /// locality.
     pub affinity: Option<u64>,
+    /// Workers to avoid when assigning this task set if another worker has a free slot
+    /// (used by speculative execution to run backup attempts away from the straggler's worker).
+    pub excluded_workers: Vec<WorkerId>,
 }
 
 /// A single task within a task set, pairing a task key with its output stream kind.

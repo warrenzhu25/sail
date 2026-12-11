@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use datafusion::execution::TaskContext;
 use datafusion::physical_plan::ExecutionPlanProperties;
 use sail_common_datafusion::catalog::TableAccessCleanup;
 use sail_common_datafusion::error::CommonErrorCause;
 use sail_data_source::listing::commit::AbortedWriteCleanup;
+use tokio::time::Instant;
 
 use crate::driver::job_scheduler::topology::JobTopology;
 use crate::driver::output::{JobOutputManager, JobOutputOutcome};
@@ -281,6 +283,41 @@ impl TaskDescriptor {
     fn new_tasks(partitions: usize) -> Vec<Self> {
         (0..partitions).map(|_| Self { attempts: vec![] }).collect()
     }
+
+    /// Returns the index of the latest succeeded attempt in the current execution wave
+    /// (ignoring trailing speculative attempts that were canceled or failed after a sibling
+    /// succeeded).
+    pub fn latest_succeeded_attempt(&self) -> Option<usize> {
+        for (idx, attempt) in self.attempts.iter().enumerate().rev() {
+            if matches!(attempt.state, TaskState::Succeeded) {
+                return Some(idx);
+            }
+            if !attempt.speculative {
+                return None;
+            }
+        }
+        None
+    }
+
+    /// Whether any attempt of this task is still active (non-terminal).
+    pub fn has_active_attempt(&self) -> bool {
+        self.attempts.iter().any(|a| !a.state.is_terminal())
+    }
+
+    /// The number of currently active (non-terminal) attempts of this task.
+    pub fn active_attempt_count(&self) -> usize {
+        self.attempts
+            .iter()
+            .filter(|a| !a.state.is_terminal())
+            .count()
+    }
+
+    /// The attempt index to use when reading this task's output: prefers the latest succeeded
+    /// attempt in the current wave, falling back to the last attempt.
+    pub fn effective_attempt(&self) -> Option<usize> {
+        self.latest_succeeded_attempt()
+            .or_else(|| self.attempts.len().checked_sub(1))
+    }
 }
 
 #[derive(Debug)]
@@ -294,6 +331,12 @@ pub struct TaskAttemptDescriptor {
     pub job_output_fetched: bool,
     /// The shuffle output statistics reported by the task attempt when it succeeded.
     pub shuffle_stats: Option<TaskShuffleStats>,
+    /// When this attempt entered the `Running` state.
+    pub started_at: Option<Instant>,
+    /// Observed execution duration from `Running` to `Succeeded`.
+    pub duration: Option<Duration>,
+    /// Whether this attempt was launched speculatively for straggler mitigation.
+    pub speculative: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

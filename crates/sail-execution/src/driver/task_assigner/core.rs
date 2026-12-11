@@ -350,22 +350,28 @@ impl TaskSlotAssigner {
         }
     }
 
-    fn next_least_loaded(&mut self) -> Option<(WorkerId, usize)> {
+    fn next_least_loaded<F: Fn(WorkerId) -> bool>(&mut self, allow: F) -> Option<(WorkerId, usize)> {
         // All workers have the same slot capacity. Prefer the least occupied
         // worker, accounting for both existing tasks and this assignment batch.
         self.slots
             .iter_mut()
+            .filter(|(worker_id, _)| allow(*worker_id))
             .max_by_key(|(_, slots)| slots.len())
             .and_then(|(worker_id, slots)| slots.pop().map(|slot| (*worker_id, slot)))
     }
 
-    fn next(&mut self, affinity: Option<u64>) -> Option<(WorkerId, usize)> {
+    fn next_with_filter<F: Fn(WorkerId) -> bool>(
+        &mut self,
+        affinity: Option<u64>,
+        allow: F,
+    ) -> Option<(WorkerId, usize)> {
         if self.cache_aware
             && let Some(affinity) = affinity
             && let Some(preferred) = self
                 .active_workers
                 .iter()
                 .copied()
+                .filter(|&w| allow(w))
                 .max_by_key(|&w| (hrw_score(affinity, w), u64::from(w)))
             && let Some((worker_id, slots)) =
                 self.slots.iter_mut().find(|(id, _)| *id == preferred)
@@ -373,7 +379,21 @@ impl TaskSlotAssigner {
         {
             return Some((*worker_id, slot));
         }
-        self.next_least_loaded()
+        self.next_least_loaded(allow)
+    }
+
+    fn next(
+        &mut self,
+        affinity: Option<u64>,
+        excluded_workers: &[WorkerId],
+    ) -> Option<(WorkerId, usize)> {
+        if let Some(res) = self.next_with_filter(affinity, |w| !excluded_workers.contains(&w)) {
+            return Some(res);
+        }
+        if !excluded_workers.is_empty() {
+            return self.next_with_filter(affinity, |_| true);
+        }
+        None
     }
 
     fn try_assign_task_region(
@@ -391,7 +411,8 @@ impl TaskSlotAssigner {
                     });
                 }
                 TaskPlacement::Worker => {
-                    if let Some((worker_id, slot)) = self.next(set.affinity) {
+                    if let Some((worker_id, slot)) = self.next(set.affinity, &set.excluded_workers)
+                    {
                         assignments.push(TaskSetAssignment {
                             set: set.clone(),
                             assignment: TaskAssignment::Worker { worker_id, slot },
@@ -444,6 +465,7 @@ mod tests {
                                 output: TaskOutputKind::Local,
                             }],
                             affinity: None,
+                            excluded_workers: vec![],
                         },
                     )
                 })
@@ -615,6 +637,7 @@ mod tests {
                                 output: TaskOutputKind::Local,
                             }],
                             affinity: Some(affinity),
+                            excluded_workers: vec![],
                         },
                     )
                 })

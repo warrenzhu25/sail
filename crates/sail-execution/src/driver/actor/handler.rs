@@ -297,6 +297,7 @@ impl DriverActor {
             self.refresh_job(ctx, *job_id);
             self.run_tasks(ctx);
             self.reconcile_worker_demands(ctx);
+            self.schedule_speculation_probe(ctx);
         }
         let _ = result.send(out.map(|(_, stream)| stream));
         ActorAction::Continue
@@ -367,6 +368,7 @@ impl DriverActor {
                 }
                 self.unassign_task(ctx, &key);
                 self.refresh_job(ctx, key.job_id);
+                self.check_speculation(ctx);
                 self.run_tasks(ctx);
                 self.reconcile_worker_demands(ctx);
             }
@@ -383,6 +385,7 @@ impl DriverActor {
                     .update_task(&key, TaskState::Failed, message, cause);
                 self.unassign_task(ctx, &key);
                 self.refresh_job(ctx, key.job_id);
+                self.check_speculation(ctx);
                 self.run_tasks(ctx);
                 self.reconcile_worker_demands(ctx);
             }
@@ -429,6 +432,46 @@ impl DriverActor {
         self.run_tasks(ctx);
         self.reconcile_worker_demands(ctx);
         ActorAction::Continue
+    }
+
+    pub(super) fn handle_check_speculation(&mut self, ctx: &mut ActorContext<Self>) -> ActorAction {
+        self.speculation_probe_scheduled = false;
+        self.check_speculation(ctx);
+        if self.job_scheduler.has_active_jobs() {
+            self.schedule_speculation_probe(ctx);
+        }
+        ActorAction::Continue
+    }
+
+    fn schedule_speculation_probe(&mut self, ctx: &mut ActorContext<Self>) {
+        if self.speculation_probe_scheduled {
+            return;
+        }
+        let Some(options) = self.options.speculation else {
+            return;
+        };
+        let interval = options
+            .min_threshold
+            .max(std::time::Duration::from_millis(100));
+        self.speculation_probe_scheduled = true;
+        ctx.send_with_delay(DriverMessage::CheckSpeculation, interval);
+    }
+
+    fn check_speculation(&mut self, ctx: &mut ActorContext<Self>) {
+        if self.options.speculation.is_none() {
+            return;
+        }
+        let regions = self
+            .job_scheduler
+            .find_speculative_tasks(Instant::now(), &self.task_assigner);
+        if regions.is_empty() {
+            return;
+        }
+        for region in regions {
+            self.run_job_action(ctx, JobAction::ScheduleTaskRegion { region });
+        }
+        self.run_tasks(ctx);
+        self.reconcile_worker_demands(ctx);
     }
 
     pub(super) fn handle_probe_pending_task(

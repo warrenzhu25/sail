@@ -80,6 +80,9 @@ pub fn bench_aqe_coalesce_decision(
                     channel_bytes: vec![bytes_per_partition],
                     channel_records: vec![200],
                 }),
+                started_at: None,
+                duration: None,
+                speculative: false,
             });
         }
     }
@@ -206,6 +209,9 @@ pub fn bench_aqe_broadcast_decision(
                     channel_bytes: vec![bytes],
                     channel_records: vec![1],
                 }),
+                started_at: None,
+                duration: None,
+                speculative: false,
             });
         }
     }
@@ -298,6 +304,7 @@ pub fn bench_task_assignment(
                                 output: TaskOutputKind::Storage,
                             }],
                             affinity: Some(0x9e37_79b9_7f4a_7c15u64.wrapping_mul(p as u64 + 1)),
+                            excluded_workers: vec![],
                         },
                     )
                 })

@@ -9,7 +9,9 @@ use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
 pub(crate) use message::{DriverMessage, TaskStatus};
-pub use options::{AdaptiveCoalesceOptions, DriverComponents, DriverOptions, SkewJoinOptions};
+pub use options::{
+    AdaptiveCoalesceOptions, DriverComponents, DriverOptions, SkewJoinOptions, SpeculationOptions,
+};
 use sail_celeborn::lifecycle::LocalLifecycleManager;
 use sail_common::actor::ActorHandle;
 use sail_object_store::VendedObjectStores;
@@ -41,6 +43,8 @@ pub struct DriverActor {
     /// `ClusterJobRunner` tests).
     vended_object_stores: Arc<OnceLock<Arc<VendedObjectStores>>>,
     activated: bool,
+    /// Whether a periodic speculation check timer is currently scheduled.
+    speculation_probe_scheduled: bool,
     /// The sequence number corresponding to the last task status update from the worker.
     /// A different sequence number is tracked for each attempt.
     task_sequences: HashMap<TaskKey, u64>,

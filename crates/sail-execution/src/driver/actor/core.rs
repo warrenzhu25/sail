@@ -62,6 +62,7 @@ impl Actor for DriverActor {
             extensions: Default::default(),
             vended_object_stores,
             activated: false,
+            speculation_probe_scheduled: false,
             task_sequences: HashMap::new(),
             dynamic_filters: Default::default(),
             shutdown_notifier: None,
@@ -207,6 +208,7 @@ impl Actor for DriverActor {
                 },
             ),
             DriverMessage::ProbePendingTask { key } => self.handle_probe_pending_task(ctx, key),
+            DriverMessage::CheckSpeculation => self.handle_check_speculation(ctx),
             DriverMessage::RangeSplitPointsRead {
                 job_id,
                 shuffle,

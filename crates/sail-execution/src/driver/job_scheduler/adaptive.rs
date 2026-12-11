@@ -24,7 +24,7 @@ use log::{debug, warn};
 
 use crate::driver::actor::{AdaptiveCoalesceOptions, SkewJoinOptions};
 use crate::driver::job_scheduler::state::{
-    CoalescedPartition, JobDescriptor, StageCoalesce, TaskDescriptor, TaskRegionState, TaskState,
+    CoalescedPartition, JobDescriptor, StageCoalesce, TaskDescriptor, TaskRegionState,
 };
 use crate::id::JobId;
 use crate::job_graph::{InputMode, OutputMode};
@@ -91,10 +91,8 @@ fn partition_bytes(job: &JobDescriptor, stage: usize) -> Option<Vec<u64>> {
         .tasks
         .iter()
         .map(|task| {
-            let attempt = task.attempts.last()?;
-            if !matches!(attempt.state, TaskState::Succeeded) {
-                return None;
-            }
+            let idx = task.latest_succeeded_attempt()?;
+            let attempt = task.attempts.get(idx)?;
             Some(attempt.shuffle_stats.as_ref()?.channel_bytes.iter().sum())
         })
         .collect()
@@ -710,6 +708,7 @@ pub(crate) fn coalesce_job_stages(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::driver::job_scheduler::state::TaskState;
 
     #[test]
     fn test_coalesce_partitions() {
@@ -770,6 +769,9 @@ mod tests {
                         channel_bytes: vec![b],
                         channel_records: vec![1],
                     }),
+                    started_at: None,
+                    duration: None,
+                    speculative: false,
                 });
             }
         }
@@ -1119,6 +1121,9 @@ mod tests {
                         channel_bytes: vec![bytes],
                         channel_records: vec![1],
                     }),
+                    started_at: None,
+                    duration: None,
+                    speculative: false,
                 });
             }
         }
@@ -1351,6 +1356,9 @@ mod tests {
                         channel_bytes: vec![100 * 1024], // 100 KiB per partition
                         channel_records: vec![1000],
                     }),
+                    started_at: None,
+                    duration: None,
+                    speculative: false,
                 });
             }
         }
@@ -1538,6 +1546,7 @@ mod tests {
                             }],
                             // Deterministic file-scan affinity key per partition.
                             affinity: Some(0x9e37_79b9_7f4a_7c15u64.wrapping_mul(p as u64 + 1)),
+                            excluded_workers: vec![],
                         },
                     )
                 })

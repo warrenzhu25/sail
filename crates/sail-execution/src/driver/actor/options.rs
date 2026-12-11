@@ -37,6 +37,7 @@ pub struct DriverOptions {
     pub task_max_attempts: usize,
     pub shuffle_backend: ShuffleBackendKind,
     pub adaptive_coalesce: Option<AdaptiveCoalesceOptions>,
+    pub speculation: Option<SpeculationOptions>,
     pub enable_distributed_dynamic_filter_pushdown: bool,
     pub rpc_retry_strategy: RetryStrategy,
     pub runtime: RuntimeHandle,
@@ -60,6 +61,17 @@ pub struct SkewJoinOptions {
     pub threshold_bytes: u64,
 }
 
+/// Options for speculative execution of straggler tasks.
+#[derive(Debug, Clone, Copy)]
+pub struct SpeculationOptions {
+    /// Minimum fraction of tasks in a stage that must succeed before speculation activates.
+    pub quantile: f64,
+    /// A running task is a straggler if its elapsed time exceeds `multiplier * median_duration`.
+    pub multiplier: f64,
+    /// Minimum median succeeded task duration required before speculation activates.
+    pub min_threshold: Duration,
+}
+
 pub struct DriverComponents {
     pub worker_manager: Box<dyn WorkerManager>,
     pub event_reporter: SystemEventReporter,
@@ -78,6 +90,27 @@ impl DriverOptions {
                 "worker task slots must be greater than zero".to_string(),
             ));
         }
+        let speculation = if config.cluster.speculation_enabled {
+            let quantile = config.cluster.speculation_quantile;
+            if !quantile.is_finite() || quantile <= 0.0 || quantile > 1.0 {
+                return Err(ExecutionError::InvalidArgument(format!(
+                    "speculation quantile must be in (0.0, 1.0], got {quantile}"
+                )));
+            }
+            let multiplier = config.cluster.speculation_multiplier;
+            if !multiplier.is_finite() || multiplier < 1.0 {
+                return Err(ExecutionError::InvalidArgument(format!(
+                    "speculation multiplier must be >= 1.0, got {multiplier}"
+                )));
+            }
+            Some(SpeculationOptions {
+                quantile,
+                multiplier,
+                min_threshold: Duration::from_millis(config.cluster.speculation_min_threshold_ms),
+            })
+        } else {
+            None
+        };
         Ok(Self {
             enable_tls: config.cluster.enable_tls,
             session_id,
@@ -135,6 +168,7 @@ impl DriverOptions {
                         .adaptive_broadcast_join_threshold_bytes,
                 }
             }),
+            speculation,
             enable_distributed_dynamic_filter_pushdown: config
                 .optimizer
                 .enable_distributed_dynamic_filter_pushdown,
