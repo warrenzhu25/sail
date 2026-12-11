@@ -5,6 +5,8 @@ use std::sync::Arc;
 
 use chrono::Utc;
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+use datafusion::datasource::physical_plan::FileScanConfig;
+use datafusion::datasource::source::DataSourceExec;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_expr::Partitioning;
 use datafusion::physical_plan::display::DisplayableExecutionPlan;
@@ -731,11 +733,75 @@ impl JobScheduler {
                 .into_iter()
                 .filter(|entries| !entries.is_empty())
             {
-                tasks.push((key.placement, TaskSet { entries }));
+                let affinity = Self::compute_task_set_affinity(job, &entries);
+                tasks.push((key.placement, TaskSet { entries, affinity }));
             }
         }
 
         TaskRegion { tasks }
+    }
+
+    /// Computes a deterministic 64-bit cache-affinity key for a task set by hashing the
+    /// object-store file locations (and byte ranges, if split) of any [`FileScanConfig`]
+    /// partition read by the tasks in `entries`. Returns `None` when no file scan is present.
+    fn compute_task_set_affinity(job: &JobDescriptor, entries: &[TaskSetEntry]) -> Option<u64> {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut found = false;
+        for entry in entries {
+            if let Some(stage) = job.graph.stages().get(entry.key.stage)
+                && let Some(stage_affinity) =
+                    Self::extract_stage_partition_affinity(&stage.plan, entry.key.partition)
+            {
+                hash ^= stage_affinity;
+                hash = hash.wrapping_mul(0x0100_0000_01b3);
+                found = true;
+            }
+        }
+        found.then_some(hash)
+    }
+
+    /// Extracts a deterministic FNV-1a 64-bit affinity key from any [`DataSourceExec`] backed
+    /// by a [`FileScanConfig`] in `plan` for the given `partition`.
+    fn extract_stage_partition_affinity(
+        plan: &Arc<dyn ExecutionPlan>,
+        partition: usize,
+    ) -> Option<u64> {
+        const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+        const FNV_PRIME: u64 = 0x0100_0000_01b3;
+
+        let mut hash = FNV_OFFSET_BASIS;
+        let mut found = false;
+
+        let mix_bytes = |h: &mut u64, bytes: &[u8]| {
+            for &b in bytes {
+                *h ^= u64::from(b);
+                *h = h.wrapping_mul(FNV_PRIME);
+            }
+            // Separator byte to avoid ambiguity between concatenated strings.
+            *h ^= 0xff;
+            *h = h.wrapping_mul(FNV_PRIME);
+        };
+
+        let _ = plan.apply(|node| {
+            if let Some(source) = node.downcast_ref::<DataSourceExec>()
+                && let Some(config) = source.data_source().downcast_ref::<FileScanConfig>()
+                && let Some(file_group) = config.file_groups.get(partition)
+                && !file_group.files().is_empty()
+            {
+                mix_bytes(&mut hash, config.object_store_url.as_str().as_bytes());
+                for file in file_group.files() {
+                    mix_bytes(&mut hash, file.object_meta.location.as_ref().as_bytes());
+                    if let Some(range) = &file.range {
+                        mix_bytes(&mut hash, &range.start.to_le_bytes());
+                        mix_bytes(&mut hash, &range.end.to_le_bytes());
+                    }
+                }
+                found = true;
+            }
+            Ok(TreeNodeRecursion::Continue)
+        });
+
+        found.then_some(hash)
     }
 
     fn extend_job_output(job_id: JobId, job: &mut JobDescriptor) -> Vec<JobAction> {
@@ -3081,6 +3147,61 @@ pub(super) mod tests {
             !cleanups[0].writer_stages.is_empty(),
             "staged writer stage must be registered for late abort cleanup"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn extract_stage_partition_affinity_tracks_file_scan_partitions()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::Arc;
+
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::datasource::listing::PartitionedFile;
+        use datafusion::datasource::object_store::ObjectStoreUrl;
+        use datafusion::datasource::physical_plan::{
+            FileGroup, FileScanConfigBuilder, ParquetSource,
+        };
+        use datafusion::datasource::source::DataSourceExec;
+        use datafusion::datasource::table_schema::TableSchema;
+        use datafusion::physical_plan::ExecutionPlan;
+        use datafusion::physical_plan::empty::EmptyExec;
+
+        use crate::driver::job_scheduler::JobScheduler;
+
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let empty: Arc<dyn ExecutionPlan> = Arc::new(EmptyExec::new(Arc::clone(&schema)));
+        assert_eq!(JobScheduler::extract_stage_partition_affinity(&empty, 0), None);
+
+        let build_scan = |url: &str, files: Vec<&str>| -> Arc<dyn ExecutionPlan> {
+            let groups = files
+                .into_iter()
+                .map(|path| FileGroup::from(vec![PartitionedFile::new(path, 1024)]))
+                .collect();
+            let config = FileScanConfigBuilder::new(
+                ObjectStoreUrl::parse(url).unwrap(),
+                Arc::new(ParquetSource::new(TableSchema::from(Arc::clone(&schema)))),
+            )
+            .with_file_groups(groups)
+            .build();
+            DataSourceExec::from_data_source(config)
+        };
+
+        let scan1 = build_scan("s3://bucket-a/", vec!["t/part-0.parquet", "t/part-1.parquet"]);
+        let scan2 = build_scan("s3://bucket-a/", vec!["t/part-0.parquet", "t/part-1.parquet"]);
+        let other_bucket =
+            build_scan("s3://bucket-b/", vec!["t/part-0.parquet", "t/part-1.parquet"]);
+
+        let a0 = JobScheduler::extract_stage_partition_affinity(&scan1, 0);
+        let a1 = JobScheduler::extract_stage_partition_affinity(&scan1, 1);
+        let a0_repeat = JobScheduler::extract_stage_partition_affinity(&scan2, 0);
+        let a0_other_bucket = JobScheduler::extract_stage_partition_affinity(&other_bucket, 0);
+
+        assert!(a0.is_some());
+        assert!(a1.is_some());
+        assert_eq!(a0, a0_repeat);
+        assert_ne!(a0, a1);
+        assert_ne!(a0, a0_other_bucket);
+        assert_eq!(JobScheduler::extract_stage_partition_affinity(&scan1, 2), None);
         Ok(())
     }
 }

@@ -6,6 +6,7 @@ use crate::driver::DriverOptions;
 pub struct TaskAssignerOptions {
     pub worker_task_slots: usize,
     pub worker_max_count: usize,
+    pub cache_aware_assignment: bool,
 }
 
 #[cfg(test)]
@@ -14,7 +15,13 @@ impl TaskAssignerOptions {
         Self {
             worker_task_slots,
             worker_max_count,
+            cache_aware_assignment: true,
         }
+    }
+
+    pub(super) fn with_cache_aware_assignment(mut self, enabled: bool) -> Self {
+        self.cache_aware_assignment = enabled;
+        self
     }
 }
 
@@ -23,6 +30,7 @@ impl From<&DriverOptions> for TaskAssignerOptions {
         Self {
             worker_task_slots: options.worker_task_slots,
             worker_max_count: options.worker_max_count,
+            cache_aware_assignment: true,
         }
     }
 }
