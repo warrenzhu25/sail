@@ -1353,4 +1353,94 @@ mod tests {
         );
         Ok(())
     }
+
+    #[test]
+    fn test_sort_merge_join_multi_way_is_reordered() -> Result<()> {
+        use datafusion::physical_plan::joins::SortMergeJoinExec;
+
+        let big = stats_leaf("big", 1_000_000, 1_000_000);
+        let med = stats_leaf("med", 10_000, 10_000);
+        let small = stats_leaf("small", 10, 10);
+
+        let smj_on = vec![(
+            Arc::new(Column::new("big_id", 0)) as Arc<dyn PhysicalExpr>,
+            Arc::new(Column::new("med_id", 0)) as Arc<dyn PhysicalExpr>,
+        )];
+        let smj = Arc::new(SortMergeJoinExec::try_new(
+            big,
+            med,
+            smj_on,
+            None,
+            JoinType::Inner,
+            vec![datafusion::arrow::compute::SortOptions::default()],
+            NullEquality::NullEqualsNothing,
+        )?) as Arc<dyn ExecutionPlan>;
+
+        let root = hash_inner_join(smj, small, "big_id", "small_id")?;
+
+        let reorder = JoinReorder::default();
+        let optimized = reorder.find_and_optimize_regions(root)?;
+
+        assert_eq!(optimized.name(), "ProjectionExec");
+        let join_tree = Arc::clone(optimized.children()[0]);
+        let shape_str = shape(&join_tree);
+        assert_eq!(
+            shape_str.matches("HJ(").count(),
+            2,
+            "expected 2 reordered join nodes, got {shape_str}"
+        );
+        for tag in ["big", "med", "small"] {
+            let needle = format!("R[{tag}]");
+            assert_eq!(
+                shape_str.matches(&needle).count(),
+                1,
+                "relation {tag} must appear exactly once in {shape_str}"
+            );
+        }
+
+        let outcomes = reorder.take_recorded_outcomes();
+        assert!(
+            outcomes
+                .iter()
+                .any(|o| o.relation_count == 3 && o.path == RegionOutcomePath::DpCompleted),
+            "expected DP completion over all 3 relations, got {outcomes:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_non_inner_sort_merge_join_remains_untouched() -> Result<()> {
+        use datafusion::physical_plan::joins::SortMergeJoinExec;
+
+        let a = stats_leaf("a", 1_000, 1_000);
+        let b = stats_leaf("b", 100, 100);
+        let c = stats_leaf("c", 10, 10);
+
+        let smj_on = vec![(
+            Arc::new(Column::new("a_id", 0)) as Arc<dyn PhysicalExpr>,
+            Arc::new(Column::new("b_id", 0)) as Arc<dyn PhysicalExpr>,
+        )];
+        let left_smj = Arc::new(SortMergeJoinExec::try_new(
+            a,
+            b,
+            smj_on,
+            None,
+            JoinType::Left,
+            vec![datafusion::arrow::compute::SortOptions::default()],
+            NullEquality::NullEqualsNothing,
+        )?) as Arc<dyn ExecutionPlan>;
+
+        let root = hash_inner_join(left_smj, c, "a_id", "c_id")?;
+        let original_shape = shape(&(root.clone() as Arc<dyn ExecutionPlan>));
+
+        let reorder = JoinReorder::default();
+        let optimized = reorder.find_and_optimize_regions(root)?;
+
+        assert_eq!(shape(&optimized), original_shape);
+        assert!(
+            reorder.take_recorded_outcomes().is_empty(),
+            "outer SortMergeJoinExec boundary leaves only 2 relations and must not reorder"
+        );
+        Ok(())
+    }
 }
