@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
+#[doc(hidden)]
+pub mod bench_support;
 pub mod driver;
 mod dynamic_filter;
 pub mod error;
