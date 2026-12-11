@@ -286,28 +286,25 @@ impl TaskAssigner {
 
     /// Builds a snapshot of available task slots across the driver and active workers for assignment.
     fn build_worker_task_slot_assigner(&self) -> TaskSlotAssigner {
-        let slots = self
-            .workers
-            .iter()
-            .filter_map(|(id, worker)| {
-                let slots = match worker {
-                    WorkerResource::Inactive => vec![],
-                    WorkerResource::Active {
-                        task_slots: slots, ..
-                    } => slots
+        let mut active_workers = Vec::new();
+        let mut slots = Vec::new();
+        for (id, worker) in &self.workers {
+            match worker {
+                WorkerResource::Inactive => {}
+                WorkerResource::Active { task_slots, .. } => {
+                    active_workers.push(*id);
+                    let vacant: Vec<usize> = task_slots
                         .iter()
                         .enumerate()
                         .filter_map(|(i, s)| s.is_vacant().then_some(i))
-                        .collect(),
-                };
-                if !slots.is_empty() {
-                    Some((*id, slots))
-                } else {
-                    None
+                        .collect();
+                    if !vacant.is_empty() {
+                        slots.push((*id, vacant));
+                    }
                 }
-            })
-            .collect::<Vec<_>>();
-        TaskSlotAssigner::new(slots)
+            }
+        }
+        TaskSlotAssigner::new(active_workers, slots, self.options.cache_aware_assignment)
     }
 }
 
@@ -317,24 +314,66 @@ impl TaskAssignmentGetter for TaskAssigner {
     }
 }
 
+/// SplitMix64 finalizer for uniform, deterministic 64-bit mixing.
+fn mix64(mut x: u64) -> u64 {
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+/// Computes the Rendezvous (Highest Random Weight) score for pairing an affinity key
+/// with a candidate worker.
+fn hrw_score(affinity: u64, worker_id: WorkerId) -> u64 {
+    mix64(affinity ^ mix64(u64::from(worker_id)))
+}
+
 /// Assigns task regions to driver or worker slots, consuming available slots as tasks are placed.
 struct TaskSlotAssigner {
+    /// All currently active workers (used as the Rendezvous hashing universe).
+    active_workers: Vec<WorkerId>,
     /// The available task slots on workers.
     slots: Vec<(WorkerId, Vec<usize>)>,
+    /// Whether to prefer the Rendezvous-hashed worker when a task set carries an affinity key.
+    cache_aware: bool,
 }
 
 impl TaskSlotAssigner {
-    fn new(slots: Vec<(WorkerId, Vec<usize>)>) -> Self {
-        Self { slots }
+    fn new(
+        active_workers: Vec<WorkerId>,
+        slots: Vec<(WorkerId, Vec<usize>)>,
+        cache_aware: bool,
+    ) -> Self {
+        Self {
+            active_workers,
+            slots,
+            cache_aware,
+        }
     }
 
-    fn next(&mut self) -> Option<(WorkerId, usize)> {
+    fn next_least_loaded(&mut self) -> Option<(WorkerId, usize)> {
         // All workers have the same slot capacity. Prefer the least occupied
         // worker, accounting for both existing tasks and this assignment batch.
         self.slots
             .iter_mut()
             .max_by_key(|(_, slots)| slots.len())
             .and_then(|(worker_id, slots)| slots.pop().map(|slot| (*worker_id, slot)))
+    }
+
+    fn next(&mut self, affinity: Option<u64>) -> Option<(WorkerId, usize)> {
+        if self.cache_aware
+            && let Some(affinity) = affinity
+            && let Some(preferred) = self
+                .active_workers
+                .iter()
+                .copied()
+                .max_by_key(|&w| (hrw_score(affinity, w), u64::from(w)))
+            && let Some((worker_id, slots)) =
+                self.slots.iter_mut().find(|(id, _)| *id == preferred)
+            && let Some(slot) = slots.pop()
+        {
+            return Some((*worker_id, slot));
+        }
+        self.next_least_loaded()
     }
 
     fn try_assign_task_region(
@@ -352,7 +391,7 @@ impl TaskSlotAssigner {
                     });
                 }
                 TaskPlacement::Worker => {
-                    if let Some((worker_id, slot)) = self.next() {
+                    if let Some((worker_id, slot)) = self.next(set.affinity) {
                         assignments.push(TaskSetAssignment {
                             set: set.clone(),
                             assignment: TaskAssignment::Worker { worker_id, slot },
@@ -404,6 +443,7 @@ mod tests {
                                 },
                                 output: TaskOutputKind::Local,
                             }],
+                            affinity: None,
                         },
                     )
                 })
@@ -554,5 +594,160 @@ mod tests {
                 .enqueue_tasks(&worker_region(10))
                 .is_ok()
         );
+    }
+
+    fn affinity_region(job_id: u64, affinities: &[u64]) -> TaskRegion {
+        TaskRegion {
+            tasks: affinities
+                .iter()
+                .enumerate()
+                .map(|(partition, &affinity)| {
+                    (
+                        TaskPlacement::Worker,
+                        TaskSet {
+                            entries: vec![TaskSetEntry {
+                                key: TaskKey {
+                                    job_id: JobId::from(job_id),
+                                    stage: 0,
+                                    partition,
+                                    attempt: 0,
+                                },
+                                output: TaskOutputKind::Local,
+                            }],
+                            affinity: Some(affinity),
+                        },
+                    )
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn cache_aware_assignment_maps_same_affinity_to_same_worker_across_queries() {
+        let mut assigner = task_assigner(8, 4);
+        for id in 1..=4 {
+            assigner.activate_worker(WorkerId::from(id));
+        }
+
+        let affinities: Vec<u64> = (0..16).map(|i| 0x1000_0000 + i * 31).collect();
+
+        // First query: record which worker each partition affinity lands on.
+        assert!(assigner.enqueue_tasks(&affinity_region(1, &affinities)).is_ok());
+        let first_run = assigner.assign_tasks();
+        assert_eq!(first_run.len(), affinities.len());
+        let first_workers: Vec<WorkerId> = first_run
+            .iter()
+            .map(|a| match a.assignment {
+                TaskAssignment::Worker { worker_id, .. } => worker_id,
+                TaskAssignment::Driver => unreachable!(),
+            })
+            .collect();
+
+        // Complete all tasks from job 1.
+        for a in &first_run {
+            for key in a.set.tasks() {
+                assigner.unassign_task(key);
+            }
+        }
+
+        // Second query with the same file-partition affinities must map every partition
+        // to the exact same worker, even though all 4 workers are idle.
+        assert!(assigner.enqueue_tasks(&affinity_region(2, &affinities)).is_ok());
+        let second_run = assigner.assign_tasks();
+        let second_workers: Vec<WorkerId> = second_run
+            .iter()
+            .map(|a| match a.assignment {
+                TaskAssignment::Worker { worker_id, .. } => worker_id,
+                TaskAssignment::Driver => unreachable!(),
+            })
+            .collect();
+        assert_eq!(first_workers, second_workers);
+    }
+
+    #[test]
+    fn cache_aware_assignment_falls_back_when_preferred_worker_is_full() {
+        let mut assigner = task_assigner(1, 3);
+        for id in 1..=3 {
+            assigner.activate_worker(WorkerId::from(id));
+        }
+
+        // Three tasks with the exact same affinity key: first gets preferred worker,
+        // remaining two must fall back cleanly to the other idle workers with zero stalling.
+        let region = affinity_region(1, &[42, 42, 42]);
+        assert!(assigner.enqueue_tasks(&region).is_ok());
+        let assignments = assigner.assign_tasks();
+        assert_eq!(assignments.len(), 3);
+
+        let workers: HashSet<WorkerId> = assignments
+            .iter()
+            .map(|a| match a.assignment {
+                TaskAssignment::Worker { worker_id, .. } => worker_id,
+                TaskAssignment::Driver => unreachable!(),
+            })
+            .collect();
+        assert_eq!(workers.len(), 3);
+    }
+
+    #[test]
+    fn cache_aware_assignment_minimal_remapping_on_worker_join_and_leave() {
+        let keys: Vec<u64> = (0..200).map(|i| 0xDEAD_BEEF_u64.wrapping_add(i * 97)).collect();
+
+        let map_keys = |worker_ids: &[u64]| -> Vec<WorkerId> {
+            let mut assigner = task_assigner(256, worker_ids.len());
+            for &id in worker_ids {
+                assigner.activate_worker(WorkerId::from(id));
+            }
+            assert!(assigner.enqueue_tasks(&affinity_region(1, &keys)).is_ok());
+            assigner
+                .assign_tasks()
+                .into_iter()
+                .map(|a| match a.assignment {
+                    TaskAssignment::Worker { worker_id, .. } => worker_id,
+                    TaskAssignment::Driver => unreachable!(),
+                })
+                .collect()
+        };
+
+        let base = map_keys(&[1, 2, 3, 4]);
+        let after_join = map_keys(&[1, 2, 3, 4, 5]);
+        let after_leave = map_keys(&[1, 2, 3]);
+
+        // When worker 5 joins, only keys that move to worker 5 may change; no key should
+        // jump between two existing workers.
+        let mut moved_to_new = 0usize;
+        for (old_w, new_w) in base.iter().zip(&after_join) {
+            if old_w != new_w {
+                assert_eq!(*new_w, WorkerId::from(5));
+                moved_to_new += 1;
+            }
+        }
+        // Roughly 1/5 (~40 of 200) should move; check generous statistical bounds.
+        assert!(moved_to_new > 10 && moved_to_new < 80, "moved_to_new={moved_to_new}");
+
+        // When worker 4 leaves, only keys previously on worker 4 may change.
+        for (old_w, new_w) in base.iter().zip(&after_leave) {
+            if *old_w != WorkerId::from(4) {
+                assert_eq!(old_w, new_w);
+            } else {
+                assert_ne!(*new_w, WorkerId::from(4));
+            }
+        }
+    }
+
+    #[test]
+    fn cache_aware_assignment_can_be_disabled_via_options() {
+        let mut assigner = TaskAssigner::new(
+            TaskAssignerOptions::new(4, 2).with_cache_aware_assignment(false),
+        );
+        assigner.activate_worker(WorkerId::from(1));
+        assigner.activate_worker(WorkerId::from(2));
+
+        // With cache-aware disabled, 4 tasks with the same affinity still balance evenly
+        // (2 per worker) instead of packing onto the single preferred worker.
+        let region = affinity_region(1, &[777, 777, 777, 777]);
+        assert!(assigner.enqueue_tasks(&region).is_ok());
+        assert_eq!(assigner.assign_tasks().len(), 4);
+        assert_eq!(assigner.find_worker_tasks(WorkerId::from(1)).len(), 2);
+        assert_eq!(assigner.find_worker_tasks(WorkerId::from(2)).len(), 2);
     }
 }

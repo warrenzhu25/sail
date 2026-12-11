@@ -30,6 +30,10 @@ pub struct TaskRegion {
 #[derive(Debug, Clone)]
 pub struct TaskSet {
     pub entries: Vec<TaskSetEntry>,
+    /// Optional deterministic affinity key (e.g. derived from scan file paths for this partition)
+    /// used by the task assigner to prefer the same worker across repeated queries for cache
+    /// locality.
+    pub affinity: Option<u64>,
 }
 
 /// A single task within a task set, pairing a task key with its output stream kind.
