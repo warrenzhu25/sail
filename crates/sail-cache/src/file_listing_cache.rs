@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::sync::RwLock;
-use std::time::Duration;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use datafusion::common::{HashMap, Result, TableReference};
 use datafusion::execution::cache::cache_manager::CachedFileList;
@@ -18,31 +19,26 @@ use sail_common_datafusion::extension::SessionExtension;
 struct CachedEntry {
     value: CachedFileList,
     size_bytes: usize,
+    inserted_at: Instant,
 }
 
 pub struct MokaFileListingCache {
-    objects: Cache<TableScopedPath, CachedEntry>,
+    objects: RwLock<Cache<TableScopedPath, CachedEntry>>,
     /// Synchronizes cache fills with invalidations so an in-flight listing that started before an
     /// invalidation cannot repopulate stale entries afterwards.
     ///
     /// Readers hold the read lock only for the brief in-memory generation check and insertion;
     /// invalidations hold the write lock while bumping the generation and evicting matching keys.
     invalidation: RwLock<u64>,
-    ttl: Option<Duration>,
-    max_entries: Option<u64>,
+    ttl: RwLock<Option<Duration>>,
+    max_entries: AtomicUsize,
 }
 
 impl MokaFileListingCache {
     const NAME: &'static str = "MokaFileListingCache";
 
-    pub fn new(ttl: Option<u64>, max_entries: Option<u64>) -> Self {
+    fn build_cache(max_entries: Option<u64>) -> Cache<TableScopedPath, CachedEntry> {
         let mut builder = Cache::builder();
-
-        let ttl = ttl.map(Duration::from_secs);
-        if let Some(ttl) = ttl {
-            debug!("Setting TTL for {} to {ttl:?}", Self::NAME);
-            builder = builder.time_to_live(ttl);
-        }
         if let Some(max_entries) = max_entries {
             debug!(
                 "Setting maximum number of entries for {} to {max_entries}",
@@ -50,13 +46,32 @@ impl MokaFileListingCache {
             );
             builder = builder.max_capacity(max_entries);
         }
+        builder.build()
+    }
+
+    pub fn new(ttl: Option<u64>, max_entries: Option<u64>) -> Self {
+        let ttl = ttl.map(Duration::from_secs);
+        if let Some(ttl) = ttl {
+            debug!("Setting TTL for {} to {ttl:?}", Self::NAME);
+        }
+        let limit = max_entries
+            .map(|limit| usize::try_from(limit).unwrap_or(usize::MAX))
+            .unwrap_or(usize::MAX);
 
         Self {
-            objects: builder.build(),
+            objects: RwLock::new(Self::build_cache(max_entries)),
             invalidation: RwLock::new(0),
-            ttl,
-            max_entries,
+            ttl: RwLock::new(ttl),
+            max_entries: AtomicUsize::new(limit),
         }
+    }
+
+    fn current_ttl(&self) -> Option<Duration> {
+        *self.ttl.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn is_expired(inserted_at: Instant, ttl: Option<Duration>, now: Instant) -> bool {
+        ttl.is_some_and(|ttl| now.saturating_duration_since(inserted_at) >= ttl)
     }
 
     /// Returns the current invalidation generation.
@@ -76,7 +91,9 @@ impl MokaFileListingCache {
         key: &TableScopedPath,
         value: CachedFileList,
     ) -> bool {
-        if self.max_entries == Some(0) {
+        if self.max_entries.load(Ordering::Relaxed) == 0
+            || self.current_ttl() == Some(Duration::ZERO)
+        {
             return false;
         }
         let size_bytes = value.size();
@@ -84,8 +101,15 @@ impl MokaFileListingCache {
         if *generation != expected_generation {
             return false;
         }
-        self.objects
-            .insert(key.clone(), CachedEntry { value, size_bytes });
+        let objects = self.objects.read().unwrap_or_else(|e| e.into_inner());
+        objects.insert(
+            key.clone(),
+            CachedEntry {
+                value,
+                size_bytes,
+                inserted_at: Instant::now(),
+            },
+        );
         true
     }
 
@@ -101,10 +125,11 @@ impl MokaFileListingCache {
                 let target_scope = crate::scope::invalidation_scope_key(base.as_ref());
                 let mut generation = self.invalidation.write().unwrap_or_else(|e| e.into_inner());
                 *generation = generation.wrapping_add(1);
-                for (key, _) in self.objects.iter() {
+                let objects = self.objects.read().unwrap_or_else(|e| e.into_inner());
+                for (key, _) in objects.iter() {
                     if crate::scope::key_matches_prefix(key.as_ref(), target_scope.as_ref(), prefix)
                     {
-                        self.objects.invalidate(key.as_ref());
+                        objects.invalidate(key.as_ref());
                     }
                 }
             }
@@ -115,9 +140,10 @@ impl MokaFileListingCache {
                 };
                 let mut generation = self.invalidation.write().unwrap_or_else(|e| e.into_inner());
                 *generation = generation.wrapping_add(1);
-                for (key, _) in self.objects.iter() {
+                let objects = self.objects.read().unwrap_or_else(|e| e.into_inner());
+                for (key, _) in objects.iter() {
                     if matcher.matches(key.as_ref()) {
-                        self.objects.invalidate(key.as_ref());
+                        objects.invalidate(key.as_ref());
                     }
                 }
             }
@@ -133,41 +159,78 @@ impl SessionExtension for MokaFileListingCache {
 
 impl DataFusionCache<TableScopedPath, CachedFileList> for MokaFileListingCache {
     fn get(&self, k: &TableScopedPath) -> Option<CachedFileList> {
-        self.objects.get(k).map(|entry| entry.value)
+        let ttl = self.current_ttl();
+        let objects = self.objects.read().unwrap_or_else(|e| e.into_inner());
+        let entry = objects.get(k)?;
+        if Self::is_expired(entry.inserted_at, ttl, Instant::now()) {
+            objects.invalidate(k);
+            return None;
+        }
+        Some(entry.value)
     }
 
     fn put(&self, key: &TableScopedPath, value: CachedFileList) -> Option<CachedFileList> {
-        if self.max_entries == Some(0) {
+        let ttl = self.current_ttl();
+        if self.max_entries.load(Ordering::Relaxed) == 0 || ttl == Some(Duration::ZERO) {
             return None;
         }
         let size_bytes = value.size();
+        let now = Instant::now();
         let _generation = self.invalidation.read().unwrap_or_else(|e| e.into_inner());
-        let previous = self.objects.get(key).map(|entry| entry.value);
-        self.objects
-            .insert(key.clone(), CachedEntry { value, size_bytes });
+        let objects = self.objects.read().unwrap_or_else(|e| e.into_inner());
+        let previous = objects
+            .get(key)
+            .filter(|entry| !Self::is_expired(entry.inserted_at, ttl, now))
+            .map(|entry| entry.value);
+        objects.insert(
+            key.clone(),
+            CachedEntry {
+                value,
+                size_bytes,
+                inserted_at: now,
+            },
+        );
         previous
     }
 
     fn remove(&self, k: &TableScopedPath) -> Option<CachedFileList> {
-        self.objects.remove(k).map(|entry| entry.value)
+        let ttl = self.current_ttl();
+        let objects = self.objects.read().unwrap_or_else(|e| e.into_inner());
+        objects
+            .remove(k)
+            .filter(|entry| !Self::is_expired(entry.inserted_at, ttl, Instant::now()))
+            .map(|entry| entry.value)
     }
 
     fn contains_key(&self, k: &TableScopedPath) -> bool {
-        self.objects.contains_key(k)
+        let ttl = self.current_ttl();
+        let objects = self.objects.read().unwrap_or_else(|e| e.into_inner());
+        match objects.get(k) {
+            Some(entry) if !Self::is_expired(entry.inserted_at, ttl, Instant::now()) => true,
+            Some(_) => {
+                objects.invalidate(k);
+                false
+            }
+            None => false,
+        }
     }
 
     fn len(&self) -> usize {
-        self.objects.entry_count() as usize
+        let objects = self.objects.read().unwrap_or_else(|e| e.into_inner());
+        objects.run_pending_tasks();
+        objects.entry_count() as usize
     }
 
     fn clear(&self) {
         let mut generation = self.invalidation.write().unwrap_or_else(|e| e.into_inner());
         *generation = generation.wrapping_add(1);
-        self.objects.invalidate_all();
+        let objects = self.objects.read().unwrap_or_else(|e| e.into_inner());
+        objects.invalidate_all();
         // Also evict any entries inserted in the same clock tick that survive `invalidate_all()`.
-        for (key, _) in self.objects.iter() {
-            self.objects.invalidate(key.as_ref());
+        for (key, _) in objects.iter() {
+            objects.invalidate(key.as_ref());
         }
+        objects.run_pending_tasks();
     }
 
     fn name(&self) -> String {
@@ -175,28 +238,65 @@ impl DataFusionCache<TableScopedPath, CachedFileList> for MokaFileListingCache {
     }
 
     fn cache_limit(&self) -> usize {
-        self.max_entries
-            .map(|limit| limit as usize)
-            .unwrap_or(usize::MAX)
+        self.max_entries.load(Ordering::Relaxed)
     }
 
     fn cache_ttl(&self) -> Option<Duration> {
-        self.ttl
+        self.current_ttl()
     }
 
-    fn update_cache_limit(&self, _limit: usize) {
-        // TODO: support dynamic update of cache limit
+    fn update_cache_limit(&self, limit: usize) {
+        self.max_entries.store(limit, Ordering::Relaxed);
+        let ttl = self.current_ttl();
+        let now = Instant::now();
+        let new_cache = Self::build_cache((limit != usize::MAX).then_some(limit as u64));
+        let mut objects = self.objects.write().unwrap_or_else(|e| e.into_inner());
+        if limit > 0 {
+            let mut entries: Vec<(TableScopedPath, CachedEntry)> = objects
+                .iter()
+                .filter(|(_, entry)| !Self::is_expired(entry.inserted_at, ttl, now))
+                .map(|(k, v)| (k.as_ref().clone(), v))
+                .collect();
+            // Retain the most recently inserted entries when shrinking.
+            entries.sort_by(|a, b| b.1.inserted_at.cmp(&a.1.inserted_at));
+            for (k, v) in entries.into_iter().take(limit) {
+                new_cache.insert(k, v);
+            }
+        }
+        new_cache.run_pending_tasks();
+        *objects = new_cache;
     }
 
-    fn update_cache_ttl(&self, _ttl: Option<Duration>) {
-        // TODO: support dynamic update of cache ttl
+    fn update_cache_ttl(&self, ttl: Option<Duration>) {
+        debug!("Updating TTL for {} to {ttl:?}", Self::NAME);
+        {
+            let mut guard = self.ttl.write().unwrap_or_else(|e| e.into_inner());
+            *guard = ttl;
+        }
+        if let Some(ttl) = ttl {
+            let now = Instant::now();
+            let objects = self.objects.read().unwrap_or_else(|e| e.into_inner());
+            for (key, entry) in objects.iter() {
+                if Self::is_expired(entry.inserted_at, Some(ttl), now) {
+                    objects.invalidate(key.as_ref());
+                }
+            }
+            objects.run_pending_tasks();
+        }
     }
 
     fn list_entries(&self) -> HashMap<TableScopedPath, CacheEntryInfo<CachedFileList>> {
-        self.objects
+        let ttl = self.current_ttl();
+        let now = Instant::now();
+        let objects = self.objects.read().unwrap_or_else(|e| e.into_inner());
+        objects
             .iter()
-            .map(|(table_scoped_path, entry)| {
-                (
+            .filter_map(|(table_scoped_path, entry)| {
+                if Self::is_expired(entry.inserted_at, ttl, now) {
+                    objects.invalidate(table_scoped_path.as_ref());
+                    return None;
+                }
+                Some((
                     table_scoped_path.as_ref().clone(),
                     CacheEntryInfo {
                         size_bytes: entry.size_bytes,
@@ -204,7 +304,7 @@ impl DataFusionCache<TableScopedPath, CachedFileList> for MokaFileListingCache {
                         hits: 0,
                         expires: None,
                     },
-                )
+                ))
             })
             .collect()
     }
@@ -212,9 +312,10 @@ impl DataFusionCache<TableScopedPath, CachedFileList> for MokaFileListingCache {
     fn drop_table_entries(&self, table_ref: &TableReference) -> Result<()> {
         let mut generation = self.invalidation.write().unwrap_or_else(|e| e.into_inner());
         *generation = generation.wrapping_add(1);
-        for (key, _) in self.objects.iter() {
+        let objects = self.objects.read().unwrap_or_else(|e| e.into_inner());
+        for (key, _) in objects.iter() {
             if key.table.as_ref() == Some(table_ref) {
-                self.objects.invalidate(key.as_ref());
+                objects.invalidate(key.as_ref());
             }
         }
         Ok(())
@@ -575,5 +676,91 @@ mod tests {
         assert!(cache.contains_key(&mem_lower));
         assert!(cache.contains_key(&mem_other_sess));
         Ok(())
+    }
+
+    #[test]
+    fn test_dynamic_cache_limit_updates() {
+        let cache = MokaFileListingCache::new(None, Some(5));
+        assert_eq!(cache.cache_limit(), 5);
+
+        let keys: Vec<TableScopedPath> = (0..5)
+            .map(|i| TableScopedPath {
+                table: Some(TableReference::bare("s3://bucket-a")),
+                path: Path::from(format!("warehouse/t{i}")),
+            })
+            .collect();
+
+        for key in &keys {
+            cache.put(key, CachedFileList::new(vec![]));
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(cache.len(), 5);
+
+        // Shrink to 2: immediately evicts oldest 3 entries and retains the 2 newest.
+        cache.update_cache_limit(2);
+        assert_eq!(cache.cache_limit(), 2);
+        assert_eq!(cache.len(), 2);
+        assert!(!cache.contains_key(&keys[0]));
+        assert!(!cache.contains_key(&keys[1]));
+        assert!(!cache.contains_key(&keys[2]));
+        assert!(cache.contains_key(&keys[3]));
+        assert!(cache.contains_key(&keys[4]));
+
+        // Grow to 6: preserves existing entries and allows storing more than the old limit.
+        cache.update_cache_limit(6);
+        assert_eq!(cache.cache_limit(), 6);
+        assert_eq!(cache.len(), 2);
+        for i in 0..4 {
+            let extra = TableScopedPath {
+                table: Some(TableReference::bare("s3://bucket-a")),
+                path: Path::from(format!("warehouse/extra-{i}")),
+            };
+            cache.put(&extra, CachedFileList::new(vec![]));
+        }
+        assert_eq!(cache.len(), 6);
+
+        // Shrink to 0: immediately clears all entries and rejects subsequent inserts.
+        cache.update_cache_limit(0);
+        assert_eq!(cache.cache_limit(), 0);
+        assert_eq!(cache.len(), 0);
+        assert!(cache.put(&keys[0], CachedFileList::new(vec![])).is_none());
+        assert!(!cache.contains_key(&keys[0]));
+    }
+
+    #[test]
+    fn test_dynamic_cache_ttl_updates() {
+        let cache = MokaFileListingCache::new(None, None);
+        assert_eq!(cache.cache_ttl(), None);
+
+        let key1 = TableScopedPath {
+            table: None,
+            path: Path::from("warehouse/old"),
+        };
+        let key2 = TableScopedPath {
+            table: None,
+            path: Path::from("warehouse/new"),
+        };
+        cache.put(&key1, CachedFileList::new(vec![]));
+        std::thread::sleep(Duration::from_millis(30));
+        cache.put(&key2, CachedFileList::new(vec![]));
+
+        // Tighten TTL so key1 is immediately expired while key2 remains valid.
+        cache.update_cache_ttl(Some(Duration::from_millis(15)));
+        assert_eq!(cache.cache_ttl(), Some(Duration::from_millis(15)));
+        assert!(cache.get(&key1).is_none());
+        assert!(!cache.contains_key(&key1));
+        assert!(cache.get(&key2).is_some());
+
+        // Disable TTL so key2 does not expire after further time passes.
+        cache.update_cache_ttl(None);
+        assert_eq!(cache.cache_ttl(), None);
+        std::thread::sleep(Duration::from_millis(25));
+        assert!(cache.get(&key2).is_some());
+
+        // Zero TTL expires all entries immediately and rejects new inserts.
+        cache.update_cache_ttl(Some(Duration::ZERO));
+        assert!(cache.get(&key2).is_none());
+        assert_eq!(cache.len(), 0);
+        assert!(cache.put(&key1, CachedFileList::new(vec![])).is_none());
     }
 }
