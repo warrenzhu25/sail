@@ -48,6 +48,9 @@ pub struct AdaptiveCoalesceOptions {
     pub target_partition_bytes: u64,
     pub min_partitions: usize,
     pub skew_join: Option<SkewJoinOptions>,
+    /// The maximum total shuffle output size (in bytes) of one side of a partitioned hash join
+    /// for converting it into a broadcast hash join at runtime (`0` disables the conversion).
+    pub broadcast_join_threshold_bytes: u64,
 }
 
 /// Options for splitting skewed partitions of partitioned hash joins at runtime.
@@ -127,6 +130,9 @@ impl DriverOptions {
                             threshold_bytes: config.cluster.adaptive_skew_join_threshold_bytes,
                         },
                     ),
+                    broadcast_join_threshold_bytes: config
+                        .cluster
+                        .adaptive_broadcast_join_threshold_bytes,
                 }
             }),
             enable_distributed_dynamic_filter_pushdown: config

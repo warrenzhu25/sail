@@ -176,21 +176,21 @@ fn coalesce_stage(
         return false;
     }
     let consumer = &job.graph.stages()[stage];
-    let partitions = consumer.plan.output_partitioning().partition_count();
+    let consumer_plan = Arc::clone(&consumer.plan);
+    let partitions = consumer_plan.output_partitioning().partition_count();
     if partitions <= 1 {
         return false;
     }
     // The consumers of this stage must not depend on its partition count.
     let consumers = &job.topology.stages[stage].consumers;
-    if consumers.is_empty()
-        || consumers.iter().any(|&c| {
-            job.graph.stages()[c]
-                .inputs
-                .iter()
-                .filter(|x| x.stage == stage)
-                .any(|x| !matches!(x.mode, InputMode::Shuffle | InputMode::Broadcast))
-        })
-    {
+    let has_consumers = !consumers.is_empty();
+    if consumers.iter().any(|&c| {
+        job.graph.stages()[c]
+            .inputs
+            .iter()
+            .filter(|x| x.stage == stage)
+            .any(|x| !matches!(x.mode, InputMode::Shuffle | InputMode::Broadcast))
+    }) {
         return false;
     }
     // Find the shuffle inputs and their partition sizes.
@@ -219,9 +219,22 @@ fn coalesce_stage(
     if inputs.is_empty() {
         return false;
     }
+    if options.broadcast_join_threshold_bytes > 0
+        && let Some(join) = find_partitioned_hash_join(&consumer_plan, &inputs)
+        && let Some(small) =
+            choose_broadcast_side(&join, &sizes, options.broadcast_join_threshold_bytes)
+        && convert_to_broadcast_join(
+            job_id, job, stage, &inputs, &producers, &sizes, &join, small, options,
+        )
+    {
+        return true;
+    }
+    if !has_consumers {
+        return false;
+    }
     let skew = options.skew_join.as_ref().and_then(|skew| {
         find_skewed_partitions(
-            &consumer.plan,
+            &consumer_plan,
             &inputs,
             &producers,
             &sizes,
@@ -244,7 +257,7 @@ fn coalesce_stage(
     if skewed == 0 && n >= partitions {
         return false;
     }
-    let Some(plan) = rewrite_stage_plan(&consumer.plan, &inputs, partitions, n) else {
+    let Some(plan) = rewrite_stage_plan(&consumer_plan, &inputs, partitions, n) else {
         debug!("job {job_id} stage {stage} cannot be coalesced");
         return false;
     };
@@ -259,6 +272,7 @@ fn coalesce_stage(
     job.stages[stage].coalesced = Some(StageCoalesce {
         partitions: specs,
         producers,
+        broadcast_input: None,
     });
     job.topology.resize_stage_partitions(stage, n);
     true
@@ -304,18 +318,22 @@ fn build_partition_specs(
     specs
 }
 
-/// Returns the plan input index and the join side of the shuffle inputs of a partitioned
-/// hash join that can be split for skewed partitions.
-///
-/// The stage plan must consist of a single partitioned hash join whose children read
-/// two different shuffle inputs, optionally through projections or filters, and only
-/// such operators or partial aggregates can appear above the join.
-/// A side can be split when each task reading a slice of that side and the full other
-/// side produces disjoint output, which depends on the join type.
-fn find_skew_join_inputs(
+/// A single partitioned hash join found in a stage plan, together with the indices into
+/// `inputs` / `producers` / `sizes` of its left and right shuffle inputs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PartitionedHashJoin {
+    left: usize,
+    right: usize,
+    join_type: JoinType,
+}
+
+/// Finds a single partitioned [`HashJoinExec`] in `plan` whose children read two different
+/// shuffle inputs in `inputs` (optionally through projections or filters), with only such
+/// operators or partial aggregates above the join.
+fn find_partitioned_hash_join(
     plan: &Arc<dyn ExecutionPlan>,
     inputs: &[usize],
-) -> Option<[Option<usize>; 2]> {
+) -> Option<PartitionedHashJoin> {
     fn is_transparent(node: &Arc<dyn ExecutionPlan>) -> bool {
         node.downcast_ref::<ProjectionExec>().is_some()
             || node.downcast_ref::<FilterExec>().is_some()
@@ -361,8 +379,210 @@ fn find_skew_join_inputs(
     if left == right {
         return None;
     }
+    Some(PartitionedHashJoin {
+        left,
+        right,
+        join_type: *join.join_type(),
+    })
+}
+
+/// Chooses the side of a partitioned hash join to broadcast, if the total shuffle output
+/// of that side is at most `threshold_bytes` and the join type allows building the hash
+/// table from that side in every task. Since each task has its own copy of the build side,
+/// the join must not output unmatched build-side rows.
+fn choose_broadcast_side(
+    join: &PartitionedHashJoin,
+    sizes: &[Vec<u64>],
+    threshold_bytes: u64,
+) -> Option<usize> {
+    if threshold_bytes == 0 {
+        return None;
+    }
+    let left_total = sizes[join.left]
+        .iter()
+        .fold(0u64, |acc, &x| acc.saturating_add(x));
+    let right_total = sizes[join.right]
+        .iter()
+        .fold(0u64, |acc, &x| acc.saturating_add(x));
+    let left_ok = left_total <= threshold_bytes
+        && matches!(
+            join.join_type,
+            JoinType::Inner | JoinType::Right | JoinType::RightSemi | JoinType::RightAnti
+        );
+    let right_ok = right_total <= threshold_bytes
+        && matches!(
+            join.join_type,
+            JoinType::Inner | JoinType::Left | JoinType::LeftSemi | JoinType::LeftAnti
+        );
+    match (left_ok, right_ok) {
+        (true, true) if right_total < left_total => Some(join.right),
+        (true, _) => Some(join.left),
+        (false, true) => Some(join.right),
+        (false, false) => None,
+    }
+}
+
+/// Rewrites a partitioned hash join stage plan into a broadcast (`CollectLeft`) hash join,
+/// reading `small_input` as a single broadcast partition and `large_input` as `n` coalesced
+/// probe partitions. Swaps the join inputs when `small_is_left` is `false`.
+fn rewrite_broadcast_join_plan(
+    plan: &Arc<dyn ExecutionPlan>,
+    small_input: usize,
+    large_input: usize,
+    small_is_left: bool,
+    n: usize,
+) -> Option<Arc<dyn ExecutionPlan>> {
+    let result = Arc::clone(plan).transform_up(|node| {
+        if let Some(input) = node.downcast_ref::<StageInputExec<usize>>() {
+            let partitions = if *input.input() == small_input {
+                1
+            } else if *input.input() == large_input {
+                n
+            } else {
+                return Ok(Transformed::no(node));
+            };
+            let properties = PlanProperties::clone(input.properties())
+                .with_partitioning(Partitioning::UnknownPartitioning(partitions));
+            return Ok(Transformed::yes(
+                Arc::new(StageInputExec::new(*input.input(), Arc::new(properties)))
+                    as Arc<dyn ExecutionPlan>,
+            ));
+        }
+        if let Some(hash_join) = node.downcast_ref::<HashJoinExec>()
+            && matches!(hash_join.partition_mode(), PartitionMode::Partitioned)
+        {
+            let new: Arc<dyn ExecutionPlan> = if small_is_left {
+                Arc::new(HashJoinExec::try_new(
+                    Arc::clone(hash_join.left()),
+                    Arc::clone(hash_join.right()),
+                    hash_join.on().to_vec(),
+                    hash_join.filter().cloned(),
+                    hash_join.join_type(),
+                    hash_join.projection.as_deref().map(<[usize]>::to_vec),
+                    PartitionMode::CollectLeft,
+                    hash_join.null_equality(),
+                    hash_join.null_aware,
+                )?)
+            } else {
+                hash_join.swap_inputs(PartitionMode::CollectLeft)?
+            };
+            return Ok(Transformed::yes(new));
+        }
+        Ok(Transformed::no(node))
+    });
+    let plan = match result {
+        Ok(x) => x.data,
+        Err(e) => {
+            warn!("failed to rewrite stage plan for broadcast join: {e}");
+            return None;
+        }
+    };
+    (plan.output_partitioning().partition_count() == n).then_some(plan)
+}
+
+/// Converts a partitioned hash join stage into a broadcast (`CollectLeft`) hash join,
+/// reading the small side in full in every task and coalescing the large (probe) side.
+#[allow(clippy::too_many_arguments)]
+fn convert_to_broadcast_join(
+    job_id: JobId,
+    job: &mut JobDescriptor,
+    stage: usize,
+    inputs: &[usize],
+    producers: &[usize],
+    sizes: &[Vec<u64>],
+    join: &PartitionedHashJoin,
+    small: usize,
+    options: &AdaptiveCoalesceOptions,
+) -> bool {
+    let large = if small == join.left {
+        join.right
+    } else {
+        join.left
+    };
+    let small_input = inputs[small];
+    let large_input = inputs[large];
+    let large_bytes = &sizes[large];
+    let large_total = large_bytes
+        .iter()
+        .fold(0u64, |acc, &x| acc.saturating_add(x));
+    let target = effective_target_partition_bytes(
+        large_total,
+        options.target_partition_bytes,
+        options.min_partitions,
+    );
+    let ranges = coalesce_partitions(large_bytes, target);
+    let n = ranges.len();
+    if n == 0 {
+        return false;
+    }
+    let single_region = job
+        .topology
+        .regions
+        .iter()
+        .any(|r| r.tasks.iter().filter(|t| t.stage == stage).count() > 1);
+    if !single_region && n > 1 {
+        return false;
+    }
+    let Some(plan) = rewrite_broadcast_join_plan(
+        &job.graph.stages()[stage].plan,
+        small_input,
+        large_input,
+        small == join.left,
+        n,
+    ) else {
+        debug!("job {job_id} stage {stage} cannot be converted to broadcast join");
+        return false;
+    };
+    let specs = ranges
+        .into_iter()
+        .map(|range| CoalescedPartition { range, slice: None })
+        .collect();
+    debug!(
+        "job {job_id} stage {stage} converted to broadcast join: \
+        broadcast input {small_input} (stage {}), probe input {large_input} (stage {}) \
+        coalesced to {n} partitions ({large_total} bytes, target {target} bytes)",
+        producers[small], producers[large],
+    );
+    job.graph.set_stage_plan(stage, plan);
+    job.stages[stage]
+        .tasks
+        .resize_with(n, || TaskDescriptor { attempts: vec![] });
+    job.stages[stage].coalesced = Some(StageCoalesce {
+        partitions: specs,
+        producers: vec![producers[large]],
+        broadcast_input: Some(small_input),
+    });
+    resize_stage_topology(job, stage, n);
+    true
+}
+
+/// Updates the task regions of `job` after `stage` has been resized to `n` partitions.
+/// Handles both stages whose partitions all live in a single region and stages whose
+/// partitions were sliced into one-task regions (such as final stages).
+fn resize_stage_topology(job: &mut JobDescriptor, stage: usize, n: usize) {
+    job.topology.resize_stage_partitions(stage, n);
+    for (r, region) in job.topology.regions.iter().enumerate() {
+        if region.tasks.is_empty() {
+            job.regions[r].state = TaskRegionState::Succeeded;
+        }
+    }
+}
+
+/// Returns the plan input index and the join side of the shuffle inputs of a partitioned
+/// hash join that can be split for skewed partitions.
+///
+/// The stage plan must consist of a single partitioned hash join whose children read
+/// two different shuffle inputs, optionally through projections or filters, and only
+/// such operators or partial aggregates can appear above the join.
+/// A side can be split when each task reading a slice of that side and the full other
+/// side produces disjoint output, which depends on the join type.
+fn find_skew_join_inputs(
+    plan: &Arc<dyn ExecutionPlan>,
+    inputs: &[usize],
+) -> Option<[Option<usize>; 2]> {
+    let join = find_partitioned_hash_join(plan, inputs)?;
     let left_ok = matches!(
-        join.join_type(),
+        join.join_type,
         JoinType::Inner
             | JoinType::Left
             | JoinType::LeftSemi
@@ -370,14 +590,14 @@ fn find_skew_join_inputs(
             | JoinType::LeftMark
     );
     let right_ok = matches!(
-        join.join_type(),
+        join.join_type,
         JoinType::Inner
             | JoinType::Right
             | JoinType::RightSemi
             | JoinType::RightAnti
             | JoinType::RightMark
     );
-    Some([left_ok.then_some(left), right_ok.then_some(right)])
+    Some([left_ok.then_some(join.left), right_ok.then_some(join.right)])
 }
 
 /// Returns, for each partition, the producer stage to slice and the number of slices
@@ -453,11 +673,32 @@ pub(crate) fn coalesce_job_stages(
             if t.partition != 0 {
                 continue;
             }
-            // All partitions of the stage must belong to this region.
             let partitions = job.stages[t.stage].tasks.len();
             let count = region.tasks.iter().filter(|x| x.stage == t.stage).count();
             if count == partitions {
                 candidates.push((r, t.stage));
+            } else if count == 1 && region.tasks.len() == 1 {
+                // Sliced stage (one region per partition, e.g. a final join stage):
+                // eligible once every partition's region is ready and fresh.
+                let all_ready_and_fresh = (0..partitions).all(|p| {
+                    job.topology
+                        .task_regions
+                        .get(&crate::driver::job_scheduler::topology::TaskTopology {
+                            stage: t.stage,
+                            partition: p,
+                        })
+                        .is_some_and(|&pr| {
+                            job.topology.regions[pr].tasks.len() == 1
+                                && job.topology.regions[pr]
+                                    .dependencies
+                                    .iter()
+                                    .all(|d| matches!(job.regions[*d].state, TaskRegionState::Succeeded))
+                                && job.stages[t.stage].tasks[p].attempts.is_empty()
+                        })
+                });
+                if all_ready_and_fresh {
+                    candidates.push((r, t.stage));
+                }
             }
         }
     }
@@ -541,6 +782,7 @@ mod tests {
             target_partition_bytes: 12,
             min_partitions: 0,
             skew_join: None,
+            broadcast_join_threshold_bytes: 0,
         };
         coalesce_job_stages(JobId::from(1), &mut job, &options);
         let coalesced = job.stages[consumer]
@@ -693,5 +935,703 @@ mod tests {
             effective_target_partition_bytes(10 * mib, 64 * mib, 100),
             mib
         );
+    }
+
+    #[test]
+    fn test_choose_broadcast_side() {
+        let make = |join_type| PartitionedHashJoin {
+            left: 0,
+            right: 1,
+            join_type,
+        };
+        let small = vec![10, 10, 10, 10]; // 40 bytes
+        let smaller = vec![5, 5, 5, 5]; // 20 bytes
+        let large = vec![1000, 1000, 1000, 1000]; // 4000 bytes
+
+        // Threshold 0 disables conversion.
+        assert_eq!(
+            choose_broadcast_side(&make(JoinType::Inner), &[small.clone(), large.clone()], 0),
+            None
+        );
+        // Inner join picks whichever side is <= threshold, or the smaller side if both qualify.
+        assert_eq!(
+            choose_broadcast_side(&make(JoinType::Inner), &[small.clone(), large.clone()], 100),
+            Some(0)
+        );
+        assert_eq!(
+            choose_broadcast_side(&make(JoinType::Inner), &[large.clone(), small.clone()], 100),
+            Some(1)
+        );
+        assert_eq!(
+            choose_broadcast_side(
+                &make(JoinType::Inner),
+                &[small.clone(), smaller.clone()],
+                100
+            ),
+            Some(1)
+        );
+        assert_eq!(
+            choose_broadcast_side(&make(JoinType::Inner), &[small.clone(), small.clone()], 100),
+            Some(0)
+        );
+        assert_eq!(
+            choose_broadcast_side(&make(JoinType::Inner), &[large.clone(), large.clone()], 100),
+            None
+        );
+        // Left outer/semi/anti joins can only broadcast the right side.
+        for jt in [JoinType::Left, JoinType::LeftSemi, JoinType::LeftAnti] {
+            assert_eq!(
+                choose_broadcast_side(&make(jt), &[small.clone(), large.clone()], 100),
+                None
+            );
+            assert_eq!(
+                choose_broadcast_side(&make(jt), &[large.clone(), small.clone()], 100),
+                Some(1)
+            );
+        }
+        // Right outer/semi/anti joins can only broadcast the left side.
+        for jt in [JoinType::Right, JoinType::RightSemi, JoinType::RightAnti] {
+            assert_eq!(
+                choose_broadcast_side(&make(jt), &[small.clone(), large.clone()], 100),
+                Some(0)
+            );
+            assert_eq!(
+                choose_broadcast_side(&make(jt), &[large.clone(), small.clone()], 100),
+                None
+            );
+        }
+        // Full outer join can never broadcast either side.
+        assert_eq!(
+            choose_broadcast_side(&make(JoinType::Full), &[small.clone(), small], 100),
+            None
+        );
+    }
+
+    fn build_partitioned_hash_join_job(
+        join_type: JoinType,
+        num_partitions: usize,
+        left_bytes: Vec<u64>,
+        right_bytes: Vec<u64>,
+        add_downstream_shuffle: bool,
+    ) -> crate::error::ExecutionResult<(JobDescriptor, usize)> {
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::common::NullEquality;
+        use datafusion::datasource::memory::MemorySourceConfig;
+        use datafusion::execution::TaskContext;
+        use datafusion::physical_expr::expressions::Column;
+        use datafusion::physical_plan::repartition::RepartitionExec;
+
+        use crate::driver::job_scheduler::state::{JobState, TaskAttemptDescriptor};
+        use crate::job_graph::{JobGraph, JobGraphOptions};
+        use crate::shuffle::ShuffleCompression;
+        use crate::task::stats::TaskShuffleStats;
+
+        let left_schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)]));
+        let right_schema = Arc::new(Schema::new(vec![Field::new("b", DataType::Int32, false)]));
+        let side = |schema: Arc<Schema>, col_name: &str| -> crate::error::ExecutionResult<Arc<dyn ExecutionPlan>> {
+            let src = MemorySourceConfig::try_new_exec(&vec![vec![]; num_partitions], schema, None)?;
+            Ok(Arc::new(RepartitionExec::try_new(
+                src,
+                Partitioning::Hash(vec![Arc::new(Column::new(col_name, 0)) as _], num_partitions),
+            )?))
+        };
+        let join: Arc<dyn ExecutionPlan> = Arc::new(HashJoinExec::try_new(
+            side(left_schema, "a")?,
+            side(right_schema, "b")?,
+            vec![(
+                Arc::new(Column::new("a", 0)) as _,
+                Arc::new(Column::new("b", 0)) as _,
+            )],
+            None,
+            &join_type,
+            None,
+            PartitionMode::Partitioned,
+            NullEquality::NullEqualsNothing,
+            false,
+        )?);
+        let plan: Arc<dyn ExecutionPlan> = if add_downstream_shuffle {
+            Arc::new(RepartitionExec::try_new(
+                join,
+                Partitioning::Hash(vec![Arc::new(Column::new("a", 0)) as _], 2),
+            )?)
+        } else {
+            join
+        };
+        let graph = JobGraph::try_new(
+            plan,
+            JobGraphOptions {
+                shuffle_backend: ShuffleBackendKind::Storage {
+                    path: None,
+                    max_file_size: 1024,
+                    compression: ShuffleCompression::None,
+                },
+            },
+        )?;
+        let mut job =
+            JobDescriptor::try_new(graph, JobState::Draining, Arc::new(TaskContext::default()))?;
+
+        // Find the join stage and its two upstream shuffle merge stages.
+        let join_stage = job
+            .graph
+            .stages()
+            .iter()
+            .position(|s| {
+                let mut found = false;
+                let _ = s.plan.apply(|n| {
+                    if n.downcast_ref::<HashJoinExec>().is_some() {
+                        found = true;
+                        return Ok(datafusion::common::tree_node::TreeNodeRecursion::Stop);
+                    }
+                    Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
+                });
+                found
+            })
+            .ok_or_else(|| {
+                crate::error::ExecutionError::InternalError("join stage not found".into())
+            })?;
+
+        let merge_stages: Vec<usize> = job.graph.stages()[join_stage]
+            .inputs
+            .iter()
+            .map(|input| input.stage)
+            .collect();
+        assert_eq!(merge_stages.len(), 2);
+        assert!(is_shuffle_merge_stage(&job, merge_stages[0]));
+        assert!(is_shuffle_merge_stage(&job, merge_stages[1]));
+
+        // Mark all stages before join_stage as succeeded, attaching shuffle stats to merge stages.
+        for s in 0..join_stage {
+            let per_partition_bytes = if s == merge_stages[0] {
+                Some(&left_bytes)
+            } else if s == merge_stages[1] {
+                Some(&right_bytes)
+            } else {
+                None
+            };
+            for (p, task) in job.stages[s].tasks.iter_mut().enumerate() {
+                let bytes = per_partition_bytes.map_or(1, |v| v[p]);
+                task.attempts.push(TaskAttemptDescriptor {
+                    state: TaskState::Succeeded,
+                    messages: vec![],
+                    cause: None,
+                    job_output_fetched: false,
+                    shuffle_stats: Some(TaskShuffleStats {
+                        channel_bytes: vec![bytes],
+                        channel_records: vec![1],
+                    }),
+                });
+            }
+        }
+        for (r, region) in job.topology.regions.iter().enumerate() {
+            if region.tasks.iter().all(|t| t.stage < join_stage) {
+                job.regions[r].state = TaskRegionState::Succeeded;
+            }
+        }
+        Ok((job, join_stage))
+    }
+
+    #[test]
+    fn test_adaptive_broadcast_join_conversion_small_left_and_right()
+    -> crate::error::ExecutionResult<()> {
+        for small_side in [0usize, 1] {
+            let (left_bytes, right_bytes) = if small_side == 0 {
+                (vec![10, 10, 10, 10], vec![1000, 1000, 1000, 1000])
+            } else {
+                (vec![1000, 1000, 1000, 1000], vec![10, 10, 10, 10])
+            };
+            let (mut job, join_stage) = build_partitioned_hash_join_job(
+                JoinType::Inner,
+                4,
+                left_bytes,
+                right_bytes,
+                true,
+            )?;
+            let options = AdaptiveCoalesceOptions {
+                target_partition_bytes: 2500, // 4x1000 -> 2 coalesced probe partitions [0..2, 2..4]
+                min_partitions: 0,
+                skew_join: None,
+                broadcast_join_threshold_bytes: 100,
+            };
+            coalesce_job_stages(JobId::from(10 + small_side as u64), &mut job, &options);
+
+            let coalesced = job.stages[join_stage].coalesced.as_ref().ok_or_else(|| {
+                crate::error::ExecutionError::InternalError(format!(
+                    "expected broadcast conversion for small_side={small_side}"
+                ))
+            })?;
+            assert_eq!(coalesced.broadcast_input, Some(small_side));
+            assert_eq!(
+                coalesced
+                    .partitions
+                    .iter()
+                    .map(|p| p.range.clone())
+                    .collect::<Vec<_>>(),
+                vec![0..2, 2..4]
+            );
+            assert_eq!(job.stages[join_stage].tasks.len(), 2);
+
+            let mut collect_left = false;
+            job.graph.stages()[join_stage].plan.apply(|node| {
+                if let Some(join) = node.downcast_ref::<HashJoinExec>() {
+                    collect_left = matches!(join.partition_mode(), PartitionMode::CollectLeft);
+                    assert_eq!(join.left().output_partitioning().partition_count(), 1);
+                    assert_eq!(join.right().output_partitioning().partition_count(), 2);
+                }
+                Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
+            })?;
+            assert!(
+                collect_left,
+                "HashJoinExec was not converted to CollectLeft for small_side={small_side}"
+            );
+            assert_eq!(
+                job.graph.stages()[join_stage]
+                    .plan
+                    .output_partitioning()
+                    .partition_count(),
+                2
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_adaptive_broadcast_join_above_threshold_stays_partitioned()
+    -> crate::error::ExecutionResult<()> {
+        let (mut job, join_stage) = build_partitioned_hash_join_job(
+            JoinType::Inner,
+            4,
+            vec![1000, 1000, 1000, 1000],
+            vec![1000, 1000, 1000, 1000],
+            true,
+        )?;
+        let options = AdaptiveCoalesceOptions {
+            target_partition_bytes: 2500,
+            min_partitions: 0,
+            skew_join: None,
+            broadcast_join_threshold_bytes: 100,
+        };
+        coalesce_job_stages(JobId::from(20), &mut job, &options);
+        assert!(job.stages[join_stage].coalesced.is_none());
+        let mut stayed_partitioned = false;
+        job.graph.stages()[join_stage].plan.apply(|node| {
+            if let Some(join) = node.downcast_ref::<HashJoinExec>() {
+                stayed_partitioned = matches!(join.partition_mode(), PartitionMode::Partitioned);
+            }
+            Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
+        })?;
+        assert!(stayed_partitioned);
+        Ok(())
+    }
+
+    #[test]
+    fn test_adaptive_broadcast_join_ineligible_join_types() -> crate::error::ExecutionResult<()> {
+        let cases = [
+            (JoinType::Full, vec![10, 10, 10, 10], vec![10, 10, 10, 10]),
+            (
+                JoinType::Left,
+                vec![10, 10, 10, 10],
+                vec![1000, 1000, 1000, 1000],
+            ),
+            (
+                JoinType::Right,
+                vec![1000, 1000, 1000, 1000],
+                vec![10, 10, 10, 10],
+            ),
+        ];
+        for (idx, (join_type, left_bytes, right_bytes)) in cases.into_iter().enumerate() {
+            let (mut job, join_stage) = build_partitioned_hash_join_job(
+                join_type,
+                4,
+                left_bytes,
+                right_bytes,
+                true,
+            )?;
+            let options = AdaptiveCoalesceOptions {
+                target_partition_bytes: 2500,
+                min_partitions: 0,
+                skew_join: None,
+                broadcast_join_threshold_bytes: 100,
+            };
+            coalesce_job_stages(JobId::from(30 + idx as u64), &mut job, &options);
+            assert!(
+                job.stages[join_stage]
+                    .coalesced
+                    .as_ref()
+                    .and_then(|c| c.broadcast_input)
+                    .is_none(),
+                "ineligible join {join_type:?} should not convert to broadcast"
+            );
+            let mut stayed_partitioned = false;
+            job.graph.stages()[join_stage].plan.apply(|node| {
+                if let Some(join) = node.downcast_ref::<HashJoinExec>() {
+                    stayed_partitioned =
+                        matches!(join.partition_mode(), PartitionMode::Partitioned);
+                }
+                Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
+            })?;
+            assert!(
+                stayed_partitioned,
+                "ineligible join {join_type:?} should stay Partitioned"
+            );
+        }
+        Ok(())
+    }
+
+    /// Self-contained benchmark/E2E test exercising all 3 AQE optimizations
+    /// (coalescing, skew join splitting, runtime broadcast join conversion),
+    /// distributed dynamic filter pushdown, and cache-aware Rendezvous task assignment.
+    #[test]
+    fn test_distributed_aqe_dynamic_filter_and_cache_aware_benchmark()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::collections::{HashMap, HashSet};
+        use std::time::Instant;
+
+        use datafusion::arrow::array::{BooleanArray, Int64Array, RecordBatch};
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::common::ScalarValue;
+        use datafusion::datasource::memory::MemorySourceConfig;
+        use datafusion::execution::TaskContext;
+        use datafusion::logical_expr::Operator;
+        use datafusion::physical_expr::PhysicalExpr;
+        use datafusion::physical_expr::expressions::{
+            BinaryExpr, Column, DynamicFilterPhysicalExpr, Literal,
+        };
+        use datafusion::physical_plan::repartition::RepartitionExec;
+
+        use crate::driver::job_scheduler::state::{JobState, TaskAttemptDescriptor};
+        use crate::driver::task_assigner::{TaskAssigner, TaskAssignerOptions};
+        use crate::dynamic_filter::{
+            DynamicFilterCoordinator, DynamicFilterRegistry, DynamicFilterTarget,
+            encode_dynamic_filter_update,
+        };
+        use crate::id::{TaskKey, WorkerId};
+        use crate::job_graph::{JobGraph, JobGraphOptions, TaskPlacement};
+        use crate::proto::RemoteExecutionCodec;
+        use crate::shuffle::ShuffleCompression;
+        use crate::task::scheduling::{TaskOutputKind, TaskRegion, TaskSet, TaskSetEntry};
+        use crate::task::stats::TaskShuffleStats;
+
+        let bench_start = Instant::now();
+        let mib = 1024 * 1024u64;
+
+        // -------------------------------------------------------------------------
+        // 1. AQE Optimization 1: Runtime Partition Coalescing (16 -> 4 partitions)
+        // -------------------------------------------------------------------------
+        let t0 = Instant::now();
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)]));
+        let hash = |n| Partitioning::Hash(vec![Arc::new(Column::new("a", 0)) as _], n);
+        let input = MemorySourceConfig::try_new_exec(&vec![vec![]; 16], schema, None)?;
+        let coalesce_plan = Arc::new(RepartitionExec::try_new(
+            Arc::new(RepartitionExec::try_new(input, hash(16))?),
+            hash(4),
+        )?);
+        let coalesce_graph = JobGraph::try_new(
+            coalesce_plan,
+            JobGraphOptions {
+                shuffle_backend: ShuffleBackendKind::Storage {
+                    path: None,
+                    max_file_size: 16 * mib as usize,
+                    compression: ShuffleCompression::None,
+                },
+            },
+        )?;
+        let mut coalesce_job = JobDescriptor::try_new(
+            coalesce_graph,
+            JobState::Draining,
+            Arc::new(TaskContext::default()),
+        )?;
+        for stage in 0..=1 {
+            for task in &mut coalesce_job.stages[stage].tasks {
+                task.attempts.push(TaskAttemptDescriptor {
+                    state: TaskState::Succeeded,
+                    messages: vec![],
+                    cause: None,
+                    job_output_fetched: false,
+                    shuffle_stats: Some(TaskShuffleStats {
+                        channel_bytes: vec![100 * 1024], // 100 KiB per partition
+                        channel_records: vec![1000],
+                    }),
+                });
+            }
+        }
+        for (r, region) in coalesce_job.topology.regions.iter().enumerate() {
+            if region.tasks.iter().all(|t| t.stage <= 1) {
+                coalesce_job.regions[r].state = TaskRegionState::Succeeded;
+            }
+        }
+        let coalesce_before = coalesce_job.stages[2].tasks.len();
+        coalesce_job_stages(
+            JobId::from(100),
+            &mut coalesce_job,
+            &AdaptiveCoalesceOptions {
+                target_partition_bytes: 512 * 1024, // 512 KiB target -> 16x100KiB -> 4 partitions
+                min_partitions: 0,
+                skew_join: None,
+                broadcast_join_threshold_bytes: 0,
+            },
+        );
+        let coalesce_after = coalesce_job.stages[2].tasks.len();
+        let coalesce_us = t0.elapsed().as_micros();
+        assert_eq!(coalesce_before, 16);
+        assert!(coalesce_after < coalesce_before);
+
+        // -------------------------------------------------------------------------
+        // 2. AQE Optimization 2: Runtime Skew Join Splitting
+        // -------------------------------------------------------------------------
+        let t1 = Instant::now();
+        let mut skewed_left = vec![mib; 8];
+        skewed_left[3] = 512 * mib; // 512 MiB skewed partition vs 1 MiB median
+        let uniform_right = vec![8 * mib; 8];
+        let (mut skew_job, skew_stage) = build_partitioned_hash_join_job(
+            JoinType::Inner,
+            8,
+            skewed_left,
+            uniform_right,
+            true,
+        )?;
+        coalesce_job_stages(
+            JobId::from(101),
+            &mut skew_job,
+            &AdaptiveCoalesceOptions {
+                target_partition_bytes: 64 * mib,
+                min_partitions: 0,
+                skew_join: Some(SkewJoinOptions {
+                    factor: 5.0,
+                    threshold_bytes: 256 * mib,
+                }),
+                broadcast_join_threshold_bytes: 0,
+            },
+        );
+        let skew_coalesced = skew_job.stages[skew_stage]
+            .coalesced
+            .as_ref()
+            .ok_or_else(|| {
+                crate::error::ExecutionError::InternalError("skew stage not rewritten".into())
+            })?;
+        let skew_split_count = skew_coalesced
+            .partitions
+            .iter()
+            .filter(|p| p.slice.is_some())
+            .count();
+        let skew_total_tasks = skew_job.stages[skew_stage].tasks.len();
+        let skew_us = t1.elapsed().as_micros();
+        assert_eq!(skew_split_count, 8);
+
+        // -------------------------------------------------------------------------
+        // 3. AQE Optimization 3: Runtime Broadcast Join Conversion (8 -> 4 probe)
+        // -------------------------------------------------------------------------
+        let t2 = Instant::now();
+        let probe_left = vec![32 * mib; 8]; // 256 MiB total
+        let small_right = vec![2 * 1024; 8]; // 16 KiB total (<= 32 MiB threshold)
+        let (mut bcast_job, bcast_stage) = build_partitioned_hash_join_job(
+            JoinType::Inner,
+            8,
+            probe_left,
+            small_right,
+            true,
+        )?;
+        coalesce_job_stages(
+            JobId::from(102),
+            &mut bcast_job,
+            &AdaptiveCoalesceOptions {
+                target_partition_bytes: 64 * mib, // 8x32MiB -> 4 coalesced probe partitions
+                min_partitions: 0,
+                skew_join: Some(SkewJoinOptions {
+                    factor: 5.0,
+                    threshold_bytes: 256 * mib,
+                }),
+                broadcast_join_threshold_bytes: 32 * mib,
+            },
+        );
+        let mut converted_to_collect_left = false;
+        bcast_job.graph.stages()[bcast_stage].plan.apply(|node| {
+            if let Some(join) = node.downcast_ref::<HashJoinExec>() {
+                converted_to_collect_left =
+                    matches!(join.partition_mode(), PartitionMode::CollectLeft);
+            }
+            Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
+        })?;
+        let bcast_probe_partitions = bcast_job.stages[bcast_stage].tasks.len();
+        let bcast_us = t2.elapsed().as_micros();
+        assert!(converted_to_collect_left);
+        assert_eq!(bcast_probe_partitions, 4);
+
+        // -------------------------------------------------------------------------
+        // 4. Distributed Dynamic Filter Pushdown (OR-combine & row pruning)
+        // -------------------------------------------------------------------------
+        let t3 = Instant::now();
+        let df_schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let id_col: Arc<dyn PhysicalExpr> = Arc::new(Column::new("id", 0));
+        let range_pred = |lo: i64, hi: i64| -> Arc<dyn PhysicalExpr> {
+            let ge = Arc::new(BinaryExpr::new(
+                Arc::clone(&id_col),
+                Operator::GtEq,
+                Arc::new(Literal::new(ScalarValue::Int64(Some(lo)))),
+            ));
+            let le = Arc::new(BinaryExpr::new(
+                Arc::clone(&id_col),
+                Operator::LtEq,
+                Arc::new(Literal::new(ScalarValue::Int64(Some(hi)))),
+            ));
+            Arc::new(BinaryExpr::new(ge, Operator::And, le))
+        };
+
+        let df_job_id = JobId::from(103);
+        let df_id = 42u64;
+        let codec = RemoteExecutionCodec;
+        let ctx = Arc::new(TaskContext::default());
+        let mut coordinator = DynamicFilterCoordinator::default();
+        coordinator.register_filter(df_job_id, df_id, Some(0), 2, HashSet::from([1usize]));
+        let consumer_target = DynamicFilterTarget::Worker(WorkerId::from(1));
+        let _ = coordinator.register_consumer_target(df_job_id, 1, consumer_target);
+
+        let p0 = encode_dynamic_filter_update(&codec, &range_pred(10, 20), &df_schema, true)?;
+        let p1 = encode_dynamic_filter_update(&codec, &range_pred(80, 90), &df_schema, true)?;
+        let _ = coordinator.report_update(df_job_id, 0, 0, 0, df_id, p0, &ctx, &codec)?;
+        let pushes = coordinator.report_update(df_job_id, 0, 1, 0, df_id, p1, &ctx, &codec)?;
+        assert_eq!(pushes.len(), 1);
+        assert!(pushes[0].1.is_complete);
+
+        let registry = DynamicFilterRegistry::default();
+        let consumer_df = Arc::new(DynamicFilterPhysicalExpr::new(
+            vec![Arc::clone(&id_col)],
+            Arc::new(Literal::new(ScalarValue::Boolean(Some(true)))),
+        ));
+        registry.register_consumer(df_job_id, df_id, Arc::clone(&consumer_df), &ctx, &codec)?;
+        registry.apply_remote_update(df_job_id, df_id, pushes[0].1.clone(), &ctx, &codec)?;
+
+        let total_rows = 100usize;
+        let batch = RecordBatch::try_new(
+            Arc::clone(&df_schema),
+            vec![Arc::new(Int64Array::from_iter_values(0..total_rows as i64))],
+        )?;
+        let mask = consumer_df.evaluate(&batch)?.into_array(total_rows)?;
+        let kept_rows = mask
+            .as_any()
+            .downcast_ref::<BooleanArray>()
+            .ok_or_else(|| {
+                crate::error::ExecutionError::InternalError("expected boolean mask".into())
+            })?
+            .true_count();
+        let pruned_rows = total_rows - kept_rows;
+        let df_us = t3.elapsed().as_micros();
+        assert_eq!(kept_rows, 22); // [10..=20] (11) U [80..=90] (11) = 22 rows
+
+        // -------------------------------------------------------------------------
+        // 5. Cache-Aware Rendezvous Task Assignment (locality + minimal remapping)
+        // -------------------------------------------------------------------------
+        let t4 = Instant::now();
+        let make_region = |job_id: u64, n: usize| TaskRegion {
+            tasks: (0..n)
+                .map(|p| {
+                    (
+                        TaskPlacement::Worker,
+                        TaskSet {
+                            entries: vec![TaskSetEntry {
+                                key: TaskKey {
+                                    job_id: JobId::from(job_id),
+                                    stage: 0,
+                                    partition: p,
+                                    attempt: 0,
+                                },
+                                output: TaskOutputKind::Storage,
+                            }],
+                            // Deterministic file-scan affinity key per partition.
+                            affinity: Some(0x9e37_79b9_7f4a_7c15u64.wrapping_mul(p as u64 + 1)),
+                        },
+                    )
+                })
+                .collect(),
+        };
+        let mut app_config = sail_common::config::AppConfig::load()?;
+        app_config.cluster.worker_task_slots = 16;
+        app_config.cluster.worker_max_count = 4;
+        app_config.cluster.adaptive_coalesce_enabled = true;
+        let driver_options = crate::driver::DriverOptions::try_new(
+            &app_config,
+            sail_common::runtime::RuntimeManager::try_new(&app_config.runtime)?.handle(),
+            "bench-session".to_string(),
+            crate::id::DriverId::from(1),
+            0,
+        )?;
+        assert_eq!(
+            driver_options
+                .adaptive_coalesce
+                .map(|o| o.broadcast_join_threshold_bytes),
+            Some(app_config.cluster.adaptive_broadcast_join_threshold_bytes)
+        );
+        let mut assigner = TaskAssigner::new(TaskAssignerOptions::from(&driver_options));
+        for w in 1..=4 {
+            assigner.activate_worker(WorkerId::from(w));
+        }
+        assigner.enqueue_tasks(&make_region(200, 16))?;
+        let wave1 = assigner.assign_tasks();
+        let wave1_map: HashMap<usize, WorkerId> = wave1
+            .iter()
+            .filter_map(|a| match a.assignment {
+                crate::task::scheduling::TaskAssignment::Worker { worker_id, .. } => {
+                    a.set.tasks().next().map(|k| (k.partition, worker_id))
+                }
+                _ => None,
+            })
+            .collect();
+        for a in &wave1 {
+            for key in a.set.tasks() {
+                assigner.unassign_task(key);
+            }
+        }
+
+        // Repeat query wave: should achieve 100% cache locality!
+        assigner.enqueue_tasks(&make_region(201, 16))?;
+        let wave2 = assigner.assign_tasks();
+        let wave2_hits = wave2
+            .iter()
+            .filter(|a| match a.assignment {
+                crate::task::scheduling::TaskAssignment::Worker { worker_id, .. } => a
+                    .set
+                    .tasks()
+                    .next()
+                    .is_some_and(|k| wave1_map.get(&k.partition) == Some(&worker_id)),
+                _ => false,
+            })
+            .count();
+        for a in &wave2 {
+            for key in a.set.tasks() {
+                assigner.unassign_task(key);
+            }
+        }
+
+        // Deactivate 1 of 4 workers: Rendezvous hashing should only remap tasks from that worker.
+        assigner.deactivate_worker(WorkerId::from(4));
+        assigner.enqueue_tasks(&make_region(202, 16))?;
+        let wave3 = assigner.assign_tasks();
+        let wave3_preserved = wave3
+            .iter()
+            .filter(|a| match a.assignment {
+                crate::task::scheduling::TaskAssignment::Worker { worker_id, .. } => a
+                    .set
+                    .tasks()
+                    .next()
+                    .is_some_and(|k| wave1_map.get(&k.partition) == Some(&worker_id)),
+                _ => false,
+            })
+            .count();
+        let cache_us = t4.elapsed().as_micros();
+        assert_eq!(wave2_hits, 16);
+        assert!(wave3_preserved >= 8);
+
+        let total_us = bench_start.elapsed().as_micros();
+        println!(
+            "\n=== Sail Distributed AQE + Dynamic Filter + Cache-Aware Benchmark ===\n\
+             [1] Adaptive Coalescing    : {coalesce_before} -> {coalesce_after} partitions ({coalesce_us} us)\n\
+             [2] Adaptive Skew Join     : {skew_split_count} skewed splits, {skew_total_tasks} total tasks ({skew_us} us)\n\
+             [3] Adaptive Broadcast Join: Partitioned -> CollectLeft (8 -> {bcast_probe_partitions} probe partitions) ({bcast_us} us)\n\
+             [4] Dynamic Filter Pushdown: {pruned_rows}/{total_rows} rows pruned ({:.1}%) ({df_us} us)\n\
+             [5] Cache-Aware Rendezvous : {wave2_hits}/16 repeat locality (100.0%), {wave3_preserved}/16 preserved on 1/4 worker loss ({cache_us} us)\n\
+             Total elapsed              : {total_us} us\n\
+             =====================================================================",
+            (pruned_rows as f64 / total_rows as f64) * 100.0,
+        );
+        Ok(())
     }
 }

@@ -1122,7 +1122,10 @@ impl JobScheduler {
         let inputs = stage
             .inputs
             .iter()
-            .map(|input| TaskInputBuilder::try_new(job, key, input, assignments)?.build())
+            .enumerate()
+            .map(|(index, input)| {
+                TaskInputBuilder::try_new(job, key, index, input, assignments)?.build()
+            })
             .collect::<ExecutionResult<Vec<_>>>()?;
         let output = TaskOutputBuilder::new(job, key, stage, self.codec.as_ref()).build()?;
         let definition = TaskDefinition {
@@ -1208,6 +1211,7 @@ impl JobScheduler {
 struct TaskInputBuilder<'a> {
     job: &'a JobDescriptor,
     key: &'a TaskKey,
+    input_index: usize,
     input: &'a StageInput,
     producer: &'a Stage,
     consumer: &'a Stage,
@@ -1218,6 +1222,7 @@ impl<'a> TaskInputBuilder<'a> {
     fn try_new(
         job: &'a JobDescriptor,
         key: &'a TaskKey,
+        input_index: usize,
         input: &'a StageInput,
         assignments: &'a dyn TaskAssignmentGetter,
     ) -> ExecutionResult<Self> {
@@ -1236,11 +1241,20 @@ impl<'a> TaskInputBuilder<'a> {
         Ok(Self {
             job,
             key,
+            input_index,
             input,
             producer,
             consumer,
             assignments,
         })
+    }
+
+    fn is_broadcast(&self) -> bool {
+        matches!(self.input.mode, InputMode::Broadcast)
+            || self.job.stages[self.key.stage]
+                .coalesced
+                .as_ref()
+                .is_some_and(|c| c.broadcast_input == Some(self.input_index))
     }
 
     fn build(&self) -> ExecutionResult<TaskInput> {
@@ -1258,7 +1272,7 @@ impl<'a> TaskInputBuilder<'a> {
         Ok(TaskInput {
             stage: self.input.stage,
             locator: Arc::new(locator),
-            replicated: matches!(self.input.mode, InputMode::Merge | InputMode::Broadcast),
+            replicated: matches!(self.input.mode, InputMode::Merge) || self.is_broadcast(),
         })
     }
 
@@ -1303,22 +1317,26 @@ impl<'a> TaskInputBuilder<'a> {
     }
 
     fn build_storage_locator(&self) -> ExecutionResult<TaskInputLocator> {
-        let slices = match &self.job.stages[self.key.stage].coalesced {
-            Some(coalesced)
-                if matches!(self.input.mode, InputMode::Forward)
-                    && coalesced.producers.contains(&self.input.stage) =>
-            {
-                coalesced
-                    .partitions
-                    .iter()
-                    .map(|spec| {
-                        spec.slice
-                            .filter(|(stage, _)| *stage == self.input.stage)
-                            .map(|(_, slice)| slice)
-                    })
-                    .collect()
+        let slices = if self.is_broadcast() {
+            vec![]
+        } else {
+            match &self.job.stages[self.key.stage].coalesced {
+                Some(coalesced)
+                    if matches!(self.input.mode, InputMode::Forward)
+                        && coalesced.producers.contains(&self.input.stage) =>
+                {
+                    coalesced
+                        .partitions
+                        .iter()
+                        .map(|spec| {
+                            spec.slice
+                                .filter(|(stage, _)| *stage == self.input.stage)
+                                .map(|(_, slice)| slice)
+                        })
+                        .collect()
+                }
+                _ => vec![],
             }
-            _ => vec![],
         };
         Ok(TaskInputLocator::Storage {
             keys: self.build_task_input_keys()?,
@@ -1358,6 +1376,21 @@ impl<'a> TaskInputBuilder<'a> {
     fn build_task_input_keys(&self) -> ExecutionResult<Vec<Vec<TaskInputKey>>> {
         let input_partitions = self.producer.plan.output_partitioning().partition_count();
         let input_channels = self.producer.distribution.channels();
+
+        if self.is_broadcast() {
+            let mut keys = Vec::with_capacity(input_partitions * input_channels);
+            for partition in 0..input_partitions {
+                let attempt = self.latest_attempt(partition)?;
+                for channel in 0..input_channels {
+                    keys.push(TaskInputKey {
+                        partition,
+                        attempt,
+                        channel,
+                    });
+                }
+            }
+            return Ok(vec![keys]);
+        }
 
         if let Some(coalesced) = &self.job.stages[self.key.stage].coalesced
             && matches!(self.input.mode, InputMode::Forward)
@@ -2351,7 +2384,8 @@ pub(super) mod tests {
             mode: InputMode::Forward,
         };
         let consumer = key(1, 0, 0);
-        let original = TaskInputBuilder::try_new(&job, &consumer, &edge, &assignments)?.build()?;
+        let original =
+            TaskInputBuilder::try_new(&job, &consumer, 0, &edge, &assignments)?.build()?;
         let TaskInputLocator::Worker { keys } = original.locator.as_ref() else {
             return Err(crate::error::ExecutionError::InternalError(
                 "expected worker routing".into(),
@@ -2365,7 +2399,8 @@ pub(super) mod tests {
 
         job.stages[0].tasks[0].attempts.push(attempt());
         assignments.0.insert(key(0, 0, 1), worker(2));
-        let retried = TaskInputBuilder::try_new(&job, &consumer, &edge, &assignments)?.build()?;
+        let retried =
+            TaskInputBuilder::try_new(&job, &consumer, 0, &edge, &assignments)?.build()?;
         let TaskInputLocator::Worker { keys: updated } = retried.locator.as_ref() else {
             return Err(crate::error::ExecutionError::InternalError(
                 "expected worker routing".into(),
@@ -2385,7 +2420,7 @@ pub(super) mod tests {
         // Missing routing for an assigned consumer is still an error, not an empty input.
         assignments.0.remove(&key(0, 0, 1));
         assert!(
-            TaskInputBuilder::try_new(&job, &consumer, &edge, &assignments)?
+            TaskInputBuilder::try_new(&job, &consumer, 0, &edge, &assignments)?
                 .build()
                 .is_err()
         );
@@ -3341,6 +3376,175 @@ pub(super) mod tests {
         assert_ne!(a0, a1);
         assert_ne!(a0, a0_other_bucket);
         assert_eq!(JobScheduler::extract_stage_partition_affinity(&scan1, 2), None);
+        Ok(())
+    }
+
+    #[test]
+    fn task_input_builder_reads_all_partitions_for_adaptive_broadcast_input()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::Arc;
+
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+        use datafusion::common::{JoinType, NullEquality};
+        use datafusion::datasource::memory::MemorySourceConfig;
+        use datafusion::execution::TaskContext;
+        use datafusion::physical_expr::Partitioning;
+        use datafusion::physical_expr::expressions::Column;
+        use datafusion::physical_plan::ExecutionPlan;
+        use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode};
+        use datafusion::physical_plan::repartition::RepartitionExec;
+
+        use crate::driver::actor::AdaptiveCoalesceOptions;
+        use crate::driver::job_scheduler::adaptive;
+        use crate::driver::job_scheduler::core::TaskInputBuilder;
+        use crate::driver::job_scheduler::state::{
+            JobDescriptor, JobState, TaskAttemptDescriptor, TaskRegionState, TaskState,
+        };
+        use crate::id::{JobId, TaskKey};
+        use crate::job_graph::{JobGraph, JobGraphOptions};
+        use crate::shuffle::{ShuffleBackendKind, ShuffleCompression};
+        use crate::task::definition::TaskInputLocator;
+        use crate::task::scheduling::{TaskAssignment, TaskAssignmentGetter};
+        use crate::task::stats::TaskShuffleStats;
+
+        struct EmptyAssignments;
+        impl TaskAssignmentGetter for EmptyAssignments {
+            fn get(&self, _key: &TaskKey) -> Option<&TaskAssignment> {
+                None
+            }
+        }
+
+        let left_schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)]));
+        let right_schema = Arc::new(Schema::new(vec![Field::new("b", DataType::Int32, false)]));
+        let side = |schema: Arc<Schema>, col: &str| -> Result<Arc<dyn ExecutionPlan>, Box<dyn std::error::Error>> {
+            let src = MemorySourceConfig::try_new_exec(&vec![vec![]; 4], schema, None)?;
+            Ok(Arc::new(RepartitionExec::try_new(
+                src,
+                Partitioning::Hash(vec![Arc::new(Column::new(col, 0)) as _], 4),
+            )?))
+        };
+        let join = Arc::new(HashJoinExec::try_new(
+            side(left_schema, "a")?,
+            side(right_schema, "b")?,
+            vec![(
+                Arc::new(Column::new("a", 0)) as _,
+                Arc::new(Column::new("b", 0)) as _,
+            )],
+            None,
+            &JoinType::Inner,
+            None,
+            PartitionMode::Partitioned,
+            NullEquality::NullEqualsNothing,
+            false,
+        )?);
+        let plan: Arc<dyn ExecutionPlan> = Arc::new(RepartitionExec::try_new(
+            join,
+            Partitioning::Hash(vec![Arc::new(Column::new("a", 0)) as _], 2),
+        )?);
+        let graph = JobGraph::try_new(
+            plan,
+            JobGraphOptions {
+                shuffle_backend: ShuffleBackendKind::Storage {
+                    path: None,
+                    max_file_size: 1024,
+                    compression: ShuffleCompression::None,
+                },
+            },
+        )?;
+        let mut job =
+            JobDescriptor::try_new(graph, JobState::Draining, Arc::new(TaskContext::default()))?;
+        let join_stage = job
+            .graph
+            .stages()
+            .iter()
+            .position(|s| {
+                let mut found = false;
+                let _ = s.plan.apply(|n| {
+                    if n.downcast_ref::<HashJoinExec>().is_some() {
+                        found = true;
+                        return Ok(TreeNodeRecursion::Stop);
+                    }
+                    Ok(TreeNodeRecursion::Continue)
+                });
+                found
+            })
+            .ok_or("join stage not found")?;
+        let left_merge = job.graph.stages()[join_stage].inputs[0].stage;
+        let right_merge = job.graph.stages()[join_stage].inputs[1].stage;
+        for s in 0..join_stage {
+            let bytes = if s == left_merge {
+                10
+            } else if s == right_merge {
+                1000
+            } else {
+                1
+            };
+            for task in &mut job.stages[s].tasks {
+                task.attempts.push(TaskAttemptDescriptor {
+                    state: TaskState::Succeeded,
+                    messages: vec![],
+                    cause: None,
+                    job_output_fetched: false,
+                    shuffle_stats: Some(TaskShuffleStats {
+                        channel_bytes: vec![bytes],
+                        channel_records: vec![1],
+                    }),
+                });
+            }
+        }
+        for (r, region) in job.topology.regions.iter().enumerate() {
+            if region.tasks.iter().all(|t| t.stage < join_stage) {
+                job.regions[r].state = TaskRegionState::Succeeded;
+            }
+        }
+
+        adaptive::coalesce_job_stages(
+            JobId::from(99),
+            &mut job,
+            &AdaptiveCoalesceOptions {
+                target_partition_bytes: 2500,
+                min_partitions: 0,
+                skew_join: None,
+                broadcast_join_threshold_bytes: 100,
+            },
+        );
+
+        let assignments = EmptyAssignments;
+        let consumer_key = TaskKey {
+            job_id: JobId::from(99),
+            stage: join_stage,
+            partition: 0,
+            attempt: 0,
+        };
+        let stage = &job.graph.stages()[join_stage];
+        let small_input =
+            TaskInputBuilder::try_new(&job, &consumer_key, 0, &stage.inputs[0], &assignments)?
+                .build()?;
+        let large_input =
+            TaskInputBuilder::try_new(&job, &consumer_key, 1, &stage.inputs[1], &assignments)?
+                .build()?;
+
+        assert!(small_input.replicated);
+        match small_input.locator.as_ref() {
+            TaskInputLocator::Storage { keys, slices } => {
+                assert_eq!(keys.len(), 1);
+                assert_eq!(keys[0].len(), 4);
+                assert!(slices.is_empty());
+            }
+            other => panic!("expected storage locator for broadcast side, got {other:?}"),
+        }
+
+        assert!(!large_input.replicated);
+        match large_input.locator.as_ref() {
+            TaskInputLocator::Storage { keys, slices } => {
+                assert_eq!(keys.len(), 2);
+                assert_eq!(keys[0].len(), 2);
+                assert_eq!(keys[1].len(), 2);
+                assert_eq!(slices, &vec![None, None]);
+            }
+            other => panic!("expected storage locator for probe side, got {other:?}"),
+        }
         Ok(())
     }
 }

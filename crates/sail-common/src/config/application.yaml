@@ -365,6 +365,17 @@
     The minimum (in-memory) size in bytes of a skewed join input partition.
   experimental: true
 
+- key: cluster.adaptive_broadcast_join_threshold_bytes
+  type: number
+  default: "33554432"
+  description: |
+    The maximum total (in-memory) size in bytes of the shuffle output of one side of a
+    partitioned hash join, for converting the join into a broadcast hash join at runtime.
+    Each task then reads that side in full and builds the hash table from it, while the
+    other side is coalesced. Set to `0` to disable the conversion.
+    This only takes effect when `cluster.adaptive_coalesce_enabled` is `true`.
+  experimental: true
+
 - key: cluster.rpc_retry_strategy.type
   type: string
   default: "fixed"

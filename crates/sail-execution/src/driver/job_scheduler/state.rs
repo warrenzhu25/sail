@@ -199,6 +199,8 @@ pub struct StageCoalesce {
     pub partitions: Vec<CoalescedPartition>,
     /// The input stages whose partitions are coalesced.
     pub producers: Vec<usize>,
+    /// The stage input index converted to a broadcast input at runtime, if any.
+    pub broadcast_input: Option<usize>,
 }
 
 /// The input specification of a partition of a coalesced stage.

@@ -241,6 +241,7 @@ pub struct ClusterConfig {
     pub adaptive_skew_join_enabled: bool,
     pub adaptive_skew_join_factor: f64,
     pub adaptive_skew_join_threshold_bytes: u64,
+    pub adaptive_broadcast_join_threshold_bytes: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
