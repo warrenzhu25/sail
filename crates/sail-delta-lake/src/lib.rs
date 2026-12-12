@@ -29,8 +29,10 @@ pub mod table;
 mod transaction;
 mod writer;
 
+pub use inspection::create_inspection_table;
 pub use lake_source::DeltaLakeSource;
 pub use logical::DeltaTableSource;
+pub use spec::inspection::{DeltaInspectionType, detail_schema, files_schema, history_schema};
 pub use table::create_delta_source;
 
 pub use crate::delta_log::{
