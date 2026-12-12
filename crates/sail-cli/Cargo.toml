@@ -34,3 +34,10 @@ tokio = { workspace = true }
 log = { workspace = true }
 pyo3 = { workspace = true }
 rustls = { workspace = true }
+
+[dev-dependencies]
+datafusion = { workspace = true }
+futures = { workspace = true }
+sail-common-datafusion = { path = "../sail-common-datafusion" }
+tonic = { workspace = true }
+uuid = { workspace = true }

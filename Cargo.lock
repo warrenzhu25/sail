@@ -7194,10 +7194,13 @@ name = "sail-cli"
 version = "0.8.0"
 dependencies = [
  "clap",
+ "datafusion",
+ "futures",
  "log",
  "pyo3",
  "rustls",
  "sail-common",
+ "sail-common-datafusion",
  "sail-execution",
  "sail-flight",
  "sail-mimalloc",
@@ -7205,6 +7208,8 @@ dependencies = [
  "sail-spark-connect",
  "sail-telemetry",
  "tokio",
+ "tonic",
+ "uuid",
 ]
 
 [[package]]
@@ -7422,6 +7427,7 @@ dependencies = [
  "arrow-select",
  "bytes",
  "chrono",
+ "crc32fast",
  "datafusion",
  "datafusion-proto",
  "datafusion-spark",
