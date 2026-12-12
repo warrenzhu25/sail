@@ -39,6 +39,7 @@ pub struct DriverOptions {
     pub adaptive_coalesce: Option<AdaptiveCoalesceOptions>,
     pub speculation: Option<SpeculationOptions>,
     pub enable_distributed_dynamic_filter_pushdown: bool,
+    pub distributed_dynamic_filter_min_scan_bytes: u64,
     pub rpc_retry_strategy: RetryStrategy,
     pub runtime: RuntimeHandle,
 }
@@ -172,6 +173,9 @@ impl DriverOptions {
             enable_distributed_dynamic_filter_pushdown: config
                 .optimizer
                 .enable_distributed_dynamic_filter_pushdown,
+            distributed_dynamic_filter_min_scan_bytes: config
+                .optimizer
+                .distributed_dynamic_filter_min_scan_bytes,
             runtime,
         })
     }

@@ -17,6 +17,7 @@ pub struct JobSchedulerOptions {
     pub adaptive_coalesce: Option<AdaptiveCoalesceOptions>,
     pub speculation: Option<SpeculationOptions>,
     pub enable_distributed_dynamic_filter_pushdown: bool,
+    pub distributed_dynamic_filter_min_scan_bytes: u64,
 }
 
 impl From<&DriverOptions> for JobSchedulerOptions {
@@ -30,6 +31,8 @@ impl From<&DriverOptions> for JobSchedulerOptions {
             speculation: options.speculation,
             enable_distributed_dynamic_filter_pushdown: options
                 .enable_distributed_dynamic_filter_pushdown,
+            distributed_dynamic_filter_min_scan_bytes: options
+                .distributed_dynamic_filter_min_scan_bytes,
         }
     }
 }

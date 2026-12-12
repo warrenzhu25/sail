@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::fmt::{self, Formatter};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -9,10 +10,15 @@ use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, Tr
 use datafusion::common::{DataFusionError, internal_err};
 use datafusion::datasource::physical_plan::{FileScanConfig, FileScanConfigBuilder, ParquetSource};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
+use datafusion::physical_expr::{Partitioning, PhysicalExpr};
 use datafusion::physical_expr_adapter::PhysicalExprAdapterFactory;
 use datafusion::physical_plan::display::DisplayableExecutionPlan;
+use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
-use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
+use datafusion::physical_plan::{
+    ChildrenPropertiesMode, DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties,
+    PlanProperties, ReplaceChildrenOptions,
+};
 use datafusion_proto::protobuf::PhysicalPlanNode;
 use futures::{StreamExt, TryStreamExt};
 use log::debug;
@@ -80,6 +86,7 @@ impl TaskPreparation {
             )?;
         }
         let plan = self.rewrite_file_scans(plan)?;
+        let plan = self.rewrite_single_partition_dynamic_filter_joins(key.partition, plan)?;
         let plan = self.rewrite_shuffle(
             key,
             &definition.inputs,
@@ -116,6 +123,7 @@ impl TaskPreparation {
             ));
         }
         let mut watcher_guards = Vec::with_capacity(plan_filters.producers.len());
+        let has_producers = !plan_filters.producers.is_empty();
         for (filter_id, producer) in plan_filters.producers {
             let watcher_cancel = CancellationToken::new();
             watcher_guards.push(watcher_cancel.clone().drop_guard());
@@ -127,6 +135,31 @@ impl TaskPreparation {
                 watcher_cancel,
             ));
         }
+        let context = if has_producers
+            && !context
+                .session_config()
+                .options()
+                .optimizer
+                .enable_join_dynamic_filter_pushdown
+        {
+            let mut config = context.session_config().clone();
+            config
+                .options_mut()
+                .optimizer
+                .enable_join_dynamic_filter_pushdown = true;
+            Arc::new(TaskContext::new(
+                context.task_id(),
+                context.session_id(),
+                config,
+                context.scalar_functions().clone(),
+                context.higher_order_functions().clone(),
+                context.aggregate_functions().clone(),
+                context.window_functions().clone(),
+                context.runtime_env(),
+            ))
+        } else {
+            context
+        };
         let stream = plan.execute(key.partition, context)?;
         Ok(release_unexecuted_on_drop(stream, reads, watcher_guards))
     }
@@ -159,6 +192,62 @@ impl TaskPreparation {
                 ));
             }
             Ok(Transformed::no(node))
+        });
+        Ok(result.data()?)
+    }
+
+    /// Rewrites multi-partition `HashJoinExec` nodes that produce a dynamic filter so their
+    /// local `SharedBoundsAccumulator` expects 1 partition report instead of `N`.
+    ///
+    /// DataFusion's `HashJoinExec` waits until all `N` partitions of the plan instance report
+    /// build bounds before updating its `DynamicFilterPhysicalExpr`. In Sail cluster execution
+    /// each task decodes its own plan instance and executes only `key.partition`, so without
+    /// slicing the join's children to 1 partition for this task, the accumulator would wait
+    /// forever at `1 / N` and never emit a dynamic filter update.
+    fn rewrite_single_partition_dynamic_filter_joins(
+        &self,
+        partition: usize,
+        plan: Arc<dyn ExecutionPlan>,
+    ) -> ExecutionResult<Arc<dyn ExecutionPlan>> {
+        let result = plan.transform(|node| {
+            let Some(join) = node.downcast_ref::<HashJoinExec>() else {
+                return Ok(Transformed::no(node));
+            };
+            if join.dynamic_expressions_produced().is_empty()
+                || node.output_partitioning().partition_count() <= 1
+            {
+                return Ok(Transformed::no(node));
+            }
+            let orig_properties = Arc::clone(join.properties());
+            let (new_left, new_right): (Arc<dyn ExecutionPlan>, Arc<dyn ExecutionPlan>) =
+                match join.partition_mode() {
+                    PartitionMode::CollectLeft => (
+                        Arc::clone(join.left()),
+                        Arc::new(SinglePartitionSelectExec::new(
+                            Arc::clone(join.right()),
+                            partition,
+                        )),
+                    ),
+                    PartitionMode::Partitioned => (
+                        Arc::new(SinglePartitionSelectExec::new(
+                            Arc::clone(join.left()),
+                            partition,
+                        )),
+                        Arc::new(SinglePartitionSelectExec::new(
+                            Arc::clone(join.right()),
+                            partition,
+                        )),
+                    ),
+                    PartitionMode::Auto => return Ok(Transformed::no(node)),
+                };
+            let rebuilt = node.replace_children(
+                vec![new_left, new_right],
+                ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+            )?;
+            Ok(Transformed::yes(
+                Arc::new(PartitionRemapExec::new(rebuilt, orig_properties))
+                    as Arc<dyn ExecutionPlan>,
+            ))
         });
         Ok(result.data()?)
     }
@@ -274,6 +363,165 @@ fn preparation_stream(
         Arc::new(Schema::empty()),
         stream,
     ))
+}
+
+/// Exposes a single `partition` of an underlying multi-partition plan as partition `0` of a
+/// 1-partition plan so task-local `HashJoinExec` dynamic filter accumulators finalize after
+/// this task's single partition builds.
+#[derive(Debug)]
+struct SinglePartitionSelectExec {
+    input: Arc<dyn ExecutionPlan>,
+    partition: usize,
+    properties: Arc<PlanProperties>,
+}
+
+impl SinglePartitionSelectExec {
+    fn new(input: Arc<dyn ExecutionPlan>, partition: usize) -> Self {
+        let mut properties = input.properties().as_ref().clone();
+        properties.partitioning = Partitioning::UnknownPartitioning(1);
+        Self {
+            input,
+            partition,
+            properties: Arc::new(properties),
+        }
+    }
+}
+
+impl DisplayAs for SinglePartitionSelectExec {
+    fn fmt_as(&self, _t: DisplayFormatType, f: &mut Formatter) -> fmt::Result {
+        write!(f, "SinglePartitionSelectExec: partition={}", self.partition)
+    }
+}
+
+impl ExecutionPlan for SinglePartitionSelectExec {
+    fn name(&self) -> &str {
+        "SinglePartitionSelectExec"
+    }
+
+    fn properties(&self) -> &Arc<PlanProperties> {
+        &self.properties
+    }
+
+    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+        vec![&self.input]
+    }
+
+    fn apply_expressions(
+        &self,
+        _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> datafusion::common::Result<TreeNodeRecursion>,
+    ) -> datafusion::common::Result<TreeNodeRecursion> {
+        Ok(TreeNodeRecursion::Continue)
+    }
+
+    #[expect(deprecated)]
+    fn replace_children(
+        self: Arc<Self>,
+        children: Vec<Arc<dyn ExecutionPlan>>,
+        _options: datafusion::physical_plan::ReplaceChildrenOptions,
+    ) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {
+        self.with_new_children(children)
+    }
+
+    fn with_new_children(
+        self: Arc<Self>,
+        mut children: Vec<Arc<dyn ExecutionPlan>>,
+    ) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {
+        if children.len() != 1 {
+            return internal_err!(
+                "SinglePartitionSelectExec expects 1 child, got {}",
+                children.len()
+            );
+        }
+        Ok(Arc::new(Self::new(children.remove(0), self.partition)))
+    }
+
+    fn execute(
+        &self,
+        partition: usize,
+        context: Arc<TaskContext>,
+    ) -> datafusion::common::Result<SendableRecordBatchStream> {
+        if partition != 0 {
+            return internal_err!(
+                "SinglePartitionSelectExec only supports partition 0, got {partition}"
+            );
+        }
+        self.input.execute(self.partition, context)
+    }
+}
+
+/// Restores the original multi-partition `PlanProperties` above a 1-partition `HashJoinExec`
+/// rewritten by [`TaskPreparation::rewrite_single_partition_dynamic_filter_joins`].
+#[derive(Debug)]
+struct PartitionRemapExec {
+    input: Arc<dyn ExecutionPlan>,
+    properties: Arc<PlanProperties>,
+}
+
+impl PartitionRemapExec {
+    fn new(input: Arc<dyn ExecutionPlan>, properties: Arc<PlanProperties>) -> Self {
+        Self { input, properties }
+    }
+}
+
+impl DisplayAs for PartitionRemapExec {
+    fn fmt_as(&self, _t: DisplayFormatType, f: &mut Formatter) -> fmt::Result {
+        write!(
+            f,
+            "PartitionRemapExec: partitioning={}",
+            self.properties.output_partitioning()
+        )
+    }
+}
+
+impl ExecutionPlan for PartitionRemapExec {
+    fn name(&self) -> &str {
+        "PartitionRemapExec"
+    }
+
+    fn properties(&self) -> &Arc<PlanProperties> {
+        &self.properties
+    }
+
+    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+        vec![&self.input]
+    }
+
+    fn apply_expressions(
+        &self,
+        _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> datafusion::common::Result<TreeNodeRecursion>,
+    ) -> datafusion::common::Result<TreeNodeRecursion> {
+        Ok(TreeNodeRecursion::Continue)
+    }
+
+    #[expect(deprecated)]
+    fn replace_children(
+        self: Arc<Self>,
+        children: Vec<Arc<dyn ExecutionPlan>>,
+        _options: datafusion::physical_plan::ReplaceChildrenOptions,
+    ) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {
+        self.with_new_children(children)
+    }
+
+    fn with_new_children(
+        self: Arc<Self>,
+        mut children: Vec<Arc<dyn ExecutionPlan>>,
+    ) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {
+        if children.len() != 1 {
+            return internal_err!("PartitionRemapExec expects 1 child, got {}", children.len());
+        }
+        Ok(Arc::new(Self::new(
+            children.remove(0),
+            Arc::clone(&self.properties),
+        )))
+    }
+
+    fn execute(
+        &self,
+        _partition: usize,
+        context: Arc<TaskContext>,
+    ) -> datafusion::common::Result<SendableRecordBatchStream> {
+        self.input.execute(0, context)
+    }
 }
 
 #[cfg(test)]

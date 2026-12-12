@@ -17,6 +17,7 @@ use crate::driver::task_assigner::{TaskAssigner, TaskAssignerOptions};
 use crate::driver::worker_pool::{WorkerPool, WorkerPoolOptions};
 use crate::driver::worker_scaler::{WorkerScaler, WorkerScalerOptions};
 use crate::driver::{DriverActor, DriverComponents, DriverMessage, DriverOptions};
+use crate::dynamic_filter::DynamicFilterCoordinator;
 use crate::shuffle::{ShuffleBackendKind, celeborn_application_id};
 use crate::stream::celeborn::CelebornStreamManager;
 use crate::stream::local::LocalStreamManager;
@@ -52,6 +53,8 @@ impl Actor for DriverActor {
         let job_scheduler = JobScheduler::new(JobSchedulerOptions::from(&options), event_reporter);
         let task_assigner = TaskAssigner::new(TaskAssignerOptions::from(&options));
         let worker_scaler = WorkerScaler::new(WorkerScalerOptions::from(&options));
+        let dynamic_filters =
+            DynamicFilterCoordinator::new(options.distributed_dynamic_filter_min_scan_bytes);
         Self {
             options,
             worker_pool,
@@ -64,7 +67,7 @@ impl Actor for DriverActor {
             activated: false,
             speculation_probe_scheduled: false,
             task_sequences: HashMap::new(),
-            dynamic_filters: Default::default(),
+            dynamic_filters,
             shutdown_notifier: None,
         }
     }

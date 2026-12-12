@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use datafusion::arrow::datatypes::{Schema, SchemaRef};
 use datafusion::common::ScalarValue;
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
-use datafusion::datasource::physical_plan::{FileSource, ParquetSource};
+use datafusion::datasource::physical_plan::{FileScanConfig, FileSource, ParquetSource};
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::execution::TaskContext;
 use datafusion::logical_expr::Operator;
@@ -199,6 +199,13 @@ pub fn extract_plan_dynamic_filters(
     plan: &Arc<dyn ExecutionPlan>,
     mut decoded_filters: HashMap<u64, Arc<DynamicFilterPhysicalExpr>>,
 ) -> PlanDynamicFilters {
+    // `decoded_filters` is keyed by the driver's wire `proto.expr_id`, whereas a freshly
+    // decoded `DynamicFilterPhysicalExpr` on a worker process has its own process-local
+    // `expression_id()`. Match by `Arc` pointer identity to recover the wire ID.
+    let mut wire_id_by_ptr: HashMap<usize, u64> = decoded_filters
+        .iter()
+        .map(|(&wire_id, df)| (Arc::as_ptr(df) as usize, wire_id))
+        .collect();
     let mut producers = HashMap::new();
     let _ = plan.apply(|node| {
         let produced = node.dynamic_expressions_produced();
@@ -206,17 +213,20 @@ pub fn extract_plan_dynamic_filters(
             let schema = producer_filter_schema(node);
             for expr in produced {
                 let any: Arc<dyn std::any::Any + Send + Sync> = expr;
-                if let Ok(df) = any.downcast::<DynamicFilterPhysicalExpr>()
-                    && let Some(id) = df.expression_id()
-                {
-                    let filter = decoded_filters.remove(&id).unwrap_or(df);
-                    producers.insert(
-                        id,
-                        ProducerDynamicFilter {
-                            filter,
-                            schema: Arc::clone(&schema),
-                        },
-                    );
+                if let Ok(df) = any.downcast::<DynamicFilterPhysicalExpr>() {
+                    let wire_id = wire_id_by_ptr
+                        .remove(&(Arc::as_ptr(&df) as usize))
+                        .or_else(|| df.expression_id());
+                    if let Some(id) = wire_id {
+                        let filter = decoded_filters.remove(&id).unwrap_or(df);
+                        producers.insert(
+                            id,
+                            ProducerDynamicFilter {
+                                filter,
+                                schema: Arc::clone(&schema),
+                            },
+                        );
+                    }
                 }
             }
         }
@@ -247,17 +257,102 @@ struct DynamicFilterState {
     is_complete: bool,
 }
 
+/// Returns the total byte size of all `FileScanConfig` files in `plan`, or `None` if `plan`
+/// contains no `DataSourceExec` backed by a `FileScanConfig`.
+fn stage_file_scan_bytes(plan: &Arc<dyn ExecutionPlan>) -> Option<u64> {
+    let mut total_bytes: u64 = 0;
+    let mut found_file_scan = false;
+    let _ = plan.apply(|node| {
+        if let Some(ds) = node.downcast_ref::<DataSourceExec>()
+            && let Some(config) = ds.data_source().downcast_ref::<FileScanConfig>()
+        {
+            found_file_scan = true;
+            for group in &config.file_groups {
+                for file in group.iter() {
+                    total_bytes = total_bytes.saturating_add(file.object_meta.size);
+                }
+            }
+        }
+        Ok(TreeNodeRecursion::Continue)
+    });
+    found_file_scan.then_some(total_bytes)
+}
+
+/// Computes the total file scan size across all `consumer_stages` referencing a dynamic filter.
+/// Returns `u64::MAX` if any consumer stage has an unknown or non-file source so gating errs on
+/// the side of keeping dynamic filter pushdown enabled.
+fn consumer_scan_bytes(graph: &JobGraph, consumer_stages: &HashSet<usize>) -> u64 {
+    let mut total_bytes: u64 = 0;
+    for &stage_idx in consumer_stages {
+        let Some(stage) = graph.stages().get(stage_idx) else {
+            return u64::MAX;
+        };
+        match stage_file_scan_bytes(&stage.plan) {
+            Some(bytes) => total_bytes = total_bytes.saturating_add(bytes),
+            None => return u64::MAX,
+        }
+    }
+    total_bytes
+}
+
+fn mark_dynamic_filter_complete_in_expr(expr: &Arc<dyn PhysicalExpr>, filter_id: u64) {
+    let _ = expr.apply(|e| {
+        if let Some(df) = e.downcast_ref::<DynamicFilterPhysicalExpr>()
+            && df.expression_id() == Some(filter_id)
+            && !df.is_complete()
+        {
+            df.mark_complete();
+        }
+        Ok(TreeNodeRecursion::Continue)
+    });
+}
+
+fn mark_stage_consumer_filter_complete(
+    graph: &JobGraph,
+    consumer_stages: &HashSet<usize>,
+    filter_id: u64,
+) {
+    for &stage_idx in consumer_stages {
+        let Some(stage) = graph.stages().get(stage_idx) else {
+            continue;
+        };
+        let _ = stage.plan.apply(|node| {
+            if let Some(ds) = node.downcast_ref::<DataSourceExec>()
+                && let Some((_, parquet)) = ds.downcast_to_file_source::<ParquetSource>()
+                && let Some(filter) = parquet.filter()
+            {
+                mark_dynamic_filter_complete_in_expr(&filter, filter_id);
+            }
+            let _ = node.apply_expressions(&mut |expr| {
+                mark_dynamic_filter_complete_in_expr(expr, filter_id);
+                Ok(TreeNodeRecursion::Continue)
+            });
+            Ok(TreeNodeRecursion::Continue)
+        });
+    }
+}
+
 /// Driver-side coordinator that tracks cross-stage dynamic filters per job, combines
 /// multi-producer predicates, routes updates to consumer workers, replays updates to
 /// late-starting consumers, and completes/cleans up filters on job failure or cancellation.
 #[derive(Default)]
 pub struct DynamicFilterCoordinator {
+    min_scan_bytes: u64,
     filters: HashMap<(JobId, u64), DynamicFilterState>,
 }
 
 impl DynamicFilterCoordinator {
+    /// Creates a coordinator with the given minimum consumer file scan byte threshold.
+    /// When `min_scan_bytes == 0`, cross-stage dynamic filters are always registered.
+    pub fn new(min_scan_bytes: u64) -> Self {
+        Self {
+            min_scan_bytes,
+            filters: HashMap::new(),
+        }
+    }
+
     /// Scans all stages of a `JobGraph` and registers every dynamic filter that has at least
-    /// one consumer stage.
+    /// one consumer stage and meets `min_scan_bytes`.
     pub fn register_job(&mut self, job_id: JobId, graph: &JobGraph) {
         let mut producers_by_id: HashMap<u64, (usize, usize)> = HashMap::new();
         let mut consumers_by_id: HashMap<u64, HashSet<usize>> = HashMap::new();
@@ -285,12 +380,24 @@ impl DynamicFilterCoordinator {
             let is_cross_stage = producer_stage
                 .is_none_or(|p| consumer_stages.iter().any(|&c| c != p));
             if is_cross_stage || expected_producers > 1 {
+                let scan_bytes = consumer_scan_bytes(graph, &consumer_stages);
+                if self.min_scan_bytes > 0 && scan_bytes < self.min_scan_bytes {
+                    debug!(
+                        "skipping distributed dynamic filter {filter_id} for job {job_id}: consumer scan size {scan_bytes} bytes < min_scan_bytes {}",
+                        self.min_scan_bytes
+                    );
+                    mark_stage_consumer_filter_complete(graph, &consumer_stages, filter_id);
+                    continue;
+                }
                 self.register_filter(
                     job_id,
                     filter_id,
                     producer_stage,
                     expected_producers,
-                    consumer_stages,
+                    consumer_stages.clone(),
+                );
+                debug!(
+                    "registered distributed dynamic filter {filter_id} for job {job_id}: producer_stage={producer_stage:?}, expected_producers={expected_producers}, consumer_stages={consumer_stages:?}, scan_bytes={scan_bytes}"
                 );
             }
         }
@@ -355,6 +462,9 @@ impl DynamicFilterCoordinator {
         codec: &dyn PhysicalExtensionCodec,
     ) -> ExecutionResult<Vec<(DynamicFilterTarget, DynamicFilterUpdatePayload)>> {
         let Some(state) = self.filters.get_mut(&(job_id, filter_id)) else {
+            debug!(
+                "ignoring dynamic filter report for unregistered (job={job_id}, filter={filter_id}, partition={partition})"
+            );
             return Ok(vec![]);
         };
         if state.is_complete {
@@ -416,6 +526,12 @@ impl DynamicFilterCoordinator {
 
         let all_complete = state.producer_reports.len() >= state.expected_producers
             && state.producer_reports.values().all(|r| r.is_complete);
+        debug!(
+            "dynamic filter report job={job_id} filter={filter_id} partition={partition}: reports={}/{}, short_circuit={short_circuit_true}, all_complete={all_complete}, targets={}",
+            state.producer_reports.len(),
+            state.expected_producers,
+            state.consumer_targets.len()
+        );
 
         if !short_circuit_true && !all_complete {
             return Ok(vec![]);
@@ -647,6 +763,10 @@ pub async fn watch_producer_dynamic_filter(
 ) {
     let codec = RemoteExecutionCodec;
     let ProducerDynamicFilter { filter, schema } = producer;
+    debug!(
+        "watching producer dynamic filter {filter_id} for job {} stage {} partition {}",
+        key.job_id, key.stage, key.partition
+    );
 
     let report = |is_complete: bool| -> Option<TaskRunnerMessage> {
         let payload = if filter.snapshot_generation() > 1 {
@@ -1047,6 +1167,157 @@ mod tests {
             format!("{:?}", consumer_df.current()?),
             format!("{:?}", predicate)
         );
+        Ok(())
+    }
+
+    fn build_cross_stage_parquet_graph(
+        file_sizes: &[u64],
+    ) -> ExecutionResult<(JobGraph, Arc<DynamicFilterPhysicalExpr>, u64)> {
+        use datafusion::datasource::listing::PartitionedFile;
+        use datafusion::datasource::object_store::ObjectStoreUrl;
+        use datafusion::datasource::physical_plan::{FileGroup, FileScanConfigBuilder};
+        use datafusion::physical_expr::Partitioning;
+        use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
+        use datafusion::physical_plan::repartition::RepartitionExec;
+
+        use crate::job_graph::JobGraphOptions;
+        use crate::shuffle::ShuffleBackendKind;
+
+        let schema = test_schema();
+        let dynamic_filter = Arc::new(DynamicFilterPhysicalExpr::new(
+            vec![col("id", &schema)?],
+            lit(true),
+        ));
+        let filter_id = dynamic_filter.expression_id().unwrap();
+
+        let parquet_source = Arc::new(
+            ParquetSource::new(Arc::clone(&schema))
+                .with_predicate(Arc::clone(&dynamic_filter) as Arc<dyn PhysicalExpr>),
+        );
+        let groups: Vec<FileGroup> = file_sizes
+            .iter()
+            .enumerate()
+            .map(|(i, &size)| FileGroup::new(vec![PartitionedFile::new(format!("part-{i}.parquet"), size)]))
+            .collect();
+        let file_scan =
+            FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), parquet_source)
+                .with_file_groups(groups)
+                .build();
+        let scan = DataSourceExec::from_data_source(file_scan) as Arc<dyn ExecutionPlan>;
+        let repartition = Arc::new(RepartitionExec::try_new(
+            scan,
+            Partitioning::Hash(vec![col("id", &schema)?], 2),
+        )?) as Arc<dyn ExecutionPlan>;
+        let root = Arc::new(CoalescePartitionsExec::new(repartition)) as Arc<dyn ExecutionPlan>;
+        let graph = JobGraph::try_new(
+            root,
+            JobGraphOptions {
+                shuffle_backend: ShuffleBackendKind::Flight {
+                    compression: crate::shuffle::ShuffleCompression::None,
+                    connection_count: std::num::NonZeroUsize::new(1).unwrap(),
+                    initial_stream_window_size: None,
+                    initial_connection_window_size: None,
+                },
+            },
+        )?;
+        Ok((graph, dynamic_filter, filter_id))
+    }
+
+    #[test]
+    fn register_job_skips_small_consumer_scan_and_completes_local_filter() -> ExecutionResult<()> {
+        let schema = test_schema();
+        let ctx = TaskContext::default();
+        let codec = RemoteExecutionCodec;
+        let job_id = JobId::from(10);
+        let (graph, dynamic_filter, filter_id) =
+            build_cross_stage_parquet_graph(&[1024 * 1024, 1024 * 1024])?; // 2 MiB total
+
+        let mut coordinator = DynamicFilterCoordinator::new(64 * 1024 * 1024); // 64 MiB threshold
+        coordinator.register_job(job_id, &graph);
+
+        assert_eq!(coordinator.active_filter_count(), 0);
+        assert!(
+            dynamic_filter.is_complete(),
+            "local consumer filter should be marked complete when skipped"
+        );
+
+        let payload = encode_dynamic_filter_update(&codec, &eq_expr(&schema, 1), &schema, true)?;
+        let pushes =
+            coordinator.report_update(job_id, 1, 0, 0, filter_id, payload, &ctx, &codec)?;
+        assert!(pushes.is_empty(), "skipped filter must produce 0 RPC pushes");
+        Ok(())
+    }
+
+    #[test]
+    fn register_job_registers_large_consumer_scan_normally() -> ExecutionResult<()> {
+        let job_id = JobId::from(11);
+        let (graph, dynamic_filter, _filter_id) =
+            build_cross_stage_parquet_graph(&[40 * 1024 * 1024, 40 * 1024 * 1024])?; // 80 MiB
+
+        let mut coordinator = DynamicFilterCoordinator::new(64 * 1024 * 1024); // 64 MiB threshold
+        coordinator.register_job(job_id, &graph);
+
+        assert_eq!(coordinator.active_filter_count(), 1);
+        assert!(!dynamic_filter.is_complete());
+        Ok(())
+    }
+
+    #[test]
+    fn register_job_min_scan_bytes_zero_always_registers() -> ExecutionResult<()> {
+        let job_id = JobId::from(12);
+        let (graph, dynamic_filter, _filter_id) = build_cross_stage_parquet_graph(&[1024])?; // 1 KiB
+
+        let mut coordinator = DynamicFilterCoordinator::new(0);
+        coordinator.register_job(job_id, &graph);
+
+        assert_eq!(coordinator.active_filter_count(), 1);
+        assert!(!dynamic_filter.is_complete());
+        Ok(())
+    }
+
+    #[test]
+    fn register_job_non_file_consumer_source_always_registers() -> ExecutionResult<()> {
+        use datafusion::physical_expr::Partitioning;
+        use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
+        use datafusion::physical_plan::empty::EmptyExec;
+        use datafusion::physical_plan::filter::FilterExec;
+        use datafusion::physical_plan::repartition::RepartitionExec;
+
+        use crate::job_graph::JobGraphOptions;
+        use crate::shuffle::ShuffleBackendKind;
+
+        let schema = test_schema();
+        let dynamic_filter = Arc::new(DynamicFilterPhysicalExpr::new(
+            vec![col("id", &schema)?],
+            lit(true),
+        ));
+        let empty = Arc::new(EmptyExec::new(Arc::clone(&schema))) as Arc<dyn ExecutionPlan>;
+        let filter = Arc::new(FilterExec::try_new(
+            Arc::clone(&dynamic_filter) as Arc<dyn PhysicalExpr>,
+            empty,
+        )?) as Arc<dyn ExecutionPlan>;
+        let repartition = Arc::new(RepartitionExec::try_new(
+            filter,
+            Partitioning::Hash(vec![col("id", &schema)?], 2),
+        )?) as Arc<dyn ExecutionPlan>;
+        let root = Arc::new(CoalescePartitionsExec::new(repartition)) as Arc<dyn ExecutionPlan>;
+        let graph = JobGraph::try_new(
+            root,
+            JobGraphOptions {
+                shuffle_backend: ShuffleBackendKind::Flight {
+                    compression: crate::shuffle::ShuffleCompression::None,
+                    connection_count: std::num::NonZeroUsize::new(1).unwrap(),
+                    initial_stream_window_size: None,
+                    initial_connection_window_size: None,
+                },
+            },
+        )?;
+
+        let mut coordinator = DynamicFilterCoordinator::new(64 * 1024 * 1024);
+        coordinator.register_job(JobId::from(13), &graph);
+
+        assert_eq!(coordinator.active_filter_count(), 1);
+        assert!(!dynamic_filter.is_complete());
         Ok(())
     }
 }

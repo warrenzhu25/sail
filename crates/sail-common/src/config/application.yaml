@@ -1322,6 +1322,17 @@
     driver to consumer tasks across stage boundaries for file and row-group pruning.
   experimental: true
 
+- key: optimizer.distributed_dynamic_filter_min_scan_bytes
+  type: number
+  default: "67108864"
+  description: |
+    The minimum total consumer file scan size in bytes required to route a cross-stage
+    dynamic filter across processes in cluster execution mode. Consumer stages scanning
+    fewer bytes than this threshold skip cross-stage dynamic filter RPC routing to avoid
+    control-plane overhead on small queries. Set to `0` to always route cross-stage dynamic
+    filters when `optimizer.enable_distributed_dynamic_filter_pushdown` is `true`.
+  experimental: true
+
 - key: spark.session_timeout_secs
   type: number
   default: "900"
