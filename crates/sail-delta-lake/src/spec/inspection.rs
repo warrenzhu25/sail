@@ -2,22 +2,42 @@
 
 //! Delta Spark inspection and maintenance command schemas.
 //!
-//! TODO: Consider Sail-only `SELECT ... FROM <table>.detail` / `.history` relations.
-//! TODO: Consider `.files`, `.tombstones`, `.metadata`, `.protocol`, `.transactions`, and
+//! Supported Delta metadata relations: `<table>.detail`, `<table>.history`, and `<table>.files`.
+//!
+//! TODO: Consider `.tombstones`, `.metadata`, `.protocol`, `.transactions`, and
 //! `.domain_metadata` relations for reconciled snapshot state, with optional time travel.
 //! TODO: Consider `.partitions` and version-bounded `.changes` relations for statistics and CDF.
 //! TODO: Consider `.log_entries`, `.checkpoints`, `.sidecars`, `.checksums`, and
-//! `.log_compactions` relations for retained log artifacts. These extensions are deferred;
-//! no Delta metadata-relation suffixes are currently registered.
+//! `.log_compactions` relations for retained log artifacts.
 
 use std::sync::Arc;
 
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum DeltaInspectionType {
+pub enum DeltaInspectionType {
     Detail,
     History,
+    Files,
+}
+
+impl DeltaInspectionType {
+    pub fn parse(name: &str) -> Option<Self> {
+        match name.to_ascii_lowercase().as_str() {
+            "detail" => Some(Self::Detail),
+            "history" => Some(Self::History),
+            "files" => Some(Self::Files),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Detail => "detail",
+            Self::History => "history",
+            Self::Files => "files",
+        }
+    }
 }
 
 /// Internal descriptors for Delta Spark SQL commands, not public CALL procedures.
@@ -68,7 +88,7 @@ fn string_map() -> DataType {
     )
 }
 
-pub(crate) fn history_schema() -> SchemaRef {
+pub fn history_schema() -> SchemaRef {
     let strings = |names: &[&str]| {
         DataType::Struct(
             names
@@ -112,7 +132,7 @@ pub(crate) fn history_schema() -> SchemaRef {
     ]))
 }
 
-pub(crate) fn detail_schema() -> SchemaRef {
+pub fn detail_schema() -> SchemaRef {
     let strings = DataType::List(Arc::new(Field::new("element", DataType::Utf8, true)));
     let timestamp = DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()));
     Arc::new(Schema::new(vec![
@@ -131,6 +151,19 @@ pub(crate) fn detail_schema() -> SchemaRef {
         Field::new("minReaderVersion", DataType::Int32, true),
         Field::new("minWriterVersion", DataType::Int32, true),
         Field::new("tableFeatures", strings, true),
+    ]))
+}
+
+pub fn files_schema() -> SchemaRef {
+    let timestamp = DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()));
+    Arc::new(Schema::new(vec![
+        Field::new("path", DataType::Utf8, false),
+        Field::new("size", DataType::Int64, false),
+        Field::new("modificationTime", timestamp, false),
+        Field::new("dataChange", DataType::Boolean, false),
+        Field::new("partitionValues", string_map(), false),
+        Field::new("numRecords", DataType::Int64, true),
+        Field::new("stats", DataType::Utf8, true),
     ]))
 }
 

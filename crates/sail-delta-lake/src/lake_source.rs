@@ -39,6 +39,10 @@ use sail_common_datafusion::datasource::{
     find_path_in_options,
 };
 use sail_common_datafusion::error::NonRetryableError;
+use sail_common_datafusion::lakerelation::{
+    LakeRelation, LakeRelationAccess, LakeRelationProvider, LakeRelationResolution,
+    LakeRelationTimeTravel,
+};
 use sail_common_datafusion::lakesource::{
     DeltaCreateOptions, LakeSource, LakeSourceAlterTableOperation, LakeSourceCreateTableColumn,
     LakeSourceCreateTableInfo, LakeSourceCreateTableResult, LakeSourceMetadata, RowLevelOperation,
@@ -303,7 +307,49 @@ fn replace_where_constraints(condition: &ExprWithSource) -> Vec<DeltaCheckConstr
 }
 
 #[async_trait]
+impl LakeRelationProvider for DeltaLakeSource {
+    fn resolve_relation(&self, name: &str) -> LakeRelationResolution {
+        let Some(kind) = crate::spec::inspection::DeltaInspectionType::parse(name) else {
+            return LakeRelationResolution::Unrecognized;
+        };
+        let time_travel = match kind {
+            crate::spec::inspection::DeltaInspectionType::Files => {
+                LakeRelationTimeTravel::Supported
+            }
+            crate::spec::inspection::DeltaInspectionType::Detail
+            | crate::spec::inspection::DeltaInspectionType::History => {
+                LakeRelationTimeTravel::Unsupported
+            }
+        };
+        LakeRelationResolution::Supported(LakeRelation::new(
+            kind.name(),
+            LakeRelationAccess::MetadataRead,
+            time_travel,
+        ))
+    }
+
+    async fn create_relation(
+        &self,
+        ctx: &dyn Session,
+        info: SourceInfo,
+        relation: LakeRelation,
+    ) -> Result<Arc<dyn TableSource>> {
+        let Some(kind) = crate::spec::inspection::DeltaInspectionType::parse(relation.name())
+        else {
+            return plan_err!("Unknown Delta Lake metadata table: {}", relation.name());
+        };
+        let state = crate::inspection::load_state(ctx, info, kind).await?;
+        let batch = crate::inspection::record_batch(&state, kind, None).await?;
+        crate::inspection::memory_source(batch)
+    }
+}
+
+#[async_trait]
 impl LakeSource for DeltaLakeSource {
+    fn relation_provider(self: Arc<Self>) -> Option<Arc<dyn LakeRelationProvider>> {
+        Some(self)
+    }
+
     fn selects_table_version(&self, options: &[(String, String)]) -> bool {
         let Ok(resolved) = DeltaReadOptions::resolve_option_layers(vec![OptionLayer::OptionList {
             items: options.to_vec(),
