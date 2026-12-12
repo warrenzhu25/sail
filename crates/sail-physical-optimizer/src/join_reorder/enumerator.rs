@@ -3,7 +3,6 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use datafusion::common::stats::Precision;
 use datafusion::error::{DataFusionError, Result};
 use log::{trace, warn};
 
@@ -128,8 +127,7 @@ impl PlanEnumerator {
     fn relation_has_distinct_stat(&self, relation_id: usize, column_index: usize) -> bool {
         self.query_graph
             .get_relation(relation_id)
-            .and_then(|relation| relation.statistics.column_statistics.get(column_index))
-            .is_some_and(|stats| !matches!(stats.distinct_count, Precision::Absent))
+            .is_some_and(|relation| relation.has_column_distinct_count(column_index))
     }
 
     /// Returns true when join-key NDV confidence is low for this edge.

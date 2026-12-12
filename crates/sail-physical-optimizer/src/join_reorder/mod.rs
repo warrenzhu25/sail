@@ -1443,4 +1443,62 @@ mod tests {
         );
         Ok(())
     }
+
+    #[test]
+    fn test_sort_merge_and_hash_join_inexact_stats_cost_order() -> Result<()> {
+        use datafusion::physical_plan::joins::SortMergeJoinExec;
+
+        let inexact_leaf =
+            |tag: &str, rows: Option<usize>, distinct: usize| -> Arc<dyn ExecutionPlan> {
+                let schema = Schema::new(vec![
+                    Field::new(format!("{tag}_id"), DataType::Int32, false),
+                    Field::new(format!("{tag}_val"), DataType::Int32, false),
+                ]);
+                let mut stats = Statistics::new_unknown(&schema);
+                if let Some(r) = rows {
+                    stats.num_rows = Precision::Inexact(r);
+                }
+                stats.column_statistics[0].distinct_count = Precision::Inexact(distinct);
+                stats.column_statistics[1].distinct_count = Precision::Inexact(distinct);
+                Arc::new(StatisticsExec::new(stats, schema))
+            };
+
+        // `fact` has absent num_rows but inexact distinct_count = 500_000 (should NOT
+        // fall back to 1000.0); `med` has inexact 50_000 rows; `dim` has inexact 10 rows.
+        let fact = inexact_leaf("fact", None, 500_000);
+        let med = inexact_leaf("med", Some(50_000), 50_000);
+        let dim = inexact_leaf("dim", Some(10), 10);
+
+        let smj_on = vec![(
+            Arc::new(Column::new("fact_id", 0)) as Arc<dyn PhysicalExpr>,
+            Arc::new(Column::new("med_id", 0)) as Arc<dyn PhysicalExpr>,
+        )];
+        let smj = Arc::new(SortMergeJoinExec::try_new(
+            fact,
+            med,
+            smj_on,
+            None,
+            JoinType::Inner,
+            vec![datafusion::arrow::compute::SortOptions::default()],
+            NullEquality::NullEqualsNothing,
+        )?) as Arc<dyn ExecutionPlan>;
+        let root = hash_inner_join(smj, dim, "fact_id", "dim_id")?;
+
+        let reorder = JoinReorder::default();
+        let optimized = reorder.find_and_optimize_regions(root)?;
+        let join_tree = Arc::clone(optimized.children()[0]);
+        let shape_str = shape(&join_tree);
+
+        // `dim` (10 rows) must be joined with `fact` first on the build (left) side,
+        // before joining `med` (50,000 rows).
+        assert!(
+            shape_str.contains("HJ(R[dim],R[fact])") || shape_str.contains("HJ(R[dim],"),
+            "expected selective `dim` on inner build side before `med`, got {shape_str}"
+        );
+        assert!(
+            !shape_str.contains("HJ(R[fact],R[med])") && !shape_str.contains("HJ(R[med],R[fact])"),
+            "must not join `fact` and `med` before filtering with `dim`, got {shape_str}"
+        );
+        Ok(())
+    }
 }

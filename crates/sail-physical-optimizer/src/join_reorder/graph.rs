@@ -62,6 +62,10 @@ impl Hash for StableColumn {
     }
 }
 
+/// Fallback cardinality used when neither `num_rows` nor any column `distinct_count`
+/// statistic is available on a relation.
+pub const DEFAULT_RELATION_CARDINALITY: f64 = 1000.0;
+
 /// Represents a single reorderable relation (e.g., TableScanExec).
 #[derive(Debug, Clone)]
 pub struct RelationNode {
@@ -75,7 +79,6 @@ pub struct RelationNode {
     pub base_cardinality: f64,
     /// Statistics provided by DataFusion.
     pub statistics: Statistics,
-    // TODO: Enhance statistics and its usage.
 }
 
 impl RelationNode {
@@ -93,6 +96,89 @@ impl RelationNode {
             base_cardinality,
             statistics,
         }
+    }
+
+    /// Infer relation cardinality from DataFusion [`Statistics`], leveraging both
+    /// `Precision::Exact` and `Precision::Inexact` row counts, and falling back to
+    /// the largest known column `distinct_count` (exact or inexact) before using
+    /// [`DEFAULT_RELATION_CARDINALITY`].
+    pub fn infer_cardinality_from_statistics(stats: &Statistics) -> f64 {
+        if let Some(&rows) = stats.num_rows.get_value() {
+            return rows as f64;
+        }
+        let max_ndv = stats
+            .column_statistics
+            .iter()
+            .filter_map(|col| col.distinct_count.get_value().copied())
+            .filter(|&ndv| ndv > 0)
+            .max();
+        match max_ndv {
+            Some(ndv) => ndv as f64,
+            None => DEFAULT_RELATION_CARDINALITY,
+        }
+    }
+
+    /// Returns the estimated row count from `statistics.num_rows` (`Exact` or `Inexact`).
+    pub fn estimated_row_count(&self) -> Option<f64> {
+        self.statistics.num_rows.get_value().map(|&rows| rows as f64)
+    }
+
+    /// Returns the distinct count for `column_index` when available (`Exact` or `Inexact`
+    /// and non-zero), clamped to `base_cardinality` when known so an inexact NDV never
+    /// exceeds the relation's row count.
+    pub fn column_distinct_count(&self, column_index: usize) -> Option<f64> {
+        if self.statistics.column_statistics.len() != self.plan.schema().fields().len() {
+            return None;
+        }
+        let ndv = self
+            .statistics
+            .column_statistics
+            .get(column_index)?
+            .distinct_count
+            .get_value()
+            .copied()?;
+        if ndv == 0 {
+            return None;
+        }
+        let ndv = ndv as f64;
+        if self.base_cardinality.is_finite() && self.base_cardinality > 0.0 {
+            Some(ndv.min(self.base_cardinality))
+        } else {
+            Some(ndv)
+        }
+    }
+
+    /// Returns true when `column_index` has a usable (`Exact` or `Inexact`, non-zero)
+    /// distinct-count statistic.
+    pub fn has_column_distinct_count(&self, column_index: usize) -> bool {
+        self.column_distinct_count(column_index).is_some()
+    }
+
+    /// Returns the estimated null fraction for `column_index` when both `null_count`
+    /// and `num_rows` (`Exact` or `Inexact`) are available.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn column_null_fraction(&self, column_index: usize) -> Option<f64> {
+        let rows = self.estimated_row_count()?;
+        if rows <= 0.0 {
+            return None;
+        }
+        let nulls = self
+            .statistics
+            .column_statistics
+            .get(column_index)?
+            .null_count
+            .get_value()
+            .copied()? as f64;
+        Some((nulls / rows).clamp(0.0, 1.0))
+    }
+
+    /// Returns the estimated total byte size (`Exact` or `Inexact`) when available.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn estimated_byte_size(&self) -> Option<f64> {
+        self.statistics
+            .total_byte_size
+            .get_value()
+            .map(|&bytes| bytes as f64)
     }
 }
 
@@ -636,5 +722,67 @@ mod tests {
             "a partial non-inner boundary cannot join with outside relations"
         );
         assert!(graph.is_join_pair_legal(ab, c, &[1]));
+    }
+
+    #[test]
+    fn test_relation_node_statistics_helpers() {
+        use datafusion::common::ColumnStatistics;
+        use datafusion::common::stats::Precision;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Int64, true),
+            Field::new("v", DataType::Int64, true),
+        ]));
+        let plan = Arc::new(EmptyExec::new(schema.clone()));
+
+        // Inexact num_rows and distinct_count (with NDV > base_cardinality clamped).
+        let stats = Statistics {
+            num_rows: Precision::Inexact(500),
+            total_byte_size: Precision::Inexact(8000),
+            column_statistics: vec![
+                ColumnStatistics {
+                    null_count: Precision::Inexact(50),
+                    distinct_count: Precision::Inexact(800),
+                    ..ColumnStatistics::new_unknown()
+                },
+                ColumnStatistics {
+                    distinct_count: Precision::Exact(25),
+                    ..ColumnStatistics::new_unknown()
+                },
+            ],
+        };
+        assert_eq!(RelationNode::infer_cardinality_from_statistics(&stats), 500.0);
+        let rel = RelationNode::new(plan.clone(), 0, 500.0, 500.0, stats);
+        assert_eq!(rel.estimated_row_count(), Some(500.0));
+        assert_eq!(rel.estimated_byte_size(), Some(8000.0));
+        assert_eq!(rel.column_distinct_count(0), Some(500.0));
+        assert_eq!(rel.column_distinct_count(1), Some(25.0));
+        assert!(rel.has_column_distinct_count(0));
+        assert_eq!(rel.column_null_fraction(0), Some(0.1));
+        assert_eq!(rel.column_null_fraction(1), None);
+
+        // Absent num_rows falls back to largest known distinct_count instead of 1000.0.
+        let stats_no_rows = Statistics {
+            num_rows: Precision::Absent,
+            total_byte_size: Precision::Absent,
+            column_statistics: vec![
+                ColumnStatistics {
+                    distinct_count: Precision::Inexact(25_000),
+                    ..ColumnStatistics::new_unknown()
+                },
+                ColumnStatistics::new_unknown(),
+            ],
+        };
+        assert_eq!(
+            RelationNode::infer_cardinality_from_statistics(&stats_no_rows),
+            25_000.0
+        );
+
+        // Completely unknown statistics fall back to DEFAULT_RELATION_CARDINALITY.
+        let unknown = Statistics::new_unknown(&schema);
+        assert_eq!(
+            RelationNode::infer_cardinality_from_statistics(&unknown),
+            DEFAULT_RELATION_CARDINALITY
+        );
     }
 }

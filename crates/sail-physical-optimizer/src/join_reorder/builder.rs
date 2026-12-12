@@ -796,11 +796,7 @@ impl GraphBuilder {
                 // thus TDom) remains pre-filter.
                 let peeled = self.peel_filter_chain_and_estimate_selectivity(plan.clone())?;
                 let pre_stats = overall_statistics(peeled.pre_filter_plan.as_ref())?;
-                let base = match pre_stats.num_rows {
-                    Precision::Exact(count) => count as f64,
-                    Precision::Inexact(count) => count as f64,
-                    Precision::Absent => 1000.0,
-                };
+                let base = RelationNode::infer_cardinality_from_statistics(&pre_stats);
 
                 let mut adjusted = pre_stats.to_inexact();
                 adjusted.num_rows = adjusted
@@ -880,19 +876,11 @@ impl GraphBuilder {
                             .collect();
                     }
                 }
-                let initial_cardinality = match stats.num_rows {
-                    Precision::Exact(count) => count as f64,
-                    Precision::Inexact(count) => count as f64,
-                    Precision::Absent => 1000.0, // Default estimation
-                };
+                let initial_cardinality = RelationNode::infer_cardinality_from_statistics(&stats);
                 (stats, initial_cardinality, initial_cardinality)
             } else {
                 let stats = overall_statistics(plan.as_ref())?;
-                let initial_cardinality = match stats.num_rows {
-                    Precision::Exact(count) => count as f64,
-                    Precision::Inexact(count) => count as f64,
-                    Precision::Absent => 1000.0, // Default estimation
-                };
+                let initial_cardinality = RelationNode::infer_cardinality_from_statistics(&stats);
                 (stats, initial_cardinality, initial_cardinality)
             };
 

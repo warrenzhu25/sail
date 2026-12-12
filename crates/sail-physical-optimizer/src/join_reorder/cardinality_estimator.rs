@@ -4,7 +4,6 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use datafusion::arrow::datatypes::DataType;
-use datafusion::common::stats::Precision;
 use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::Operator;
 use datafusion::logical_expr::interval_arithmetic::Interval;
@@ -164,22 +163,15 @@ impl CardinalityEstimator {
     fn populate_initial_distinct_counts(&mut self) {
         for relation in &self.graph.relations {
             let relation_id = relation.relation_id;
-            let column_stats = &relation.statistics.column_statistics;
-            if column_stats.len() != relation.plan.schema().fields().len() {
-                continue;
-            }
-            for (column_index, stats) in column_stats.iter().enumerate() {
-                let distinct_count = stats.distinct_count;
+            let field_count = relation.plan.schema().fields().len();
+            for column_index in 0..field_count {
+                let Some(count_val) = relation.column_distinct_count(column_index) else {
+                    continue;
+                };
                 let stable_col = StableColumn {
                     relation_id,
                     column_index,
                     name: format!("col_{}", column_index),
-                };
-                // DataFusion's distinct_count is a Precision enum
-                let count_val = match distinct_count {
-                    Precision::Exact(c) => c as f64,
-                    Precision::Inexact(c) => c as f64,
-                    Precision::Absent => continue, // Skip if absent
                 };
                 self.initial_distinct_counts.insert(stable_col, count_val);
             }

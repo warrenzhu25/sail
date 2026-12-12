@@ -19,14 +19,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use datafusion::common::config::{ConfigEntry, ConfigExtension, ExtensionOptions};
 use datafusion::common::tree_node::TreeNode;
-use datafusion::common::{NullEquality, plan_err};
+use datafusion::common::{ColumnStatistics, NullEquality, ScalarValue, Statistics, plan_err};
 use datafusion::config::ConfigOptions;
 use datafusion::datasource::physical_plan::FileScanConfig;
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::error::Result;
 use datafusion::logical_expr::{JoinType, Operator};
 use datafusion::physical_expr::PhysicalExpr;
-use datafusion::physical_expr::expressions::{BinaryExpr, Column, InListExpr};
+use datafusion::physical_expr::expressions::{BinaryExpr, Column, InListExpr, LikeExpr, Literal};
 use datafusion::physical_optimizer::output_requirements::OutputRequirementExec;
 use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode, PhysicalGroupBy};
 use datafusion::physical_plan::execution_plan::reset_plan_states;
@@ -42,6 +42,26 @@ use sail_physical_plan::shared_cte::{SharedCteRestriction, SharedCteScanExec};
 // Bound plan growth: each reduction duplicates a small, filtered scan. This is a
 // single pass over the original tree, never a fixed point over the added joins.
 const MAX_REDUCTIONS: usize = 64;
+
+// Allow selective dimension scans larger than the collected hash-table row
+// threshold (`hash_join_single_partition_threshold_rows`, default 131,072) so
+// larger selective dimensions such as TPC-DS `item` (204k rows at SF100, 300k at
+// SF1000) remain eligible while still capping pre-filter scan duplication well
+// below fact-table scale. Post-filter output rows remain bounded by `max_rows`
+// and `can_collect`, and `benefit::worthwhile` explicitly charges `scan_rows`.
+const MAX_SCAN_ROW_MULTIPLIER: usize = 8;
+
+// Conservative selectivity for a single equality predicate (e.g. string equality)
+// when neither `distinct_count` nor discrete `[min, max]` bounds are available.
+const DEFAULT_EQ_SELECTIVITY: f64 = 0.05;
+
+// Upper bound for heuristic IN-list selectivity when column domain statistics are
+// absent (e.g. Parquet string columns without NDV statistics).
+const MAX_IN_LIST_HEURISTIC_SELECTIVITY: f64 = 0.5;
+
+// Fallback selectivity for a selective conjunct that cannot be estimated directly
+// when combined with another estimable conjunct via `AND`.
+const DEFAULT_CONJUNCT_SELECTIVITY: f64 = 0.2;
 
 mod benefit;
 
@@ -221,7 +241,15 @@ fn can_collect(keys: &Arc<dyn ExecutionPlan>, rows: usize, config: &ConfigOption
     let key_stats = StatisticsContext::new_with_registry(crate::sail_statistics_registry())
         .compute(keys.as_ref(), &StatisticsArgs::new())?;
     Ok(match key_stats.total_byte_size.get_value() {
-        Some(&bytes) => bytes < config.optimizer.hash_join_single_partition_threshold,
+        Some(&bytes) => {
+            let adjusted_bytes = match key_stats.num_rows.get_value() {
+                Some(&df_rows) if df_rows > rows && df_rows > 0 => {
+                    ((bytes as f64) * (rows as f64 / df_rows as f64)).ceil() as usize
+                }
+                _ => bytes,
+            };
+            adjusted_bytes < config.optimizer.hash_join_single_partition_threshold
+        }
         None => rows < config.optimizer.hash_join_single_partition_threshold_rows,
     })
 }
@@ -256,12 +284,13 @@ fn visit(
         let Some(scan_rows) = filtered_scan_rows(source, false)? else {
             continue;
         };
-        // Each reduction executes the source independently. A small filtered
-        // result bounds the hash table, but does not make a large scan cheap.
-        // TODO: This also caps the dimension itself. TPC-DS `item` exceeds the default
-        //   (131072 rows) from SF100, which disables the `item` reductions of q64 there.
+        // Each reduction executes the source independently. Cap pre-filter scan size
+        // separately from the collected hash-table row limit so selective medium-sized
+        // dimensions (such as TPC-DS `item` at SF100+) stay eligible while large fact
+        // scans are still rejected upfront.
         let max_rows = config.optimizer.hash_join_single_partition_threshold_rows;
-        if scan_rows > max_rows {
+        let max_scan_rows = max_rows.saturating_mul(MAX_SCAN_ROW_MULTIPLIER);
+        if scan_rows > max_scan_rows {
             continue;
         }
         let Some(rows) = row_count(source)? else {
@@ -339,19 +368,7 @@ fn filtered_scan_rows(plan: &Arc<dyn ExecutionPlan>, filtered: bool) -> Result<O
         if volatile(filter.predicate())? {
             return Ok(None);
         }
-        let selective = filter.predicate().exists(|expr| {
-            Ok(expr.is::<InListExpr>()
-                || expr.downcast_ref::<BinaryExpr>().is_some_and(|binary| {
-                    matches!(
-                        binary.op(),
-                        Operator::Eq
-                            | Operator::Lt
-                            | Operator::LtEq
-                            | Operator::Gt
-                            | Operator::GtEq
-                    )
-                }))
-        })?;
+        let selective = is_selective_predicate(filter.predicate())?;
         return filtered_scan_rows(filter.input(), filtered || selective);
     }
     if !filtered {
@@ -659,10 +676,244 @@ fn volatile(expr: &Arc<dyn PhysicalExpr>) -> Result<bool> {
     expr.exists(|expr| Ok(expr.is_volatile_node()))
 }
 
+fn is_selective_predicate(predicate: &Arc<dyn PhysicalExpr>) -> Result<bool> {
+    predicate.exists(|expr| {
+        Ok(expr
+            .downcast_ref::<InListExpr>()
+            .is_some_and(|in_list| !in_list.negated())
+            || expr
+                .downcast_ref::<LikeExpr>()
+                .is_some_and(|like| !like.negated())
+            || expr.downcast_ref::<BinaryExpr>().is_some_and(|binary| {
+                matches!(
+                    binary.op(),
+                    Operator::Eq | Operator::Lt | Operator::LtEq | Operator::Gt | Operator::GtEq
+                )
+            }))
+    })
+}
+
 fn row_count(plan: &Arc<dyn ExecutionPlan>) -> Result<Option<usize>> {
     let stats = StatisticsContext::new_with_registry(crate::sail_statistics_registry())
         .compute(plan.as_ref(), &StatisticsArgs::new())?;
-    Ok(stats.num_rows.get_value().copied())
+    let df_rows = stats.num_rows.get_value().copied();
+    let est_rows = estimate_filtered_rows(plan)?;
+    Ok(match (df_rows, est_rows) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    })
+}
+
+/// Estimate post-filter row count across a projection/filter pipeline when
+/// predicates include multi-predicate conjunctions, `IN` lists, or string
+/// equalities that DataFusion's built-in interval analysis leaves at default
+/// selectivity.
+fn estimate_filtered_rows(plan: &Arc<dyn ExecutionPlan>) -> Result<Option<usize>> {
+    if let Some(projection) = plan.downcast_ref::<ProjectionExec>() {
+        return estimate_filtered_rows(projection.input());
+    }
+    let Some(filter) = plan.downcast_ref::<FilterExec>() else {
+        return Ok(None);
+    };
+    let input = filter.input();
+    let input_stats = StatisticsContext::new_with_registry(crate::sail_statistics_registry())
+        .compute(input.as_ref(), &StatisticsArgs::new())?;
+    let input_rows = match (
+        input_stats.num_rows.get_value().copied(),
+        estimate_filtered_rows(input)?,
+    ) {
+        (Some(a), Some(b)) => a.min(b),
+        (Some(a), None) => a,
+        (None, Some(b)) => b,
+        (None, None) => return Ok(None),
+    };
+    let Some(sel) = estimate_predicate_selectivity(filter.predicate(), &input_stats)? else {
+        return Ok(None);
+    };
+    let estimated = ((input_rows as f64) * sel.clamp(0.0, 1.0)).ceil() as usize;
+    Ok(Some(estimated.min(input_rows)))
+}
+
+fn estimate_predicate_selectivity(
+    expr: &Arc<dyn PhysicalExpr>,
+    input_stats: &Statistics,
+) -> Result<Option<f64>> {
+    if let Some(in_list) = expr.downcast_ref::<InListExpr>() {
+        return Ok(estimate_in_list_selectivity(in_list, input_stats));
+    }
+    if let Some(like) = expr.downcast_ref::<LikeExpr>() {
+        return Ok((!like.negated()).then_some(DEFAULT_CONJUNCT_SELECTIVITY));
+    }
+    let Some(binary) = expr.downcast_ref::<BinaryExpr>() else {
+        return Ok(None);
+    };
+    match binary.op() {
+        Operator::And => {
+            let left = estimate_predicate_selectivity(binary.left(), input_stats)?;
+            let right = estimate_predicate_selectivity(binary.right(), input_stats)?;
+            Ok(match (left, right) {
+                (Some(l), Some(r)) => Some((l * r).clamp(0.0, 1.0)),
+                (Some(l), None) if is_selective_predicate(binary.right())? => {
+                    Some((l * DEFAULT_CONJUNCT_SELECTIVITY).clamp(0.0, 1.0))
+                }
+                (None, Some(r)) if is_selective_predicate(binary.left())? => {
+                    Some((r * DEFAULT_CONJUNCT_SELECTIVITY).clamp(0.0, 1.0))
+                }
+                (Some(s), None) | (None, Some(s)) => Some(s.clamp(0.0, 1.0)),
+                (None, None) => None,
+            })
+        }
+        Operator::Or => {
+            let Some(l) = estimate_predicate_selectivity(binary.left(), input_stats)? else {
+                return Ok(None);
+            };
+            let Some(r) = estimate_predicate_selectivity(binary.right(), input_stats)? else {
+                return Ok(None);
+            };
+            Ok(Some((l + r - l * r).clamp(0.0, 1.0)))
+        }
+        Operator::Eq | Operator::Lt | Operator::LtEq | Operator::Gt | Operator::GtEq => {
+            Ok(estimate_binary_selectivity(binary, input_stats))
+        }
+        _ => Ok(None),
+    }
+}
+
+fn estimate_in_list_selectivity(
+    in_list: &InListExpr,
+    input_stats: &Statistics,
+) -> Option<f64> {
+    if in_list.negated() {
+        return None;
+    }
+    let col = in_list.expr().downcast_ref::<Column>()?;
+    let stats = input_stats.column_statistics.get(col.index())?;
+
+    let mut non_null_literals = std::collections::HashSet::with_capacity(in_list.list().len());
+    for item in in_list.list() {
+        let lit = item.downcast_ref::<Literal>()?;
+        if !lit.value().is_null() {
+            non_null_literals.insert(lit.value());
+        }
+    }
+    if non_null_literals.is_empty() {
+        return Some(0.0);
+    }
+
+    if let Some(&ndv) = stats.distinct_count.get_value()
+        && ndv > 0
+    {
+        return Some((non_null_literals.len() as f64 / ndv as f64).clamp(0.0, 1.0));
+    }
+
+    if let Some((lo, hi)) = discrete_bounds(stats) {
+        let width = (hi - lo + 1) as f64;
+        if width > 0.0 {
+            let in_range = non_null_literals
+                .iter()
+                .filter(|v| scalar_to_i128(v).is_some_and(|x| x >= lo && x <= hi))
+                .count();
+            return Some((in_range as f64 / width).clamp(0.0, 1.0));
+        }
+    }
+
+    Some(
+        (non_null_literals.len() as f64 * DEFAULT_EQ_SELECTIVITY)
+            .min(MAX_IN_LIST_HEURISTIC_SELECTIVITY)
+            .clamp(0.0, 1.0),
+    )
+}
+
+fn estimate_binary_selectivity(binary: &BinaryExpr, input_stats: &Statistics) -> Option<f64> {
+    let (col, op, lit) =
+        if let (Some(col), Some(lit)) = (
+            binary.left().downcast_ref::<Column>(),
+            binary.right().downcast_ref::<Literal>(),
+        ) {
+            (col, *binary.op(), lit)
+        } else if let (Some(lit), Some(col)) = (
+            binary.left().downcast_ref::<Literal>(),
+            binary.right().downcast_ref::<Column>(),
+        ) {
+            let flipped = match binary.op() {
+                Operator::Eq => Operator::Eq,
+                Operator::Lt => Operator::Gt,
+                Operator::LtEq => Operator::GtEq,
+                Operator::Gt => Operator::Lt,
+                Operator::GtEq => Operator::LtEq,
+                _ => return None,
+            };
+            (col, flipped, lit)
+        } else {
+            return None;
+        };
+
+    if lit.value().is_null() {
+        return Some(0.0);
+    }
+    let stats = input_stats.column_statistics.get(col.index())?;
+
+    if op == Operator::Eq {
+        if let (Some(min), Some(max)) = (stats.min_value.get_value(), stats.max_value.get_value())
+            && !min.is_null()
+            && !max.is_null()
+            && min.data_type() == lit.value().data_type()
+            && max.data_type() == lit.value().data_type()
+            && min <= max
+            && (lit.value() < min || lit.value() > max)
+        {
+            return Some(0.0);
+        }
+        if let Some(&ndv) = stats.distinct_count.get_value()
+            && ndv > 0
+        {
+            return Some((1.0 / ndv as f64).clamp(0.0, 1.0));
+        }
+        if let Some((lo, hi)) = discrete_bounds(stats) {
+            let width = (hi - lo + 1) as f64;
+            if width > 0.0 {
+                return Some((1.0 / width).clamp(0.0, 1.0));
+            }
+        }
+        return Some(DEFAULT_EQ_SELECTIVITY);
+    }
+
+    let (lo, hi) = discrete_bounds(stats)?;
+    let val = scalar_to_i128(lit.value())?;
+    let width = (hi - lo + 1) as f64;
+    if width <= 0.0 {
+        return None;
+    }
+    let matched = match op {
+        Operator::Lt => (val.min(hi + 1) - lo).max(0),
+        Operator::LtEq => (val.min(hi) - lo + 1).max(0),
+        Operator::Gt => (hi - val.max(lo - 1)).max(0),
+        Operator::GtEq => (hi - val.max(lo) + 1).max(0),
+        _ => return None,
+    };
+    Some((matched as f64 / width).clamp(0.0, 1.0))
+}
+
+fn discrete_bounds(stats: &ColumnStatistics) -> Option<(i128, i128)> {
+    let lo = scalar_to_i128(stats.min_value.get_value()?)?;
+    let hi = scalar_to_i128(stats.max_value.get_value()?)?;
+    (lo <= hi).then_some((lo, hi))
+}
+
+fn scalar_to_i128(value: &ScalarValue) -> Option<i128> {
+    match value {
+        ScalarValue::Int8(Some(v)) => Some(i128::from(*v)),
+        ScalarValue::Int16(Some(v)) => Some(i128::from(*v)),
+        ScalarValue::Int32(Some(v)) | ScalarValue::Date32(Some(v)) => Some(i128::from(*v)),
+        ScalarValue::Int64(Some(v)) => Some(i128::from(*v)),
+        ScalarValue::UInt8(Some(v)) => Some(i128::from(*v)),
+        ScalarValue::UInt16(Some(v)) => Some(i128::from(*v)),
+        ScalarValue::UInt32(Some(v)) => Some(i128::from(*v)),
+        ScalarValue::UInt64(Some(v)) => Some(i128::from(*v)),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -1148,6 +1399,190 @@ mod tests {
             };
             assert_eq!(join_input_keys(&join, &[2]), expected);
         }
+        Ok(())
+    }
+
+    fn item_dimension_scan(rows: usize) -> Arc<dyn ExecutionPlan> {
+        use datafusion::common::stats::Precision;
+        use datafusion::datasource::listing::PartitionedFile;
+        use datafusion::datasource::object_store::ObjectStoreUrl;
+        use datafusion::datasource::physical_plan::{FileScanConfigBuilder, ParquetSource};
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("i_item_sk", DataType::Int64, false),
+            Field::new("i_color", DataType::Utf8, true),
+            Field::new("i_current_price", DataType::Int64, true),
+        ]));
+        let key_col = ColumnStatistics {
+            min_value: Precision::Exact(ScalarValue::Int64(Some(1))),
+            max_value: Precision::Exact(ScalarValue::Int64(Some(rows as i64))),
+            distinct_count: Precision::Inexact(rows),
+            null_count: Precision::Exact(0),
+            ..ColumnStatistics::new_unknown()
+        };
+        let color_col = ColumnStatistics {
+            null_count: Precision::Exact(0),
+            ..ColumnStatistics::new_unknown()
+        };
+        let price_col = ColumnStatistics {
+            min_value: Precision::Exact(ScalarValue::Int64(Some(1))),
+            max_value: Precision::Exact(ScalarValue::Int64(Some(100))),
+            null_count: Precision::Exact(0),
+            ..ColumnStatistics::new_unknown()
+        };
+        let statistics = Statistics {
+            num_rows: Precision::Exact(rows),
+            total_byte_size: Precision::Exact(rows * 32),
+            column_statistics: vec![key_col, color_col, price_col],
+        };
+        let source = Arc::new(ParquetSource::new(Arc::clone(&schema)));
+        let config = FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), source)
+            .with_file(PartitionedFile::new("item.parquet", 4096))
+            .with_statistics(statistics)
+            .build();
+        DataSourceExec::from_data_source(config)
+    }
+
+    fn grouped_fact_on_item(fact_rows: usize, item_domain: i64) -> Result<Arc<dyn ExecutionPlan>> {
+        let scan = file_scan(fact_rows, (1, item_domain));
+        let group_by = PhysicalGroupBy::new_single(vec![(column(&scan, 0), "item_sk".to_string())]);
+        Ok(Arc::new(AggregateExec::try_new(
+            AggregateMode::Single,
+            group_by,
+            vec![],
+            vec![],
+            Arc::clone(&scan),
+            scan.schema(),
+        )?))
+    }
+
+    #[test]
+    fn tpcds_sf100_item_dimension_multi_predicate_reduction_applies() -> Result<()> {
+        // TPC-DS SF100 `item` has 204,000 rows, exceeding the default 131,072-row
+        // hash_join_single_partition_threshold_rows. With a selective IN-list + range
+        // filter (like q64), the reduction should now be generated.
+        let item = item_dimension_scan(204_000);
+        let color_in = datafusion::physical_expr::expressions::in_list(
+            column(&item, 1),
+            vec![
+                Arc::new(Literal::new(ScalarValue::Utf8(Some("maroon".to_string())))),
+                Arc::new(Literal::new(ScalarValue::Utf8(Some(
+                    "burnished".to_string(),
+                )))),
+                Arc::new(Literal::new(ScalarValue::Utf8(Some("dim".to_string())))),
+                Arc::new(Literal::new(ScalarValue::Utf8(Some("steel".to_string())))),
+            ],
+            &false,
+            &item.schema(),
+        )?;
+        let price_ge = Arc::new(BinaryExpr::new(
+            column(&item, 2),
+            Operator::GtEq,
+            Arc::new(Literal::new(ScalarValue::Int64(Some(35)))),
+        )) as Arc<dyn PhysicalExpr>;
+        let price_le = Arc::new(BinaryExpr::new(
+            column(&item, 2),
+            Operator::LtEq,
+            Arc::new(Literal::new(ScalarValue::Int64(Some(45)))),
+        )) as Arc<dyn PhysicalExpr>;
+        let price_between =
+            Arc::new(BinaryExpr::new(price_ge, Operator::And, price_le)) as Arc<dyn PhysicalExpr>;
+        let predicate = Arc::new(BinaryExpr::new(color_in, Operator::And, price_between))
+            as Arc<dyn PhysicalExpr>;
+        let filtered_item: Arc<dyn ExecutionPlan> = Arc::new(FilterExec::try_new(predicate, item)?);
+
+        // Verify multi-predicate selectivity tightens the row estimate well below 20% default.
+        let estimated_rows = row_count(&filtered_item)?.unwrap_or(usize::MAX);
+        assert!(
+            estimated_rows < 15_000,
+            "expected multi-predicate item filter to estimate <15k rows, got {estimated_rows}"
+        );
+
+        let fact_agg = grouped_fact_on_item(20_000_000, 204_000)?;
+        let join: Arc<dyn ExecutionPlan> = Arc::new(HashJoinExec::try_new(
+            filtered_item,
+            fact_agg,
+            vec![(
+                Arc::new(Column::new("i_item_sk", 0)),
+                Arc::new(Column::new("item_sk", 0)),
+            )],
+            None,
+            &JoinType::Inner,
+            None,
+            PartitionMode::Auto,
+            NullEquality::NullEqualsNothing,
+            false,
+        )?);
+
+        let optimized = propagate(
+            join,
+            &ConfigOptions::default(),
+            &super::super::JoinReorderOptions::default(),
+        )?;
+        // Original inner join + injected RightSemi reduction below AggregateExec.
+        assert_eq!(count::<HashJoinExec>(&optimized)?, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn string_equality_dimension_filter_uses_tighter_selectivity() -> Result<()> {
+        let item = item_dimension_scan(200_000);
+        let eq_pred = Arc::new(BinaryExpr::new(
+            column(&item, 1),
+            Operator::Eq,
+            Arc::new(Literal::new(ScalarValue::Utf8(Some("maroon".to_string())))),
+        )) as Arc<dyn PhysicalExpr>;
+        let filtered_item: Arc<dyn ExecutionPlan> = Arc::new(FilterExec::try_new(eq_pred, item)?);
+
+        // 5% of 200,000 = 10,000 (tighter than DataFusion's 20% = 40,000 default).
+        assert_eq!(row_count(&filtered_item)?, Some(10_000));
+        Ok(())
+    }
+
+    #[test]
+    fn oversized_scan_and_negated_in_list_are_not_duplicated() -> Result<()> {
+        // 2,000,000 rows exceeds MAX_SCAN_ROW_MULTIPLIER * 131,072 (1,048,576).
+        let huge = item_dimension_scan(2_000_000);
+        let eq_pred = Arc::new(BinaryExpr::new(
+            column(&huge, 1),
+            Operator::Eq,
+            Arc::new(Literal::new(ScalarValue::Utf8(Some("maroon".to_string())))),
+        )) as Arc<dyn PhysicalExpr>;
+        let filtered_huge: Arc<dyn ExecutionPlan> = Arc::new(FilterExec::try_new(eq_pred, huge)?);
+        let fact_agg = grouped_fact_on_item(50_000_000, 2_000_000)?;
+        let join: Arc<dyn ExecutionPlan> = Arc::new(HashJoinExec::try_new(
+            filtered_huge,
+            fact_agg,
+            vec![(
+                Arc::new(Column::new("i_item_sk", 0)),
+                Arc::new(Column::new("item_sk", 0)),
+            )],
+            None,
+            &JoinType::Inner,
+            None,
+            PartitionMode::Auto,
+            NullEquality::NullEqualsNothing,
+            false,
+        )?);
+        let optimized = propagate(
+            join,
+            &ConfigOptions::default(),
+            &super::super::JoinReorderOptions::default(),
+        )?;
+        assert_eq!(count::<HashJoinExec>(&optimized)?, 1);
+
+        // A negated IN-list alone should not mark a scan as selective.
+        let small = item_dimension_scan(10_000);
+        let not_in = datafusion::physical_expr::expressions::in_list(
+            column(&small, 1),
+            vec![Arc::new(Literal::new(ScalarValue::Utf8(Some(
+                "maroon".to_string(),
+            ))))],
+            &true,
+            &small.schema(),
+        )?;
+        let filtered_not_in: Arc<dyn ExecutionPlan> = Arc::new(FilterExec::try_new(not_in, small)?);
+        assert_eq!(filtered_scan_rows(&filtered_not_in, false)?, None);
         Ok(())
     }
 }
