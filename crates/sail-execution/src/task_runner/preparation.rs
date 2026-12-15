@@ -13,7 +13,10 @@ use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_expr::{Partitioning, PhysicalExpr};
 use datafusion::physical_expr_adapter::PhysicalExprAdapterFactory;
 use datafusion::physical_plan::display::DisplayableExecutionPlan;
-use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode};
+use datafusion::physical_plan::joins::{
+    CrossJoinExec, HashJoinExec, NestedLoopJoinExec, PartitionMode,
+};
+use datafusion::physical_plan::scalar_subquery::ScalarSubqueryExec;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::union::UnionExec;
 use datafusion::physical_plan::{
@@ -527,6 +530,44 @@ fn rewrite_single_partition_dynamic_filter_joins_for_partition(
         )?);
     }
 
+    if node.is::<ScalarSubqueryExec>() {
+        let children = node.children();
+        if let Some((main, subqueries)) = children.split_first()
+            && main.output_partitioning().partition_count() == parent_partitions
+        {
+            let rewritten_main = rewrite_single_partition_dynamic_filter_joins_for_partition(
+                partition,
+                Arc::clone(main),
+            )?;
+            let mut new_children = Vec::with_capacity(children.len());
+            new_children.push(rewritten_main);
+            new_children.extend(subqueries.iter().map(|c| Arc::clone(c)));
+            return Ok(node.replace_children(
+                new_children,
+                ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+            )?);
+        }
+        return Ok(node);
+    }
+
+    if node.is::<CrossJoinExec>() || node.is::<NestedLoopJoinExec>() {
+        let children = node.children();
+        if children.len() == 2
+            && children[1].output_partitioning().partition_count() == parent_partitions
+        {
+            let left = Arc::clone(children[0]);
+            let right = rewrite_single_partition_dynamic_filter_joins_for_partition(
+                partition,
+                Arc::clone(children[1]),
+            )?;
+            return Ok(node.replace_children(
+                vec![left, right],
+                ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+            )?);
+        }
+        return Ok(node);
+    }
+
     if let Some(join) = node.downcast_ref::<HashJoinExec>() {
         let rewritten_children = if parent_partitions > 1
             && !join.dynamic_expressions_produced().is_empty()
@@ -774,6 +815,89 @@ mod tests {
         while let Some(batch) = stream.next().await {
             let _ = batch?;
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn scalar_subquery_dynamic_filter_join_rewrites_to_single_partition()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use datafusion::arrow::array::Int32Array;
+        use datafusion::arrow::datatypes::{DataType, Field};
+        use datafusion::arrow::record_batch::RecordBatch;
+        use datafusion::config::ConfigOptions;
+        use datafusion::datasource::memory::MemorySourceConfig;
+        use datafusion::logical_expr::JoinType;
+        use datafusion::logical_expr::physical_planning_context::{
+            ScalarSubqueryResults, SubqueryIndex,
+        };
+        use datafusion::physical_expr::expressions::col;
+        use datafusion::physical_optimizer::PhysicalOptimizerRule;
+        use datafusion::physical_optimizer::filter_pushdown::FilterPushdown;
+        use datafusion::physical_plan::scalar_subquery::ScalarSubqueryLink;
+        use datafusion::prelude::SessionContext;
+
+        let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int32, false)]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int32Array::from(vec![1, 2, 3]))],
+        )?;
+        let left = MemorySourceConfig::try_new_exec(
+            &[vec![batch.clone()], vec![batch.clone()]],
+            Arc::clone(&schema),
+            None,
+        )?;
+        let right = MemorySourceConfig::try_new_exec(
+            &[vec![batch.clone()], vec![batch.clone()]],
+            Arc::clone(&schema),
+            None,
+        )?;
+        let on = vec![(col("k", &schema)?, col("k", &schema)?)];
+        let join: Arc<dyn ExecutionPlan> = Arc::new(HashJoinExec::try_new(
+            left,
+            right,
+            on,
+            None,
+            &JoinType::Inner,
+            None,
+            PartitionMode::Partitioned,
+            datafusion::common::NullEquality::NullEqualsNothing,
+            false,
+        )?);
+        let mut cfg = ConfigOptions::default();
+        cfg.optimizer.enable_dynamic_filter_pushdown = true;
+        cfg.optimizer.enable_join_dynamic_filter_pushdown = true;
+        let optimized_join = FilterPushdown::new_post_optimization().optimize(join, &cfg)?;
+
+        // Wrap the 2-partition join in a ScalarSubqueryExec with a 1-partition broadcast subquery
+        // (matching TPC-DS q14 stage 27).
+        let scalar_batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int32Array::from(vec![1]))],
+        )?;
+        let subquery =
+            MemorySourceConfig::try_new_exec(&[vec![scalar_batch]], Arc::clone(&schema), None)?;
+        let wrapped: Arc<dyn ExecutionPlan> = Arc::new(ScalarSubqueryExec::new(
+            optimized_join,
+            vec![ScalarSubqueryLink {
+                plan: subquery,
+                index: SubqueryIndex::new(0),
+            }],
+            ScalarSubqueryResults::new(1),
+        ));
+        assert_eq!(wrapped.output_partitioning().partition_count(), 2);
+
+        // Executing only partition 1 (as a cluster task does) must rewrite the inner HashJoinExec
+        // to 1 partition so its SharedBoundsAccumulator completes instead of deadlocking at 1/2.
+        let rewritten = rewrite_single_partition_dynamic_filter_joins_for_partition(1, wrapped)?;
+        let ctx = SessionContext::new_with_config(datafusion::prelude::SessionConfig::from(cfg));
+        let mut stream = rewritten.execute(1, ctx.task_ctx())?;
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while let Some(item) = stream.next().await {
+                let _ = item?;
+            }
+            Ok::<_, DataFusionError>(())
+        })
+        .await??;
         Ok(())
     }
 }
