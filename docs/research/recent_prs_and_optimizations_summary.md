@@ -19,7 +19,7 @@
 | **5** | Q14 分布式 Dynamic Filter 死锁修复 | **已合入 `origin/dev`** | `377ca81`（建议独立拆 PR） | 1 file, `+125 / -1` |
 | **6** | AQE Broadcast Join 放大门槛修复 | **已合入 `origin/dev`** | `2e97189`（建议独立拆 PR） | 1 file, `+57 / -1` |
 | **7** | Worker 级 Storage Broadcast Cache | **已合入 `origin/dev`** | `cac3ef1`（建议独立拆 PR） | 5 files, `+413 / -14` |
-| **8** | AQE `SMJ → BHJ` 转换与 `SortExec` 消除 | **开发验证中** | `dev`（本轮单测 + E2E 验证） | 1 file, `~+350 / -70` |
+| **8** | AQE `SMJ → BHJ` 转换与 `SortExec` 消除 | **已合入 `origin/dev`** | `dev`（15/15 单测 + TPC-DS SF100 8/8 验证通过） | 1 file, `+347 / -70` |
 
 ---
 
@@ -293,9 +293,9 @@ DataFusion 56 的 `HashJoinExec(Partitioned)` 在启用 Dynamic Filter 时，内
 
 ---
 
-### 8. AQE `SortMergeJoinExec → HashJoinExec(CollectLeft)` 转换与 `SortExec` 消除（正在收尾验证）
+### 8. AQE `SortMergeJoinExec → HashJoinExec(CollectLeft)` 转换与 `SortExec` 消除
 
-- **所在文件**：`crates/sail-execution/src/driver/job_scheduler/adaptive.rs`（`~+350 / -70`）
+- **所在文件**：`crates/sail-execution/src/driver/job_scheduler/adaptive.rs`（`+347 / -70`）
 - **定位**：对应架构演进文档中的「阶段三：长期架构演进 — 第 6 项」，是实现“大 Join 默认走可 spill 的 SMJ 避免 OOM、运行时若发现一侧变小则动态转为 Broadcast HashJoin”的关键执行层闭环。
 
 #### 问题是什么 & Root Cause
@@ -306,7 +306,7 @@ DataFusion 56 的 `HashJoinExec(Partitioned)` 在启用 Dynamic Filter 时，内
 
 #### 怎么修复的
 1. 将 `find_partitioned_hash_join` 泛化为 `find_partitioned_join`，同时识别 `HashJoinExec(Partitioned)` 与 `SortMergeJoinExec`：
-   - 对 Join 上方的 `AggregateExec(Partial)`，**严格要求 `InputOrderMode::Linear`**（绝不误转依赖 SMJ 排序输出的 `InputOrderMode::Sorted` / `PartiallySorted` 流式有序聚合，这是双模型交叉验证直接捕获的严重正确性隐患！）；
+   - 对 Join 上方的 `AggregateExec(Partial)`，**严格要求 `required_input_ordering().iter().all(Option::is_none)`**（即仅允许 `InputOrderMode::Linear`，绝不误转依赖 SMJ 排序输出的 `Sorted` / `PartiallySorted` 流式有序聚合，这是双模型交叉验证直接捕获的严重正确性隐患！）；
    - 对 `SortMergeJoinExec` 的左右子分支，允许穿透纯排序节点 `SortExec`（**严格要求 `sort.fetch().is_none()`，绝不穿透或误删 Top-K 排序**）；
    - 在 `convert_to_broadcast_join` 中，若为 `SortMergeJoinExec` 且处于无下游消费者的终态 Stage（`consumers.is_empty()`）且存在非空 `output_ordering()`（例如 Spark SQL `SORT BY`），拒绝剥离排序；
    - 同时让 `find_skew_join_inputs` 复用该函数，使 `SortMergeJoinExec` 同步获得 AQE Skew Join 拆分能力（Skew 路径保留 `SortExec`，确保每个切片依然有序）。
@@ -314,11 +314,16 @@ DataFusion 56 的 `HashJoinExec(Partitioned)` 在启用 Dynamic Filter 时，内
    - 通过 `strip_pure_sorts` 剥离 Join 下方左右两侧的纯 `SortExec`，直接消除双侧排序开销；
    - 重建为 `HashJoinExec`（完整保留 `on`、`filter`、`join_type`、`projection`、`null_equality`），并根据小表位置直接设为 `CollectLeft` 或调用 `swap_inputs(PartitionMode::CollectLeft)`。
 
-#### 怎么测试的（本轮正在执行）
-- 单测 `sort_merge_join_converts_to_broadcast_hash_join_and_strips_sorts`：验证左广播与右广播（带 `projection` 交换输入）均正确转为 `HashJoinExec(CollectLeft)` 且 `SortExec` 归零；
-- 单测 `sort_merge_join_with_topk_sort_is_not_converted`：验证带 `fetch = Some(10)` 的 Top-K `SortExec` 绝对不会被误转或剥离；
-- 单测 `sort_merge_join_under_ordered_partial_aggregate_is_not_converted`：验证 `GROUP BY` 键与 SMJ 键重合产生的有序 `AggregateExec(Partial, Sorted)` 不会被误转破坏排序；
-- 端到端验证：编译 release `tpc_bench`，在 TPC-DS SF100 上以 `SAIL_OPTIMIZER__PREFER_HASH_JOIN=false` 跑 SMJ Baseline vs SMJ + AQE（`SMJ → BHJ` + Broadcast Cache）A/B 对比，校验结果行数一致性与加速比。
+#### 怎么测试的
+- 单元测试（`cargo test -p sail-execution driver::job_scheduler::adaptive`：**15/15 passed**）：
+  - `sort_merge_join_converts_to_broadcast_hash_join_and_strips_sorts`：验证左广播与右广播（带 `projection` 交换输入）均正确转为 `HashJoinExec(CollectLeft)` 且 `SortExec` 归零；
+  - `sort_merge_join_with_topk_sort_is_not_converted`：验证带 `fetch = Some(10)` 的 Top-K `SortExec` 绝对不会被误转或剥离；
+  - `sort_merge_join_under_ordered_partial_aggregate_is_not_converted`：验证 `GROUP BY` 键与 SMJ 键重合产生的有序 `AggregateExec(Partial)` 不会被误转破坏排序。
+- TPC-DS SF100 端到端对比验证（4 Worker × 16 Slots，64 分区，Storage Shuffle + `lz4`，8 条多表 Join 查询：`q3, q7, q15, q19, q25, q31, q52, q68`，**8/8 行数完全一致**）：
+  - `SMJ_base`（`prefer_hash_join=false`, AQE 关闭）：总耗时 **`29.61s`**
+  - `SMJ_aqe_bhj`（`prefer_hash_join=false`, AQE + `SMJ → BHJ` + Broadcast Cache）：总耗时 **`25.60s`（比 `SMJ_base` 快 13.5%，8/8 全胜）**，日志确认 `q25` 等查询实际触发 `converted to broadcast join`；
+  - 同期 `HJ_aqe`（`prefer_hash_join=true`, AQE + Broadcast Cache）：总耗时 **`28.65s`**（`SMJ_aqe_bhj` 反而快 10.6%）；
+  - 单查询典型加速：`q3` `-33.7%`（1285ms → 853ms）、`q15` `-24.6%`（754ms → 569ms）、`q68` `-19.1%`（2489ms → 2014ms）、`q7` `-14.9%`（2012ms → 1712ms）、`q25` `-12.5%`（16504ms → 14437ms）。
 
 #### 风险与缓解
 - **风险 1（剥离 `SortExec` 破坏有序聚合或下游排序依赖）**：双模型交叉验证明确指出了 `AggregateExec(Partial)` 的 `InputOrderMode::Sorted/PartiallySorted` 和终态 `SORT BY` 两个隐患。
