@@ -226,6 +226,7 @@ impl TaskStreamAccessor {
         &self,
         key: TaskStreamKey,
         slice: Option<FileSlice>,
+        replicated: bool,
         schema: SchemaRef,
     ) -> Result<TaskStreamSource> {
         let (result, rx) = oneshot::channel();
@@ -233,6 +234,7 @@ impl TaskStreamAccessor {
             TaskRunnerMessage::FetchStorageStream {
                 key,
                 slice,
+                replicated,
                 schema,
                 context: self.context.clone(),
                 result,
@@ -330,6 +332,7 @@ impl TaskStreamReader for MultiChannelTaskStreamReader {
                     self.streams.fetch_storage_stream(
                         key.task_stream_key(self.key.job_id, self.input.stage),
                         slice,
+                        self.input.replicated,
                         self.schema.clone(),
                     )
                 }))

@@ -112,6 +112,7 @@ pub enum TaskRunnerMessage {
     FetchStorageStream {
         key: TaskStreamKey,
         slice: Option<FileSlice>,
+        replicated: bool,
         schema: SchemaRef,
         context: Arc<TaskContext>,
         result: oneshot::Sender<ExecutionResult<TaskStreamSource>>,

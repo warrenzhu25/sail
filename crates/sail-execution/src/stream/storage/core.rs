@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::{HashMap, VecDeque};
 use std::io::Cursor;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 use datafusion::arrow::array::RecordBatch;
@@ -10,11 +11,12 @@ use datafusion::arrow::error::ArrowError;
 use datafusion::arrow::ipc::reader::StreamReader;
 use datafusion::arrow::ipc::writer::{IpcWriteOptions, StreamWriter};
 use datafusion::common::{DataFusionError, Result};
-use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion::execution::TaskContext;
+use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use futures::{StreamExt, TryStreamExt};
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
+use tokio::sync::OnceCell;
 use url::Url;
 
 use crate::error::{ExecutionError, ExecutionResult};
@@ -27,6 +29,95 @@ use crate::task::definition::FileSlice;
 
 const STORAGE_FRAME_MAGIC: &[u8; 8] = b"SAILSHF1";
 const STORAGE_FRAME_HEADER_LEN: usize = STORAGE_FRAME_MAGIC.len() + std::mem::size_of::<u32>();
+const MAX_BROADCAST_CACHE_ENTRY_BYTES: usize = 64 * 1024 * 1024;
+const MAX_BROADCAST_CACHE_TOTAL_BYTES: usize = 256 * 1024 * 1024;
+
+type BroadcastCacheEntry = Arc<OnceCell<Option<Arc<Vec<RecordBatch>>>>>;
+
+#[derive(Default)]
+struct BroadcastCacheState {
+    entries: HashMap<TaskStreamKey, BroadcastCacheEntry>,
+    sizes: HashMap<TaskStreamKey, usize>,
+    order: VecDeque<TaskStreamKey>,
+    total_bytes: usize,
+}
+
+#[derive(Default)]
+struct StorageBroadcastCache {
+    state: Mutex<BroadcastCacheState>,
+}
+
+impl StorageBroadcastCache {
+    fn get_or_create_cell(&self, key: &TaskStreamKey) -> BroadcastCacheEntry {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(
+            state
+                .entries
+                .entry(key.clone())
+                .or_insert_with(|| Arc::new(OnceCell::new())),
+        )
+    }
+
+    fn record_size(&self, key: TaskStreamKey, bytes: usize) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.entries.contains_key(&key) {
+            return;
+        }
+        if let Some(prev) = state.sizes.insert(key.clone(), bytes) {
+            state.total_bytes = state.total_bytes.saturating_sub(prev);
+        } else {
+            state.order.push_back(key.clone());
+        }
+        state.total_bytes = state.total_bytes.saturating_add(bytes);
+        while state.total_bytes > MAX_BROADCAST_CACHE_TOTAL_BYTES {
+            let Some(oldest) = state.order.pop_front() else {
+                break;
+            };
+            if oldest == key {
+                state.order.push_back(oldest);
+                break;
+            }
+            if let Some(sz) = state.sizes.remove(&oldest) {
+                state.total_bytes = state.total_bytes.saturating_sub(sz);
+            }
+            state.entries.remove(&oldest);
+        }
+    }
+
+    fn remove_key(&self, key: &TaskStreamKey) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.entries.remove(key);
+        if let Some(sz) = state.sizes.remove(key) {
+            state.total_bytes = state.total_bytes.saturating_sub(sz);
+        }
+        state.order.retain(|k| k != key);
+    }
+
+    fn close_job(&self, job_id: JobId) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.entries.retain(|k, _| k.job_id != job_id);
+        let mut removed_bytes = 0usize;
+        state.sizes.retain(|k, sz| {
+            if k.job_id == job_id {
+                removed_bytes = removed_bytes.saturating_add(*sz);
+                false
+            } else {
+                true
+            }
+        });
+        state.order.retain(|k| k.job_id != job_id);
+        state.total_bytes = state.total_bytes.saturating_sub(removed_bytes);
+    }
+
+    #[cfg(test)]
+    fn entry_count(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entries
+            .len()
+    }
+}
 
 /// Object-storage implementation for a blocking shuffle stream. Every task attempt owns a
 /// directory, allowing retries to be selected by the task scheduler without overwriting an
@@ -37,6 +128,7 @@ pub(crate) struct StorageStreamManager {
     session_id: String,
     max_file_size: usize,
     compression: ShuffleCompression,
+    broadcast_cache: Arc<StorageBroadcastCache>,
 }
 
 impl StorageStreamManager {
@@ -51,7 +143,12 @@ impl StorageStreamManager {
             session_id,
             max_file_size,
             compression,
+            broadcast_cache: Arc::new(StorageBroadcastCache::default()),
         }
+    }
+
+    pub(crate) fn close_job(&self, job_id: JobId) {
+        self.broadcast_cache.close_job(job_id);
     }
 
     pub(crate) fn create_stream(
@@ -71,8 +168,7 @@ impl StorageStreamManager {
             .compression
             .ipc_write_options()
             .map_err(|e| DataFusionError::External(Box::new(e)))?;
-        let reservation =
-            MemoryConsumer::new("StorageStreamSink").register(context.memory_pool());
+        let reservation = MemoryConsumer::new("StorageStreamSink").register(context.memory_pool());
         Ok(Box::new(StorageStreamSink::new(
             store,
             prefix,
@@ -87,10 +183,98 @@ impl StorageStreamManager {
         &self,
         key: TaskStreamKey,
         slice: Option<FileSlice>,
+        schema: SchemaRef,
+        context: &TaskContext,
+    ) -> ExecutionResult<TaskStreamSource> {
+        self.fetch_stream_with_cache(key, slice, false, schema, context)
+    }
+
+    pub(crate) fn fetch_stream_with_cache(
+        &self,
+        key: TaskStreamKey,
+        slice: Option<FileSlice>,
+        replicated: bool,
         _schema: SchemaRef,
         context: &TaskContext,
     ) -> ExecutionResult<TaskStreamSource> {
         let (store, prefix) = self.store_and_prefix(&key, context)?;
+        if replicated && slice.is_none() {
+            return Ok(self.fetch_replicated_stream(key, store, prefix));
+        }
+        Ok(Self::stream_from_storage(store, prefix, slice))
+    }
+
+    fn fetch_replicated_stream(
+        &self,
+        key: TaskStreamKey,
+        store: Arc<dyn ObjectStore>,
+        prefix: Path,
+    ) -> TaskStreamSource {
+        let cache = Arc::clone(&self.broadcast_cache);
+        let output = futures::stream::once(async move {
+            let cell = cache.get_or_create_cell(&key);
+            let cache_for_init = Arc::clone(&cache);
+            let key_for_init = key.clone();
+            let store_for_init = Arc::clone(&store);
+            let prefix_for_init = prefix.clone();
+            let cached = cell
+                .get_or_try_init(|| async move {
+                    // Run the fetch in a detached task so canceling a single consumer task
+                    // (e.g. a speculative attempt) does not abort the shared fetch for sibling
+                    // tasks on the same worker.
+                    let join = tokio::spawn(async move {
+                        let mut stream =
+                            Self::stream_from_storage(store_for_init, prefix_for_init, None);
+                        let mut batches = Vec::new();
+                        let mut total_bytes = 0usize;
+                        while let Some(batch) = stream.try_next().await? {
+                            total_bytes = total_bytes.saturating_add(batch.get_array_memory_size());
+                            if total_bytes > MAX_BROADCAST_CACHE_ENTRY_BYTES {
+                                return Ok::<_, TaskStreamError>((None, 0));
+                            }
+                            batches.push(batch);
+                        }
+                        Ok((Some(Arc::new(batches)), total_bytes))
+                    });
+                    match join.await {
+                        Ok(Ok((Some(batches), bytes))) => {
+                            cache_for_init.record_size(key_for_init, bytes);
+                            Ok(Some(batches))
+                        }
+                        Ok(Ok((None, _))) => Ok(None),
+                        Ok(Err(err)) => {
+                            cache_for_init.remove_key(&key_for_init);
+                            Err(err)
+                        }
+                        Err(join_err) => {
+                            cache_for_init.remove_key(&key_for_init);
+                            Err(TaskStreamError::External(Arc::new(
+                                DataFusionError::External(Box::new(join_err)),
+                            )))
+                        }
+                    }
+                })
+                .await?
+                .clone();
+            Ok::<_, TaskStreamError>((cached, store, prefix))
+        })
+        .flat_map(|result| -> TaskStreamSource {
+            match result {
+                Ok((Some(batches), _, _)) => Box::pin(futures::stream::iter(
+                    (0..batches.len()).map(move |i| Ok(batches[i].clone())),
+                )),
+                Ok((None, store, prefix)) => Self::stream_from_storage(store, prefix, None),
+                Err(error) => Box::pin(futures::stream::iter(vec![Err(error)])),
+            }
+        });
+        Box::pin(output)
+    }
+
+    fn stream_from_storage(
+        store: Arc<dyn ObjectStore>,
+        prefix: Path,
+        slice: Option<FileSlice>,
+    ) -> TaskStreamSource {
         let list_store = Arc::clone(&store);
         let output = futures::stream::once(async move {
             let mut locations = list_store
@@ -148,7 +332,7 @@ impl StorageStreamManager {
                 Err(error) => Box::pin(futures::stream::iter(vec![Err(error)])),
             }
         });
-        Ok(Box::pin(output))
+        Box::pin(output)
     }
 
     pub(crate) async fn remove_streams(
@@ -386,7 +570,10 @@ fn finalize_storage_frame(bytes: &mut [u8]) -> Result<()> {
     Ok(())
 }
 
-fn decode_storage_frame(bytes: Bytes, location: &Path) -> std::result::Result<Bytes, TaskStreamError> {
+fn decode_storage_frame(
+    bytes: Bytes,
+    location: &Path,
+) -> std::result::Result<Bytes, TaskStreamError> {
     if !bytes.starts_with(STORAGE_FRAME_MAGIC) {
         return Ok(bytes);
     }
@@ -617,7 +804,10 @@ mod tests {
             .position(|w| w == needle)
             .unwrap();
         bytes[STORAGE_FRAME_HEADER_LEN + offset] ^= 0x01;
-        store.put(&file_path, PutPayload::from(bytes)).await.unwrap();
+        store
+            .put(&file_path, PutPayload::from(bytes))
+            .await
+            .unwrap();
 
         let error = manager
             .fetch_stream(key, None, schema, &context)
@@ -626,7 +816,9 @@ mod tests {
             .await
             .unwrap_err();
         assert!(
-            error.to_string().contains("storage shuffle checksum mismatch"),
+            error
+                .to_string()
+                .contains("storage shuffle checksum mismatch"),
             "unexpected error: {error}"
         );
         assert!(CommonErrorCause::from(error).is_retryable());
@@ -659,7 +851,9 @@ mod tests {
             .await
             .unwrap_err();
         assert!(
-            error.to_string().contains("storage shuffle checksum mismatch"),
+            error
+                .to_string()
+                .contains("storage shuffle checksum mismatch"),
             "unexpected error: {error}"
         );
         assert!(CommonErrorCause::from(error).is_retryable());
@@ -819,5 +1013,202 @@ mod tests {
             "expected ResourcesExhausted, got: {error:?}"
         );
         assert_eq!(tiny_pool.reserved(), 0);
+    }
+
+    #[derive(Debug)]
+    struct CountingObjectStore {
+        inner: Arc<InMemory>,
+        list_calls: std::sync::atomic::AtomicUsize,
+        get_calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl std::fmt::Display for CountingObjectStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "CountingObjectStore")
+        }
+    }
+
+    #[tonic::async_trait]
+    impl ObjectStore for CountingObjectStore {
+        async fn put_opts(
+            &self,
+            location: &Path,
+            payload: PutPayload,
+            opts: object_store::PutOptions,
+        ) -> object_store::Result<object_store::PutResult> {
+            self.inner.put_opts(location, payload, opts).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            location: &Path,
+            opts: object_store::PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
+        }
+
+        async fn get_opts(
+            &self,
+            location: &Path,
+            options: object_store::GetOptions,
+        ) -> object_store::Result<object_store::GetResult> {
+            self.get_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.get_opts(location, options).await
+        }
+
+        fn delete_stream(
+            &self,
+            locations: futures::stream::BoxStream<'static, object_store::Result<Path>>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<Path>> {
+            self.inner.delete_stream(locations)
+        }
+
+        fn list(
+            &self,
+            prefix: Option<&Path>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+        {
+            self.list_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.list(prefix)
+        }
+
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&Path>,
+        ) -> object_store::Result<object_store::ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &Path,
+            to: &Path,
+            options: object_store::CopyOptions,
+        ) -> object_store::Result<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
+    }
+
+    #[tokio::test]
+    async fn broadcast_cache_coalesces_concurrent_reads_and_clears_on_close_job() {
+        use std::sync::atomic::Ordering;
+
+        let store = Arc::new(CountingObjectStore {
+            inner: Arc::new(InMemory::new()),
+            list_calls: std::sync::atomic::AtomicUsize::new(0),
+            get_calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1024 * 1024));
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_pool(pool)
+            .build_arc()
+            .unwrap();
+        let url = Url::parse("memory:///").unwrap();
+        runtime.register_object_store(&url, Arc::clone(&store) as Arc<dyn ObjectStore>);
+        let context = TaskContext::new(
+            None,
+            "session-1".to_string(),
+            SessionConfig::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            runtime,
+        );
+        let manager = StorageStreamManager::new(
+            Some("memory:///shuffle".to_string()),
+            "session-1".to_string(),
+            1024 * 1024,
+            ShuffleCompression::Lz4,
+        );
+        let schema = test_schema();
+        let key_job1 = test_key(0);
+        let mut key_job2 = test_key(0);
+        key_job2.job_id = JobId::from(2);
+        let expected = vec![
+            test_batch((0..64).collect()),
+            test_batch((64..128).collect()),
+        ];
+
+        for key in [&key_job1, &key_job2] {
+            let mut sink = manager
+                .create_stream(key.clone(), Arc::clone(&schema), &context)
+                .unwrap();
+            for batch in &expected {
+                sink.write(batch.clone()).await.unwrap();
+            }
+            sink.commit().await.unwrap();
+        }
+
+        // 8 concurrent replicated fetches for job 1 coalesce into a single LIST + GET.
+        let mut futures = Vec::new();
+        for _ in 0..8 {
+            let stream = manager
+                .fetch_stream_with_cache(
+                    key_job1.clone(),
+                    None,
+                    true,
+                    Arc::clone(&schema),
+                    &context,
+                )
+                .unwrap();
+            futures.push(async move { stream.try_collect::<Vec<_>>().await.unwrap() });
+        }
+        let results = futures::future::join_all(futures).await;
+        for actual in results {
+            assert_eq!(actual, expected);
+        }
+        assert_eq!(store.list_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(store.get_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(manager.broadcast_cache.entry_count(), 1);
+
+        // Cache job 2 as well.
+        let actual_job2 = manager
+            .fetch_stream_with_cache(key_job2.clone(), None, true, Arc::clone(&schema), &context)
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(actual_job2, expected);
+        assert_eq!(store.list_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(store.get_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(manager.broadcast_cache.entry_count(), 2);
+
+        // Non-replicated fetch bypasses the cache.
+        let non_rep = manager
+            .fetch_stream_with_cache(key_job1.clone(), None, false, Arc::clone(&schema), &context)
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(non_rep, expected);
+        assert_eq!(store.list_calls.load(Ordering::SeqCst), 3);
+        assert_eq!(store.get_calls.load(Ordering::SeqCst), 3);
+
+        // Closing job 1 evicts job 1 only, leaving job 2 cached.
+        manager.close_job(JobId::from(1));
+        assert_eq!(manager.broadcast_cache.entry_count(), 1);
+
+        // Job 2 still hits cache (no extra LIST/GET).
+        let _ = manager
+            .fetch_stream_with_cache(key_job2, None, true, Arc::clone(&schema), &context)
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(store.list_calls.load(Ordering::SeqCst), 3);
+        assert_eq!(store.get_calls.load(Ordering::SeqCst), 3);
+
+        // Job 1 now misses cache and re-reads from object store.
+        let _ = manager
+            .fetch_stream_with_cache(key_job1, None, true, schema, &context)
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(store.list_calls.load(Ordering::SeqCst), 4);
+        assert_eq!(store.get_calls.load(Ordering::SeqCst), 4);
     }
 }

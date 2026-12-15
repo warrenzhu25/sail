@@ -119,10 +119,11 @@ impl Actor for TaskRunnerActor {
             TaskRunnerMessage::FetchStorageStream {
                 key,
                 slice,
+                replicated,
                 schema,
                 context,
                 result,
-            } => self.handle_fetch_storage_stream(key, slice, schema, context, result),
+            } => self.handle_fetch_storage_stream(key, slice, replicated, schema, context, result),
             TaskRunnerMessage::FetchCelebornStream {
                 job_id,
                 stage,

@@ -220,6 +220,9 @@ impl TaskRunnerActor {
         self.job_contexts.remove(&job_id);
         self.dynamic_filters.close_job(job_id);
         self.extensions.local_streams.remove_streams(job_id, None);
+        if let Ok(streams) = self.extensions.storage_streams() {
+            streams.close_job(job_id);
+        }
         self.signals.retain(|key, _| key.job_id != job_id);
         self.deferred_running.retain(|key| key.job_id != job_id);
         ActorAction::Continue
@@ -679,6 +682,7 @@ impl TaskRunnerActor {
         &mut self,
         key: TaskStreamKey,
         slice: Option<FileSlice>,
+        replicated: bool,
         schema: Arc<Schema>,
         context: Arc<TaskContext>,
         result: oneshot::Sender<ExecutionResult<TaskStreamSource>>,
@@ -689,10 +693,9 @@ impl TaskRunnerActor {
             )));
             return ActorAction::Continue;
         }
-        let output = self
-            .extensions
-            .storage_streams()
-            .and_then(|streams| streams.fetch_stream(key, slice, schema, &context));
+        let output = self.extensions.storage_streams().and_then(|streams| {
+            streams.fetch_stream_with_cache(key, slice, replicated, schema, &context)
+        });
         let _ = result.send(output);
         ActorAction::Continue
     }
