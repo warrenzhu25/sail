@@ -155,6 +155,7 @@ impl TaskRunnerActor {
                 handle: ctx.handle().clone(),
                 runtime: self.runtime.clone(),
                 dynamic_filters: Arc::clone(&self.dynamic_filters),
+                prepared_builds: Arc::clone(&self.prepared_builds),
                 celeborn: self.extensions.celeborn_streams.is_some(),
             }
             .stream(
@@ -219,6 +220,7 @@ impl TaskRunnerActor {
         self.tasks.close_job(job_id);
         self.job_contexts.remove(&job_id);
         self.dynamic_filters.close_job(job_id);
+        self.prepared_builds.close_job(job_id);
         self.extensions.local_streams.remove_streams(job_id, None);
         if let Ok(streams) = self.extensions.storage_streams() {
             streams.close_job(job_id);

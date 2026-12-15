@@ -18,6 +18,7 @@ use tokio::sync::oneshot;
 
 use crate::dynamic_filter::DynamicFilterRegistry;
 use crate::id::{JobId, TaskKey};
+use crate::task_runner::prepared_build::PreparedHashBuildCache;
 use crate::task_runner::registry::TaskRegistry;
 use crate::worker::WorkerStorageState;
 
@@ -33,6 +34,9 @@ pub struct TaskRunnerActor {
     job_contexts: HashMap<JobId, Arc<TaskContext>>,
     /// Per-job registry of consumer dynamic filters and cached remote updates.
     dynamic_filters: Arc<DynamicFilterRegistry>,
+    /// Worker-level cache of shared DataFusion `PreparedHashJoinBuild` instances for
+    /// replicated `CollectLeft` broadcast joins.
+    prepared_builds: Arc<PreparedHashBuildCache>,
     /// Isolated storage state on a worker for its single bound driver session.
     storage_session: Option<WorkerStorageState>,
     extensions: TaskRunnerExtensions,

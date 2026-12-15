@@ -8,4 +8,5 @@ mod monitor;
 pub use actor::{TaskRunnerComponents, TaskRunnerExtensions, TaskRunnerPlacement};
 
 mod preparation;
+mod prepared_build;
 mod registry;

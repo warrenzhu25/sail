@@ -37,6 +37,7 @@ impl Actor for TaskRunnerActor {
             tasks: Default::default(),
             job_contexts: Default::default(),
             dynamic_filters: Default::default(),
+            prepared_builds: Default::default(),
             storage_session,
             extensions,
             placement,

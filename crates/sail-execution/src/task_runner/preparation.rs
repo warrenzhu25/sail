@@ -44,13 +44,26 @@ use crate::proto::{RemoteExecutionCodec, proto_to_physical_plan_with_dynamic_fil
 use crate::stream::accessor::TaskStreamFactory;
 use crate::task::definition::{TaskDefinition, TaskInput, TaskOutput};
 use crate::task_runner::TaskRunnerActor;
+use crate::task_runner::prepared_build::{
+    PreparedBuildKey, PreparedHashBuildCache, attach_prepared_hash_builds,
+    collect_eligible_prepared_builds,
+};
 
 pub(super) struct TaskPreparation {
     pub session_id: String,
     pub handle: ActorHandle<TaskRunnerActor>,
     pub runtime: RuntimeHandle,
     pub dynamic_filters: Arc<DynamicFilterRegistry>,
+    pub prepared_builds: Arc<PreparedHashBuildCache>,
     pub celeborn: bool,
+}
+
+struct PreparedTaskPlan {
+    plan: Arc<dyn ExecutionPlan>,
+    eligible_builds: std::collections::HashMap<usize, PreparedBuildKey>,
+    reads: Vec<ShuffleReadExec>,
+    watcher_guards: Vec<DropGuard>,
+    context: Arc<TaskContext>,
 }
 
 impl TaskPreparation {
@@ -62,19 +75,54 @@ impl TaskPreparation {
         proto: Arc<PhysicalPlanNode>,
         context: Arc<TaskContext>,
     ) -> SendableRecordBatchStream {
-        preparation_stream(key.clone(), move |canceled| {
-            self.execute_plan(&key, &definition, &proto, &canceled, context)
-        })
+        let prepared_builds = Arc::clone(&self.prepared_builds);
+        let partition = key.partition;
+        preparation_stream_async(
+            key.clone(),
+            move |canceled| self.prepare_plan(&key, &definition, &proto, &canceled, context),
+            move |prepared, canceled| async move {
+                struct PendingReads(Option<Vec<ShuffleReadExec>>);
+                impl Drop for PendingReads {
+                    fn drop(&mut self) {
+                        if let Some(reads) = self.0.take() {
+                            for read in &reads {
+                                read.release_unexecuted();
+                            }
+                        }
+                    }
+                }
+                let mut pending_reads = PendingReads(Some(prepared.reads));
+                let _watcher_guards = prepared.watcher_guards;
+                let plan = attach_prepared_hash_builds(
+                    prepared.plan,
+                    &prepared.eligible_builds,
+                    &prepared_builds,
+                    &prepared.context,
+                )
+                .await?;
+                if canceled.is_cancelled() {
+                    return Err(ExecutionError::InternalError(
+                        "task canceled during preparation".into(),
+                    ));
+                }
+                let stream = plan.execute(partition, prepared.context)?;
+                Ok(release_unexecuted_on_drop(
+                    stream,
+                    pending_reads.0.take().unwrap_or_default(),
+                    _watcher_guards,
+                ))
+            },
+        )
     }
 
-    fn execute_plan(
+    fn prepare_plan(
         &self,
         key: &TaskKey,
         definition: &TaskDefinition,
         proto: &PhysicalPlanNode,
         canceled: &CancellationToken,
         context: Arc<TaskContext>,
-    ) -> ExecutionResult<SendableRecordBatchStream> {
+    ) -> ExecutionResult<PreparedTaskPlan> {
         let context =
             task_context_with_extension(&context, Arc::new(TaskAttemptNumber(key.attempt)));
         let (plan, decoded_filters) =
@@ -91,6 +139,8 @@ impl TaskPreparation {
         }
         let plan = self.rewrite_file_scans(plan)?;
         let plan = self.rewrite_single_partition_dynamic_filter_joins(key.partition, plan)?;
+        let eligible_builds =
+            collect_eligible_prepared_builds(key.job_id, key.stage, &plan, &definition.inputs);
         let plan = self.rewrite_shuffle(
             key,
             &definition.inputs,
@@ -110,6 +160,9 @@ impl TaskPreparation {
             TaskKeyDisplay(key),
             DisplayableExecutionPlan::new(plan.as_ref()).indent(true)
         );
+        // Trace the plan BEFORE attaching `PreparedHashJoinBuild`: DataFusion's
+        // `HashJoinExec::with_new_children` rejects replacing `left` (which `trace_execution_plan`
+        // does when wrapping children in `TracingExec`) after a prepared build is attached.
         let plan = trace_execution_plan(
             plan,
             TracingExecOptions {
@@ -164,8 +217,13 @@ impl TaskPreparation {
         } else {
             context
         };
-        let stream = plan.execute(key.partition, context)?;
-        Ok(release_unexecuted_on_drop(stream, reads, watcher_guards))
+        Ok(PreparedTaskPlan {
+            plan,
+            eligible_builds,
+            reads,
+            watcher_guards,
+            context,
+        })
     }
 
     fn rewrite_file_scans(
@@ -290,26 +348,41 @@ fn release_unexecuted_on_drop(
 
 /// Dropping the pending stream cancels preparation cooperatively. The blocking task owns
 /// its inputs and result, so Tokio drops an abandoned result even after the monitor exits.
+#[cfg(test)]
 fn preparation_stream(
     key: TaskKey,
     prepare: impl FnOnce(CancellationToken) -> ExecutionResult<SendableRecordBatchStream>
     + Send
     + 'static,
 ) -> SendableRecordBatchStream {
+    preparation_stream_async(key, prepare, |stream, _| async move { Ok(stream) })
+}
+
+fn preparation_stream_async<T, F, Fut>(
+    key: TaskKey,
+    prepare: impl FnOnce(CancellationToken) -> ExecutionResult<T> + Send + 'static,
+    execute: F,
+) -> SendableRecordBatchStream
+where
+    T: Send + 'static,
+    F: FnOnce(T, CancellationToken) -> Fut + Send + 'static,
+    Fut: Future<Output = ExecutionResult<SendableRecordBatchStream>> + Send + 'static,
+{
     let stream = futures::stream::once(async move {
         let canceled = CancellationToken::new();
         let _cancel_on_drop = canceled.clone().drop_guard();
         let queued = Instant::now();
         let span = fastrace::Span::enter_with_local_parent("TaskPreparation");
-        tokio::task::spawn_blocking(move || {
+        let canceled_for_blocking = canceled.clone();
+        let prepared = tokio::task::spawn_blocking(move || {
             let _parent = span.set_local_parent();
             let started = Instant::now();
-            if canceled.is_cancelled() {
+            if canceled_for_blocking.is_cancelled() {
                 return Err(ExecutionError::InternalError(
                     "task canceled before preparation".into(),
                 ));
             }
-            let result = prepare(canceled);
+            let result = prepare(canceled_for_blocking);
             debug!(
                 "{} preparation wait={:?} duration={:?}",
                 TaskKeyDisplay(&key),
@@ -320,7 +393,10 @@ fn preparation_stream(
         })
         .await
         .map_err(|error| DataFusionError::External(Box::new(error)))?
-        .map_err(|error| DataFusionError::External(Box::new(error)))
+        .map_err(|error| DataFusionError::External(Box::new(error)))?;
+        execute(prepared, canceled)
+            .await
+            .map_err(|error| DataFusionError::External(Box::new(error)))
     })
     .try_flatten();
     Box::pin(RecordBatchStreamAdapter::new(
@@ -575,44 +651,41 @@ fn rewrite_single_partition_dynamic_filter_joins_for_partition(
             let right_parts = join.right().output_partitioning().partition_count();
             let left_parts = join.left().output_partitioning().partition_count();
             let orig_properties = Arc::clone(join.properties());
-            let (new_left, new_right): (Arc<dyn ExecutionPlan>, Arc<dyn ExecutionPlan>) =
-                match join.partition_mode() {
-                    PartitionMode::CollectLeft if partition < right_parts => {
-                        let right = rewrite_single_partition_dynamic_filter_joins_for_partition(
-                            partition,
-                            Arc::clone(join.right()),
-                        )?;
-                        (
-                            Arc::clone(join.left()),
-                            Arc::new(SinglePartitionSelectExec::new(right, partition)),
-                        )
-                    }
-                    PartitionMode::Partitioned
-                        if partition < left_parts && partition < right_parts =>
-                    {
-                        let left = rewrite_single_partition_dynamic_filter_joins_for_partition(
-                            partition,
-                            Arc::clone(join.left()),
-                        )?;
-                        let right = rewrite_single_partition_dynamic_filter_joins_for_partition(
-                            partition,
-                            Arc::clone(join.right()),
-                        )?;
-                        (
-                            Arc::new(SinglePartitionSelectExec::new(left, partition)),
-                            Arc::new(SinglePartitionSelectExec::new(right, partition)),
-                        )
-                    }
-                    _ => return Ok(node),
-                };
+            let (new_left, new_right): (Arc<dyn ExecutionPlan>, Arc<dyn ExecutionPlan>) = match join
+                .partition_mode()
+            {
+                PartitionMode::CollectLeft if partition < right_parts => {
+                    let right = rewrite_single_partition_dynamic_filter_joins_for_partition(
+                        partition,
+                        Arc::clone(join.right()),
+                    )?;
+                    (
+                        Arc::clone(join.left()),
+                        Arc::new(SinglePartitionSelectExec::new(right, partition)),
+                    )
+                }
+                PartitionMode::Partitioned if partition < left_parts && partition < right_parts => {
+                    let left = rewrite_single_partition_dynamic_filter_joins_for_partition(
+                        partition,
+                        Arc::clone(join.left()),
+                    )?;
+                    let right = rewrite_single_partition_dynamic_filter_joins_for_partition(
+                        partition,
+                        Arc::clone(join.right()),
+                    )?;
+                    (
+                        Arc::new(SinglePartitionSelectExec::new(left, partition)),
+                        Arc::new(SinglePartitionSelectExec::new(right, partition)),
+                    )
+                }
+                _ => return Ok(node),
+            };
             let rebuilt = node.replace_children(
                 vec![new_left, new_right],
                 ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
             )?;
-            return Ok(
-                Arc::new(PartitionRemapExec::new(rebuilt, orig_properties))
-                    as Arc<dyn ExecutionPlan>,
-            );
+            return Ok(Arc::new(PartitionRemapExec::new(rebuilt, orig_properties))
+                as Arc<dyn ExecutionPlan>);
         } else {
             let left = if join.left().output_partitioning().partition_count() == parent_partitions {
                 rewrite_single_partition_dynamic_filter_joins_for_partition(
@@ -775,16 +848,10 @@ mod tests {
 
         let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int32, false)]));
         let make_branch = || -> Result<Arc<dyn ExecutionPlan>, Box<dyn std::error::Error>> {
-            let left = MemorySourceConfig::try_new_exec(
-                &[vec![], vec![]],
-                Arc::clone(&schema),
-                None,
-            )?;
-            let right = MemorySourceConfig::try_new_exec(
-                &[vec![], vec![]],
-                Arc::clone(&schema),
-                None,
-            )?;
+            let left =
+                MemorySourceConfig::try_new_exec(&[vec![], vec![]], Arc::clone(&schema), None)?;
+            let right =
+                MemorySourceConfig::try_new_exec(&[vec![], vec![]], Arc::clone(&schema), None)?;
             let on = vec![(col("k", &schema)?, col("k", &schema)?)];
             let join: Arc<dyn ExecutionPlan> = Arc::new(HashJoinExec::try_new(
                 left,
