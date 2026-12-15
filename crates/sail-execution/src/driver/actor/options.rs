@@ -2,7 +2,8 @@
 
 use std::time::Duration;
 
-use sail_common::config::AppConfig;
+use sail_common::config::{AppConfig, ExecutionMode};
+use sail_common::process_memory::available_memory;
 use sail_common::runtime::RuntimeHandle;
 use sail_common::utils::retry::RetryStrategy;
 use sail_telemetry::events::SystemEventReporter;
@@ -134,7 +135,7 @@ impl DriverOptions {
             rpc_retry_strategy: (&config.cluster.rpc_retry_strategy).into(),
             task_launch_timeout: Duration::from_secs(config.cluster.task_launch_timeout_secs),
             task_stream_buffer: config.cluster.task_stream_buffer,
-            task_stream_memory_limit: config.cluster.task_stream_memory_limit,
+            task_stream_memory_limit: resolve_task_stream_memory_limit(config),
             shuffle_write_buffer_size: config.cluster.shuffle_write_buffer_size,
             task_stream_stall_timeout: Duration::from_secs(
                 config.cluster.task_stream_stall_timeout_secs,
@@ -178,5 +179,85 @@ impl DriverOptions {
                 .distributed_dynamic_filter_min_scan_bytes,
             runtime,
         })
+    }
+}
+
+/// Computes the per-worker `task_stream_memory_limit`.
+///
+/// When `cluster.task_stream_memory_limit == 0` (auto), `LocalProcessCluster`
+/// launches multiple worker OS processes on the same host. Dividing the default
+/// 1/3-of-host-RAM stream budget across the configured worker count prevents
+/// `N` local workers from collectively reserving `N/3` of host memory and
+/// triggering the OS OOM killer (`systemd-oomd`).
+fn resolve_task_stream_memory_limit(config: &AppConfig) -> usize {
+    resolve_task_stream_memory_limit_with_available(
+        config.cluster.task_stream_memory_limit,
+        &config.mode,
+        config.cluster.worker_initial_count,
+        config.cluster.worker_max_count,
+        config.cluster.shuffle_write_buffer_size,
+        available_memory(),
+    )
+}
+
+fn resolve_task_stream_memory_limit_with_available(
+    configured: usize,
+    mode: &ExecutionMode,
+    worker_initial_count: usize,
+    worker_max_count: usize,
+    shuffle_write_buffer_size: usize,
+    available_bytes: Option<u64>,
+) -> usize {
+    if configured != 0 || !matches!(mode, ExecutionMode::LocalProcessCluster) {
+        return configured;
+    }
+    let Some(available) = available_bytes else {
+        return 0;
+    };
+    let workers = worker_max_count.max(worker_initial_count).max(1) as u64;
+    let per_worker = available / 3 / workers;
+    let floor = (shuffle_write_buffer_size as u64).max(64 * 1024 * 1024);
+    usize::try_from(per_worker.max(floor)).unwrap_or(usize::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_process_cluster_splits_default_stream_memory_across_workers() {
+        let host_ram = 120u64 * 1024 * 1024 * 1024; // 120 GiB
+        // 4 local worker processes -> 120 / 3 / 4 = 10 GiB per worker (40 GiB total, not 160 GiB!)
+        let per_worker = resolve_task_stream_memory_limit_with_available(
+            0,
+            &ExecutionMode::LocalProcessCluster,
+            4,
+            4,
+            32 * 1024 * 1024,
+            Some(host_ram),
+        );
+        assert_eq!(per_worker, 10 * 1024 * 1024 * 1024);
+
+        // Explicit user limit is preserved unchanged.
+        let explicit = resolve_task_stream_memory_limit_with_available(
+            4 * 1024 * 1024 * 1024,
+            &ExecutionMode::LocalProcessCluster,
+            4,
+            4,
+            32 * 1024 * 1024,
+            Some(host_ram),
+        );
+        assert_eq!(explicit, 4 * 1024 * 1024 * 1024);
+
+        // Kubernetes pods keep 0 (each pod uses 1/3 of its own container cgroup limit).
+        let k8s = resolve_task_stream_memory_limit_with_available(
+            0,
+            &ExecutionMode::KubernetesCluster,
+            4,
+            4,
+            32 * 1024 * 1024,
+            Some(host_ram),
+        );
+        assert_eq!(k8s, 0);
     }
 }
