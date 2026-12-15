@@ -519,7 +519,17 @@ fn convert_to_broadcast_join(
     );
     let ranges = coalesce_partitions(large_bytes, target);
     let n = ranges.len();
-    if n == 0 {
+    let partitions = large_bytes.len();
+    // Both sides are already hash-partitioned on storage; converting to broadcast only pays
+    // off when coalescing actually reduces the probe task count (`n < partitions`) and the
+    // amplified small-side read/build volume (`small_total * n`) stays within the threshold.
+    if n == 0 || n >= partitions {
+        return false;
+    }
+    let small_total = sizes[small]
+        .iter()
+        .fold(0u64, |acc, &x| acc.saturating_add(x));
+    if small_total.saturating_mul(n as u64) > options.broadcast_join_threshold_bytes {
         return false;
     }
     let single_region = job
@@ -1234,6 +1244,52 @@ mod tests {
             Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
         })?;
         assert!(stayed_partitioned);
+        Ok(())
+    }
+
+    #[test]
+    fn test_adaptive_broadcast_join_skips_when_not_coalesced_or_amplified()
+    -> crate::error::ExecutionResult<()> {
+        // Case 1: probe side does not coalesce (`n == partitions == 4`): broadcasting would
+        // amplify small-side reads and hash-table builds 4x without reducing task count.
+        let (mut job, join_stage) = build_partitioned_hash_join_job(
+            JoinType::Inner,
+            4,
+            vec![10, 10, 10, 10], // total = 40 <= 100
+            vec![1000, 1000, 1000, 1000],
+            true,
+        )?;
+        let options = AdaptiveCoalesceOptions {
+            target_partition_bytes: 1000, // 4x1000 -> stays 4 partitions (n == partitions)
+            min_partitions: 0,
+            skew_join: None,
+            broadcast_join_threshold_bytes: 1000,
+        };
+        coalesce_job_stages(JobId::from(21), &mut job, &options);
+        assert!(job.stages[join_stage].coalesced.is_none());
+
+        // Case 2: probe coalesces 4 -> 2, but `small_total * n = 80 * 2 = 160 > 100`.
+        let (mut job2, join_stage2) = build_partitioned_hash_join_job(
+            JoinType::Inner,
+            4,
+            vec![20, 20, 20, 20], // total = 80 <= 100, but 80 * 2 = 160 > 100
+            vec![1000, 1000, 1000, 1000],
+            true,
+        )?;
+        let options2 = AdaptiveCoalesceOptions {
+            target_partition_bytes: 2500, // 4x1000 -> 2 partitions
+            min_partitions: 0,
+            skew_join: None,
+            broadcast_join_threshold_bytes: 100,
+        };
+        coalesce_job_stages(JobId::from(22), &mut job2, &options2);
+        assert!(
+            job2.stages[join_stage2]
+                .coalesced
+                .as_ref()
+                .and_then(|c| c.broadcast_input)
+                .is_none()
+        );
         Ok(())
     }
 
