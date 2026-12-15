@@ -17,8 +17,9 @@ use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::physical_expr::Partitioning;
 use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode};
 use datafusion::physical_plan::filter::FilterExec;
-use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode};
+use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode, SortMergeJoinExec};
 use datafusion::physical_plan::projection::ProjectionExec;
+use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties, PlanProperties};
 use log::{debug, warn};
 
@@ -218,7 +219,7 @@ fn coalesce_stage(
         return false;
     }
     if options.broadcast_join_threshold_bytes > 0
-        && let Some(join) = find_partitioned_hash_join(&consumer_plan, &inputs)
+        && let Some(join) = find_partitioned_join(&consumer_plan, &inputs)
         && let Some(small) =
             choose_broadcast_side(&join, &sizes, options.broadcast_join_threshold_bytes)
         && convert_to_broadcast_join(
@@ -316,33 +317,44 @@ fn build_partition_specs(
     specs
 }
 
-/// A single partitioned hash join found in a stage plan, together with the indices into
-/// `inputs` / `producers` / `sizes` of its left and right shuffle inputs.
+/// A single partitioned equi-join (`HashJoinExec` or `SortMergeJoinExec`) found in a stage
+/// plan, together with the indices into `inputs` / `producers` / `sizes` of its left and
+/// right shuffle inputs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct PartitionedHashJoin {
+struct PartitionedJoin {
     left: usize,
     right: usize,
     join_type: JoinType,
+    is_sort_merge: bool,
 }
 
-/// Finds a single partitioned [`HashJoinExec`] in `plan` whose children read two different
-/// shuffle inputs in `inputs` (optionally through projections or filters), with only such
-/// operators or partial aggregates above the join.
-fn find_partitioned_hash_join(
+/// Finds a single partitioned [`HashJoinExec`] or [`SortMergeJoinExec`] in `plan` whose
+/// children read two different shuffle inputs in `inputs` (optionally through projections,
+/// filters, or — for `SortMergeJoinExec` — pure `SortExec` nodes without a `fetch` limit),
+/// with only projections, filters, or partial aggregates above the join.
+fn find_partitioned_join(
     plan: &Arc<dyn ExecutionPlan>,
     inputs: &[usize],
-) -> Option<PartitionedHashJoin> {
-    fn is_transparent(node: &Arc<dyn ExecutionPlan>) -> bool {
+) -> Option<PartitionedJoin> {
+    fn is_transparent(node: &Arc<dyn ExecutionPlan>, allow_pure_sort: bool) -> bool {
         node.downcast_ref::<ProjectionExec>().is_some()
             || node.downcast_ref::<FilterExec>().is_some()
+            || (allow_pure_sort
+                && node
+                    .downcast_ref::<SortExec>()
+                    .is_some_and(|sort| sort.fetch().is_none()))
     }
-    fn find_input(node: &Arc<dyn ExecutionPlan>, inputs: &[usize]) -> Option<usize> {
+    fn find_input(
+        node: &Arc<dyn ExecutionPlan>,
+        inputs: &[usize],
+        allow_pure_sort: bool,
+    ) -> Option<usize> {
         let mut node = Arc::clone(node);
         loop {
             if let Some(input) = node.downcast_ref::<StageInputExec<usize>>() {
                 return inputs.iter().position(|x| x == input.input());
             }
-            if !is_transparent(&node) {
+            if !is_transparent(&node, allow_pure_sort) {
                 return None;
             }
             let child = match node.children().as_slice() {
@@ -353,14 +365,31 @@ fn find_partitioned_hash_join(
         }
     }
     let mut node = Arc::clone(plan);
-    let join = loop {
+    let (left_child, right_child, join_type, allow_pure_sort) = loop {
         if let Some(join) = node.downcast_ref::<HashJoinExec>() {
-            break join;
+            if !matches!(join.partition_mode(), PartitionMode::Partitioned) || join.null_aware {
+                return None;
+            }
+            break (
+                Arc::clone(join.left()),
+                Arc::clone(join.right()),
+                *join.join_type(),
+                false,
+            );
         }
-        let partial = node
-            .downcast_ref::<AggregateExec>()
-            .is_some_and(|x| matches!(x.mode(), AggregateMode::Partial));
-        if !partial && !is_transparent(&node) {
+        if let Some(join) = node.downcast_ref::<SortMergeJoinExec>() {
+            break (
+                Arc::clone(join.left()),
+                Arc::clone(join.right()),
+                join.join_type(),
+                true,
+            );
+        }
+        let partial = node.downcast_ref::<AggregateExec>().is_some_and(|x| {
+            matches!(x.mode(), AggregateMode::Partial)
+                && x.required_input_ordering().iter().all(Option::is_none)
+        });
+        if !partial && !is_transparent(&node, false) {
             return None;
         }
         let child = match node.children().as_slice() {
@@ -369,27 +398,41 @@ fn find_partitioned_hash_join(
         };
         node = child;
     };
-    if !matches!(join.partition_mode(), PartitionMode::Partitioned) || join.null_aware {
-        return None;
-    }
-    let left = find_input(join.left(), inputs)?;
-    let right = find_input(join.right(), inputs)?;
+    let left = find_input(&left_child, inputs, allow_pure_sort)?;
+    let right = find_input(&right_child, inputs, allow_pure_sort)?;
     if left == right {
         return None;
     }
-    Some(PartitionedHashJoin {
+    Some(PartitionedJoin {
         left,
         right,
-        join_type: *join.join_type(),
+        join_type,
+        is_sort_merge: allow_pure_sort,
     })
 }
 
-/// Chooses the side of a partitioned hash join to broadcast, if the total shuffle output
+/// Removes pure ordering [`SortExec`] nodes (those with `fetch().is_none()`) from a join
+/// input subtree when converting a [`SortMergeJoinExec`] into a [`HashJoinExec`].
+fn strip_pure_sorts(
+    plan: Arc<dyn ExecutionPlan>,
+) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {
+    plan.transform_up(|node| {
+        if let Some(sort) = node.downcast_ref::<SortExec>()
+            && sort.fetch().is_none()
+        {
+            return Ok(Transformed::yes(Arc::clone(sort.input())));
+        }
+        Ok(Transformed::no(node))
+    })
+    .map(|t| t.data)
+}
+
+/// Chooses the side of a partitioned join to broadcast, if the total shuffle output
 /// of that side is at most `threshold_bytes` and the join type allows building the hash
 /// table from that side in every task. Since each task has its own copy of the build side,
 /// the join must not output unmatched build-side rows.
 fn choose_broadcast_side(
-    join: &PartitionedHashJoin,
+    join: &PartitionedJoin,
     sizes: &[Vec<u64>],
     threshold_bytes: u64,
 ) -> Option<usize> {
@@ -441,10 +484,10 @@ fn rewrite_broadcast_join_plan(
             };
             let properties = PlanProperties::clone(input.properties())
                 .with_partitioning(Partitioning::UnknownPartitioning(partitions));
-            return Ok(Transformed::yes(
-                Arc::new(StageInputExec::new(*input.input(), Arc::new(properties)))
-                    as Arc<dyn ExecutionPlan>,
-            ));
+            return Ok(Transformed::yes(Arc::new(StageInputExec::new(
+                *input.input(),
+                Arc::new(properties),
+            )) as Arc<dyn ExecutionPlan>));
         }
         if let Some(hash_join) = node.downcast_ref::<HashJoinExec>()
             && matches!(hash_join.partition_mode(), PartitionMode::Partitioned)
@@ -475,6 +518,31 @@ fn rewrite_broadcast_join_plan(
             };
             return Ok(Transformed::yes(new));
         }
+        if let Some(smj) = node.downcast_ref::<SortMergeJoinExec>() {
+            let left = strip_pure_sorts(Arc::clone(smj.left()))?;
+            let right = strip_pure_sorts(Arc::clone(smj.right()))?;
+            let clean_join = HashJoinExec::try_new(
+                left,
+                right,
+                smj.on().to_vec(),
+                smj.filter().clone(),
+                &smj.join_type(),
+                smj.projection.clone(),
+                if small_is_left {
+                    PartitionMode::CollectLeft
+                } else {
+                    PartitionMode::Partitioned
+                },
+                smj.null_equality(),
+                false,
+            )?;
+            let new: Arc<dyn ExecutionPlan> = if small_is_left {
+                Arc::new(clean_join)
+            } else {
+                clean_join.swap_inputs(PartitionMode::CollectLeft)?
+            };
+            return Ok(Transformed::yes(new));
+        }
         Ok(Transformed::no(node))
     });
     let plan = match result {
@@ -497,7 +565,7 @@ fn convert_to_broadcast_join(
     inputs: &[usize],
     producers: &[usize],
     sizes: &[Vec<u64>],
-    join: &PartitionedHashJoin,
+    join: &PartitionedJoin,
     small: usize,
     options: &AdaptiveCoalesceOptions,
 ) -> bool {
@@ -538,6 +606,14 @@ fn convert_to_broadcast_join(
         .iter()
         .any(|r| r.tasks.iter().filter(|t| t.stage == stage).count() > 1);
     if !single_region && n > 1 {
+        return false;
+    }
+    // Never strip SortExec / SortMergeJoinExec ordering from a consumerless final stage
+    // whose output ordering may satisfy a query-level `SORT BY`.
+    if join.is_sort_merge
+        && job.topology.stages[stage].consumers.is_empty()
+        && job.graph.stages()[stage].plan.output_ordering().is_some()
+    {
         return false;
     }
     let Some(plan) = rewrite_broadcast_join_plan(
@@ -597,7 +673,7 @@ fn find_skew_join_inputs(
     plan: &Arc<dyn ExecutionPlan>,
     inputs: &[usize],
 ) -> Option<[Option<usize>; 2]> {
-    let join = find_partitioned_hash_join(plan, inputs)?;
+    let join = find_partitioned_join(plan, inputs)?;
     let left_ok = matches!(
         join.join_type,
         JoinType::Inner
@@ -706,10 +782,9 @@ pub(crate) fn coalesce_job_stages(
                         })
                         .is_some_and(|&pr| {
                             job.topology.regions[pr].tasks.len() == 1
-                                && job.topology.regions[pr]
-                                    .dependencies
-                                    .iter()
-                                    .all(|d| matches!(job.regions[*d].state, TaskRegionState::Succeeded))
+                                && job.topology.regions[pr].dependencies.iter().all(|d| {
+                                    matches!(job.regions[*d].state, TaskRegionState::Succeeded)
+                                })
                                 && job.stages[t.stage].tasks[p].attempts.is_empty()
                         })
                 });
@@ -960,10 +1035,11 @@ mod tests {
 
     #[test]
     fn test_choose_broadcast_side() {
-        let make = |join_type| PartitionedHashJoin {
+        let make = |join_type| PartitionedJoin {
             left: 0,
             right: 1,
             join_type,
+            is_sort_merge: false,
         };
         let small = vec![10, 10, 10, 10]; // 40 bytes
         let smaller = vec![5, 5, 5, 5]; // 20 bytes
@@ -1049,11 +1125,17 @@ mod tests {
 
         let left_schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)]));
         let right_schema = Arc::new(Schema::new(vec![Field::new("b", DataType::Int32, false)]));
-        let side = |schema: Arc<Schema>, col_name: &str| -> crate::error::ExecutionResult<Arc<dyn ExecutionPlan>> {
-            let src = MemorySourceConfig::try_new_exec(&vec![vec![]; num_partitions], schema, None)?;
+        let side = |schema: Arc<Schema>,
+                    col_name: &str|
+         -> crate::error::ExecutionResult<Arc<dyn ExecutionPlan>> {
+            let src =
+                MemorySourceConfig::try_new_exec(&vec![vec![]; num_partitions], schema, None)?;
             Ok(Arc::new(RepartitionExec::try_new(
                 src,
-                Partitioning::Hash(vec![Arc::new(Column::new(col_name, 0)) as _], num_partitions),
+                Partitioning::Hash(
+                    vec![Arc::new(Column::new(col_name, 0)) as _],
+                    num_partitions,
+                ),
             )?))
         };
         let join: Arc<dyn ExecutionPlan> = Arc::new(HashJoinExec::try_new(
@@ -1163,13 +1245,8 @@ mod tests {
             } else {
                 (vec![1000, 1000, 1000, 1000], vec![10, 10, 10, 10])
             };
-            let (mut job, join_stage) = build_partitioned_hash_join_job(
-                JoinType::Inner,
-                4,
-                left_bytes,
-                right_bytes,
-                true,
-            )?;
+            let (mut job, join_stage) =
+                build_partitioned_hash_join_job(JoinType::Inner, 4, left_bytes, right_bytes, true)?;
             let options = AdaptiveCoalesceOptions {
                 target_partition_bytes: 2500, // 4x1000 -> 2 coalesced probe partitions [0..2, 2..4]
                 min_partitions: 0,
@@ -1309,13 +1386,8 @@ mod tests {
             ),
         ];
         for (idx, (join_type, left_bytes, right_bytes)) in cases.into_iter().enumerate() {
-            let (mut job, join_stage) = build_partitioned_hash_join_job(
-                join_type,
-                4,
-                left_bytes,
-                right_bytes,
-                true,
-            )?;
+            let (mut job, join_stage) =
+                build_partitioned_hash_join_job(join_type, 4, left_bytes, right_bytes, true)?;
             let options = AdaptiveCoalesceOptions {
                 target_partition_bytes: 2500,
                 min_partitions: 0,
@@ -1455,13 +1527,8 @@ mod tests {
         let mut skewed_left = vec![mib; 8];
         skewed_left[3] = 512 * mib; // 512 MiB skewed partition vs 1 MiB median
         let uniform_right = vec![8 * mib; 8];
-        let (mut skew_job, skew_stage) = build_partitioned_hash_join_job(
-            JoinType::Inner,
-            8,
-            skewed_left,
-            uniform_right,
-            true,
-        )?;
+        let (mut skew_job, skew_stage) =
+            build_partitioned_hash_join_job(JoinType::Inner, 8, skewed_left, uniform_right, true)?;
         coalesce_job_stages(
             JobId::from(101),
             &mut skew_job,
@@ -1496,13 +1563,8 @@ mod tests {
         let t2 = Instant::now();
         let probe_left = vec![32 * mib; 8]; // 256 MiB total
         let small_right = vec![2 * 1024; 8]; // 16 KiB total (<= 32 MiB threshold)
-        let (mut bcast_job, bcast_stage) = build_partitioned_hash_join_job(
-            JoinType::Inner,
-            8,
-            probe_left,
-            small_right,
-            true,
-        )?;
+        let (mut bcast_job, bcast_stage) =
+            build_partitioned_hash_join_job(JoinType::Inner, 8, probe_left, small_right, true)?;
         coalesce_job_stages(
             JobId::from(102),
             &mut bcast_job,
@@ -1729,7 +1791,8 @@ mod tests {
             EmissionType::Incremental,
             Boundedness::Bounded,
         ));
-        let left: Arc<dyn ExecutionPlan> = Arc::new(StageInputExec::new(0usize, Arc::clone(&props)));
+        let left: Arc<dyn ExecutionPlan> =
+            Arc::new(StageInputExec::new(0usize, Arc::clone(&props)));
         let right: Arc<dyn ExecutionPlan> = Arc::new(StageInputExec::new(1usize, props));
         let on = vec![(col("k", &schema)?, col("k", &schema)?)];
         let join: Arc<dyn ExecutionPlan> = Arc::new(HashJoinExec::try_new(
@@ -1756,6 +1819,223 @@ mod tests {
         );
         let rewritten = rewritten.unwrap();
         assert_eq!(rewritten.output_partitioning().partition_count(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn sort_merge_join_converts_to_broadcast_hash_join_and_strips_sorts()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use datafusion::arrow::compute::SortOptions;
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::common::NullEquality;
+        use datafusion::logical_expr::JoinType;
+        use datafusion::physical_expr::expressions::col;
+        use datafusion::physical_expr::{EquivalenceProperties, PhysicalSortExpr};
+        use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
+        use datafusion::physical_plan::joins::{HashJoinExec, SortMergeJoinExec};
+        use datafusion::physical_plan::sorts::sort::SortExec;
+
+        let left_schema = Arc::new(Schema::new(vec![
+            Field::new("lk", DataType::Int32, false),
+            Field::new("lv", DataType::Utf8, true),
+        ]));
+        let right_schema = Arc::new(Schema::new(vec![
+            Field::new("rk", DataType::Int32, false),
+            Field::new("rv", DataType::Int64, true),
+        ]));
+        let left_props = Arc::new(PlanProperties::new(
+            EquivalenceProperties::new(Arc::clone(&left_schema)),
+            Partitioning::UnknownPartitioning(4),
+            EmissionType::Incremental,
+            Boundedness::Bounded,
+        ));
+        let right_props = Arc::new(PlanProperties::new(
+            EquivalenceProperties::new(Arc::clone(&right_schema)),
+            Partitioning::UnknownPartitioning(4),
+            EmissionType::Incremental,
+            Boundedness::Bounded,
+        ));
+        let left_in: Arc<dyn ExecutionPlan> = Arc::new(StageInputExec::new(0usize, left_props));
+        let right_in: Arc<dyn ExecutionPlan> = Arc::new(StageInputExec::new(1usize, right_props));
+
+        let left_sort: Arc<dyn ExecutionPlan> = Arc::new(
+            SortExec::new(
+                [PhysicalSortExpr::new_default(col("lk", &left_schema)?)].into(),
+                left_in,
+            )
+            .with_preserve_partitioning(true),
+        );
+        let right_sort: Arc<dyn ExecutionPlan> = Arc::new(
+            SortExec::new(
+                [PhysicalSortExpr::new_default(col("rk", &right_schema)?)].into(),
+                right_in,
+            )
+            .with_preserve_partitioning(true),
+        );
+
+        let smj = SortMergeJoinExec::try_new(
+            left_sort,
+            right_sort,
+            vec![(col("lk", &left_schema)?, col("rk", &right_schema)?)],
+            None,
+            JoinType::Inner,
+            vec![SortOptions::default()],
+            NullEquality::NullEqualsNothing,
+        )?
+        .with_projection(Some(vec![3, 1]))?;
+        let expected_schema = smj.schema();
+        let plan: Arc<dyn ExecutionPlan> = Arc::new(smj);
+
+        let found = find_partitioned_join(&plan, &[0, 1]).expect("should detect SMJ");
+        assert_eq!(found.left, 0);
+        assert_eq!(found.right, 1);
+        assert_eq!(found.join_type, JoinType::Inner);
+
+        // Test both left-broadcast and right-broadcast (swapped) conversions.
+        for (small_input, large_input, small_is_left) in [(0, 1, true), (1, 0, false)] {
+            let rewritten =
+                rewrite_broadcast_join_plan(&plan, small_input, large_input, small_is_left, 2)
+                    .expect("SMJ should rewrite to broadcast HashJoinExec");
+            assert_eq!(rewritten.output_partitioning().partition_count(), 2);
+            assert_eq!(rewritten.schema(), expected_schema);
+
+            let mut hash_joins = 0usize;
+            let mut smjs = 0usize;
+            let mut sorts = 0usize;
+            rewritten.apply(|node| {
+                if let Some(hj) = node.downcast_ref::<HashJoinExec>() {
+                    assert_eq!(*hj.partition_mode(), PartitionMode::CollectLeft);
+                    hash_joins += 1;
+                }
+                if node.downcast_ref::<SortMergeJoinExec>().is_some() {
+                    smjs += 1;
+                }
+                if node.downcast_ref::<SortExec>().is_some() {
+                    sorts += 1;
+                }
+                Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
+            })?;
+            assert_eq!(hash_joins, 1);
+            assert_eq!(smjs, 0);
+            assert_eq!(sorts, 0, "pure SortExec nodes under SMJ must be eliminated");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sort_merge_join_with_topk_sort_is_not_converted() -> Result<(), Box<dyn std::error::Error>> {
+        use datafusion::arrow::compute::SortOptions;
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::common::NullEquality;
+        use datafusion::logical_expr::JoinType;
+        use datafusion::physical_expr::expressions::col;
+        use datafusion::physical_expr::{EquivalenceProperties, PhysicalSortExpr};
+        use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
+        use datafusion::physical_plan::joins::SortMergeJoinExec;
+        use datafusion::physical_plan::sorts::sort::SortExec;
+
+        let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int32, false)]));
+        let props = Arc::new(PlanProperties::new(
+            EquivalenceProperties::new(Arc::clone(&schema)),
+            Partitioning::UnknownPartitioning(4),
+            EmissionType::Incremental,
+            Boundedness::Bounded,
+        ));
+        let left_in: Arc<dyn ExecutionPlan> =
+            Arc::new(StageInputExec::new(0usize, Arc::clone(&props)));
+        let right_in: Arc<dyn ExecutionPlan> = Arc::new(StageInputExec::new(1usize, props));
+
+        let topk_sort: Arc<dyn ExecutionPlan> = Arc::new(
+            SortExec::new(
+                [PhysicalSortExpr::new_default(col("k", &schema)?)].into(),
+                left_in,
+            )
+            .with_preserve_partitioning(true)
+            .with_fetch(Some(10)),
+        );
+        let smj: Arc<dyn ExecutionPlan> = Arc::new(SortMergeJoinExec::try_new(
+            topk_sort,
+            right_in,
+            vec![(col("k", &schema)?, col("k", &schema)?)],
+            None,
+            JoinType::Inner,
+            vec![SortOptions::default()],
+            NullEquality::NullEqualsNothing,
+        )?);
+        assert!(
+            find_partitioned_join(&smj, &[0, 1]).is_none(),
+            "SMJ over Top-K SortExec (fetch=Some) must not be converted"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn sort_merge_join_under_ordered_partial_aggregate_is_not_converted()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use datafusion::arrow::compute::SortOptions;
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::common::NullEquality;
+        use datafusion::logical_expr::JoinType;
+        use datafusion::physical_expr::expressions::col;
+        use datafusion::physical_expr::{EquivalenceProperties, PhysicalSortExpr};
+        use datafusion::physical_plan::aggregates::PhysicalGroupBy;
+        use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
+        use datafusion::physical_plan::joins::SortMergeJoinExec;
+        use datafusion::physical_plan::sorts::sort::SortExec;
+
+        let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int32, false)]));
+        let props = Arc::new(PlanProperties::new(
+            EquivalenceProperties::new(Arc::clone(&schema)),
+            Partitioning::UnknownPartitioning(4),
+            EmissionType::Incremental,
+            Boundedness::Bounded,
+        ));
+        let left_in: Arc<dyn ExecutionPlan> =
+            Arc::new(StageInputExec::new(0usize, Arc::clone(&props)));
+        let right_in: Arc<dyn ExecutionPlan> = Arc::new(StageInputExec::new(1usize, props));
+
+        let left_sort: Arc<dyn ExecutionPlan> = Arc::new(
+            SortExec::new(
+                [PhysicalSortExpr::new_default(col("k", &schema)?)].into(),
+                left_in,
+            )
+            .with_preserve_partitioning(true),
+        );
+        let right_sort: Arc<dyn ExecutionPlan> = Arc::new(
+            SortExec::new(
+                [PhysicalSortExpr::new_default(col("k", &schema)?)].into(),
+                right_in,
+            )
+            .with_preserve_partitioning(true),
+        );
+        let smj: Arc<dyn ExecutionPlan> = Arc::new(SortMergeJoinExec::try_new(
+            left_sort,
+            right_sort,
+            vec![(col("k", &schema)?, col("k", &schema)?)],
+            None,
+            JoinType::Inner,
+            vec![SortOptions::default()],
+            NullEquality::NullEqualsNothing,
+        )?);
+        let smj_schema = smj.schema();
+        // GROUP BY on the SMJ join key (index 0) makes AggregateExec pick InputOrderMode::Sorted.
+        let agg = AggregateExec::try_new(
+            AggregateMode::Partial,
+            PhysicalGroupBy::new_single(vec![(col("k", &smj_schema)?, "k".to_string())]),
+            vec![],
+            vec![],
+            smj,
+            smj_schema,
+        )?;
+        assert!(
+            agg.required_input_ordering().iter().any(Option::is_some),
+            "test setup must produce an ordered AggregateExec"
+        );
+        let plan: Arc<dyn ExecutionPlan> = Arc::new(agg);
+        assert!(
+            find_partitioned_join(&plan, &[0, 1]).is_none(),
+            "SMJ under ordered Partial AggregateExec must not be converted"
+        );
         Ok(())
     }
 }
