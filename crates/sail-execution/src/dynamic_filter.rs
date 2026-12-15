@@ -149,10 +149,24 @@ fn collect_dynamic_filter_ids_from_expr(expr: &Arc<dyn PhysicalExpr>, out: &mut 
 }
 
 /// Inspects a stage plan and returns `(producer_filter_ids, consumer_filter_ids)`.
+#[cfg(test)]
 pub fn collect_stage_dynamic_filter_roles(
     plan: &Arc<dyn ExecutionPlan>,
 ) -> (HashSet<u64>, HashSet<u64>) {
-    let mut producers = HashSet::new();
+    let (producers, consumers) = collect_stage_dynamic_filter_roles_with_counts(plan);
+    (producers.into_keys().collect(), consumers)
+}
+
+/// Collects `(producer_filter_id -> expected_partition_reports, consumer_filter_ids)`
+/// for a stage plan. Uses each producer operator's own partition count bounded by the
+/// stage's output partition count so a producer nested inside a `UnionExec` branch
+/// (where `stage_parts > node_parts`) does not wait forever for sibling branches, and
+/// a producer under `CoalescePartitionsExec` (where `stage_parts == 1`) expects 1 report.
+pub fn collect_stage_dynamic_filter_roles_with_counts(
+    plan: &Arc<dyn ExecutionPlan>,
+) -> (HashMap<u64, usize>, HashSet<u64>) {
+    let stage_parts = plan.output_partitioning().partition_count().max(1);
+    let mut producers: HashMap<u64, usize> = HashMap::new();
     let mut consumers = HashSet::new();
     let _ = plan.apply(|node| {
         let mut node_produced = HashSet::new();
@@ -160,7 +174,11 @@ pub fn collect_stage_dynamic_filter_roles(
             collect_dynamic_filter_ids_from_expr(&expr, &mut node_produced);
         }
         if !node_produced.is_empty() {
-            producers.extend(&node_produced);
+            let node_parts = node.output_partitioning().partition_count().max(1);
+            let expected = node_parts.min(stage_parts).max(1);
+            for id in &node_produced {
+                *producers.entry(*id).or_insert(0) += expected;
+            }
         }
         if let Some(ds) = node.downcast_ref::<DataSourceExec>()
             && let Some((_, parquet)) = ds.downcast_to_file_source::<ParquetSource>()
@@ -358,10 +376,10 @@ impl DynamicFilterCoordinator {
         let mut consumers_by_id: HashMap<u64, HashSet<usize>> = HashMap::new();
 
         for (stage_idx, stage) in graph.stages().iter().enumerate() {
-            let (stage_producers, stage_consumers) = collect_stage_dynamic_filter_roles(&stage.plan);
-            let partitions = stage.plan.output_partitioning().partition_count().max(1);
-            for filter_id in stage_producers {
-                producers_by_id.insert(filter_id, (stage_idx, partitions));
+            let (stage_producers, stage_consumers) =
+                collect_stage_dynamic_filter_roles_with_counts(&stage.plan);
+            for (filter_id, expected_parts) in stage_producers {
+                producers_by_id.insert(filter_id, (stage_idx, expected_parts.max(1)));
             }
             for filter_id in stage_consumers {
                 consumers_by_id
@@ -1318,6 +1336,102 @@ mod tests {
 
         assert_eq!(coordinator.active_filter_count(), 1);
         assert!(!dynamic_filter.is_complete());
+        Ok(())
+    }
+
+    #[test]
+    fn union_branch_producer_uses_operator_partition_count_not_union_total()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use datafusion::common::Result as DFResult;
+        use datafusion::physical_expr::Partitioning;
+        use datafusion::physical_plan::empty::EmptyExec;
+        use datafusion::physical_plan::union::UnionExec;
+        use datafusion::physical_plan::{DisplayAs, DisplayFormatType, PlanProperties};
+
+        #[derive(Debug)]
+        struct MockProducerExec {
+            inner: Arc<dyn ExecutionPlan>,
+            props: Arc<PlanProperties>,
+            filter: Arc<dyn PhysicalExpr>,
+        }
+
+        impl DisplayAs for MockProducerExec {
+            fn fmt_as(&self, _t: DisplayFormatType, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                write!(f, "MockProducerExec")
+            }
+        }
+
+        impl ExecutionPlan for MockProducerExec {
+            fn name(&self) -> &str {
+                "MockProducerExec"
+            }
+
+            fn properties(&self) -> &Arc<PlanProperties> {
+                &self.props
+            }
+
+            fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+                vec![&self.inner]
+            }
+
+            fn apply_expressions(
+                &self,
+                _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> DFResult<TreeNodeRecursion>,
+            ) -> DFResult<TreeNodeRecursion> {
+                Ok(TreeNodeRecursion::Continue)
+            }
+
+            fn dynamic_expressions_produced(&self) -> Vec<Arc<dyn PhysicalExpr>> {
+                vec![Arc::clone(&self.filter)]
+            }
+
+            fn with_new_children(
+                self: Arc<Self>,
+                children: Vec<Arc<dyn ExecutionPlan>>,
+            ) -> DFResult<Arc<dyn ExecutionPlan>> {
+                Ok(Arc::new(Self {
+                    inner: Arc::clone(&children[0]),
+                    props: Arc::clone(&self.props),
+                    filter: Arc::clone(&self.filter),
+                }))
+            }
+
+            fn execute(
+                &self,
+                partition: usize,
+                context: Arc<TaskContext>,
+            ) -> DFResult<datafusion::physical_plan::SendableRecordBatchStream> {
+                self.inner.execute(partition, context)
+            }
+        }
+
+        let schema = test_schema();
+        let filter = Arc::new(DynamicFilterPhysicalExpr::new(
+            vec![col("id", &schema)?],
+            lit(true),
+        ));
+        let filter_id = filter.expression_id().unwrap();
+        let inner = Arc::new(EmptyExec::new(Arc::clone(&schema))) as Arc<dyn ExecutionPlan>;
+        let props = Arc::new(
+            PlanProperties::clone(inner.properties())
+                .with_partitioning(Partitioning::UnknownPartitioning(2)),
+        );
+        let branch0: Arc<dyn ExecutionPlan> = Arc::new(MockProducerExec {
+            inner: Arc::clone(&inner),
+            props: Arc::clone(&props),
+            filter: filter as Arc<dyn PhysicalExpr>,
+        });
+        let branch1: Arc<dyn ExecutionPlan> =
+            datafusion::datasource::memory::MemorySourceConfig::try_new_exec(
+                &[vec![], vec![]],
+                Arc::clone(&schema),
+                None,
+            )?;
+        let union_plan = UnionExec::try_new(vec![branch0, branch1])?;
+        assert_eq!(union_plan.output_partitioning().partition_count(), 4);
+
+        let (producers, _consumers) = collect_stage_dynamic_filter_roles_with_counts(&union_plan);
+        assert_eq!(producers.get(&filter_id), Some(&2));
         Ok(())
     }
 }

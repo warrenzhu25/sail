@@ -10,9 +10,12 @@
 //! attempt succeeds, the slower sibling attempt is canceled cleanly without failing the task or
 //! stage.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::Utc;
+use datafusion::datasource::sink::DataSinkExec;
+use datafusion::physical_plan::ExecutionPlan;
 use indexmap::IndexMap;
 use log::debug;
 use sail_system_store::SystemEvent;
@@ -30,6 +33,34 @@ use crate::shuffle::ShuffleBackendKind;
 use crate::task::scheduling::{
     TaskAssignment, TaskAssignmentGetter, TaskOutputKind, TaskRegion, TaskSet, TaskSetEntry,
 };
+
+/// Returns `true` if `plan` is a side-effecting write, sink, or commit operator
+/// whose duplicate execution under speculation could corrupt or duplicate external output.
+///
+/// Internal shuffle writers (`ShuffleWriteExec`) are explicitly excluded because shuffle
+/// outputs are keyed by attempt and safe to speculate.
+fn is_non_idempotent_write_node(plan: &Arc<dyn ExecutionPlan>) -> bool {
+    if plan.downcast_ref::<DataSinkExec>().is_some() {
+        return true;
+    }
+    let name = plan.name();
+    if name == "ShuffleWriteExec" {
+        return false;
+    }
+    name.contains("Sink")
+        || name.contains("Writer")
+        || name.contains("Write")
+        || name.contains("Commit")
+        || name == "FileDeleteExec"
+}
+
+/// Returns `true` if any operator in the stage plan tree performs non-idempotent writes.
+pub(crate) fn stage_contains_write_sink(plan: &Arc<dyn ExecutionPlan>) -> bool {
+    if is_non_idempotent_write_node(plan) {
+        return true;
+    }
+    plan.children().into_iter().any(stage_contains_write_sink)
+}
 
 /// Computes the median duration from a non-empty slice of durations.
 pub(crate) fn median_duration(durations: &mut [Duration]) -> Option<Duration> {
@@ -88,6 +119,9 @@ fn find_speculative_tasks_for_job(
 
     for s in 0..stage_count {
         if !matches!(job.stages[s].state, StageState::Active) {
+            continue;
+        }
+        if stage_contains_write_sink(&job.graph.stages()[s].plan) {
             continue;
         }
         let total_tasks = job.stages[s].tasks.len();
@@ -788,6 +822,138 @@ mod tests {
                 .find_speculative_tasks(t0 + Duration::from_secs(10), &assignments)
                 .is_empty(),
             "speculation must be a no-op when disabled"
+        );
+        Ok(())
+    }
+
+    #[derive(Debug)]
+    struct DummyWriterExec {
+        input: Arc<dyn ExecutionPlan>,
+        properties: Arc<datafusion::physical_plan::PlanProperties>,
+    }
+
+    impl DummyWriterExec {
+        fn new(input: Arc<dyn ExecutionPlan>) -> Self {
+            let properties = Arc::clone(input.properties());
+            Self { input, properties }
+        }
+    }
+
+    impl datafusion::physical_plan::DisplayAs for DummyWriterExec {
+        fn fmt_as(
+            &self,
+            _t: datafusion::physical_plan::DisplayFormatType,
+            f: &mut std::fmt::Formatter,
+        ) -> std::fmt::Result {
+            write!(f, "DummyWriterExec")
+        }
+    }
+
+    impl ExecutionPlan for DummyWriterExec {
+        fn name(&self) -> &str {
+            "DeltaWriterExec"
+        }
+
+        fn properties(&self) -> &Arc<datafusion::physical_plan::PlanProperties> {
+            &self.properties
+        }
+
+        fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+            vec![&self.input]
+        }
+
+        fn apply_expressions(
+            &self,
+            _f: &mut dyn FnMut(
+                &Arc<dyn datafusion::physical_expr::PhysicalExpr>,
+            ) -> datafusion::common::Result<
+                datafusion::common::tree_node::TreeNodeRecursion,
+            >,
+        ) -> datafusion::common::Result<datafusion::common::tree_node::TreeNodeRecursion> {
+            Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
+        }
+
+        fn with_new_children(
+            self: Arc<Self>,
+            children: Vec<Arc<dyn ExecutionPlan>>,
+        ) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {
+            Ok(Arc::new(Self::new(Arc::clone(&children[0]))))
+        }
+
+        fn execute(
+            &self,
+            partition: usize,
+            context: Arc<datafusion::execution::TaskContext>,
+        ) -> datafusion::common::Result<datafusion::physical_plan::SendableRecordBatchStream> {
+            self.input.execute(partition, context)
+        }
+    }
+
+    #[tokio::test]
+    async fn write_stage_is_not_speculated() -> Result<(), Box<dyn std::error::Error>> {
+        let mut system = ActorSystem::new();
+        let handle = system.spawn::<DriverActor>(test_driver_args("spec-write-stage")?);
+        let mut ctx = ActorContext::new(&handle);
+
+        let mut scheduler = scheduler_with_speculation(Some(SpeculationOptions {
+            quantile: 0.75,
+            multiplier: 1.5,
+            min_threshold: Duration::from_millis(100),
+        }))?;
+        let session = SessionContext::new();
+
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)]));
+        let source = MemorySourceConfig::try_new_exec(
+            &[vec![], vec![], vec![], vec![]],
+            Arc::clone(&schema),
+            None,
+        )?;
+        let sink: Arc<dyn ExecutionPlan> = Arc::new(DummyWriterExec::new(source));
+        let repartition = Arc::new(RepartitionExec::try_new(
+            sink,
+            Partitioning::RoundRobinBatch(4),
+        )?);
+        let plan: Arc<dyn ExecutionPlan> = Arc::new(CoalescePartitionsExec::new(repartition));
+
+        let (job_id, _stream) = scheduler.accept_job(&mut ctx, plan, session.task_ctx(), vec![])?;
+        let _ = scheduler.refresh_job(job_id);
+
+        assert!(
+            stage_contains_write_sink(&scheduler.jobs[&job_id].graph.stages()[0].plan),
+            "stage 0 containing DeltaWriterExec must be detected as a write stage"
+        );
+
+        let t0 = Instant::now();
+        for p in 0..4 {
+            let key = TaskKey {
+                job_id,
+                stage: 0,
+                partition: p,
+                attempt: 0,
+            };
+            scheduler.update_task_at(&key, TaskState::Running, None, None, t0);
+        }
+        for p in 0..3 {
+            let key = TaskKey {
+                job_id,
+                stage: 0,
+                partition: p,
+                attempt: 0,
+            };
+            scheduler.update_task_at(
+                &key,
+                TaskState::Succeeded,
+                None,
+                None,
+                t0 + Duration::from_millis(200),
+            );
+        }
+
+        let assignments = MapAssignments(HashMap::new());
+        let regions = scheduler.find_speculative_tasks(t0 + Duration::from_secs(10), &assignments);
+        assert!(
+            regions.is_empty(),
+            "stages containing DataSinkExec must never be speculated, got {regions:?}"
         );
         Ok(())
     }

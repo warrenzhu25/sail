@@ -15,6 +15,7 @@ use datafusion::physical_expr_adapter::PhysicalExprAdapterFactory;
 use datafusion::physical_plan::display::DisplayableExecutionPlan;
 use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+use datafusion::physical_plan::union::UnionExec;
 use datafusion::physical_plan::{
     ChildrenPropertiesMode, DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties,
     PlanProperties, ReplaceChildrenOptions,
@@ -209,47 +210,7 @@ impl TaskPreparation {
         partition: usize,
         plan: Arc<dyn ExecutionPlan>,
     ) -> ExecutionResult<Arc<dyn ExecutionPlan>> {
-        let result = plan.transform(|node| {
-            let Some(join) = node.downcast_ref::<HashJoinExec>() else {
-                return Ok(Transformed::no(node));
-            };
-            if join.dynamic_expressions_produced().is_empty()
-                || node.output_partitioning().partition_count() <= 1
-            {
-                return Ok(Transformed::no(node));
-            }
-            let orig_properties = Arc::clone(join.properties());
-            let (new_left, new_right): (Arc<dyn ExecutionPlan>, Arc<dyn ExecutionPlan>) =
-                match join.partition_mode() {
-                    PartitionMode::CollectLeft => (
-                        Arc::clone(join.left()),
-                        Arc::new(SinglePartitionSelectExec::new(
-                            Arc::clone(join.right()),
-                            partition,
-                        )),
-                    ),
-                    PartitionMode::Partitioned => (
-                        Arc::new(SinglePartitionSelectExec::new(
-                            Arc::clone(join.left()),
-                            partition,
-                        )),
-                        Arc::new(SinglePartitionSelectExec::new(
-                            Arc::clone(join.right()),
-                            partition,
-                        )),
-                    ),
-                    PartitionMode::Auto => return Ok(Transformed::no(node)),
-                };
-            let rebuilt = node.replace_children(
-                vec![new_left, new_right],
-                ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
-            )?;
-            Ok(Transformed::yes(
-                Arc::new(PartitionRemapExec::new(rebuilt, orig_properties))
-                    as Arc<dyn ExecutionPlan>,
-            ))
-        });
-        Ok(result.data()?)
+        rewrite_single_partition_dynamic_filter_joins_for_partition(partition, plan)
     }
 
     fn rewrite_shuffle(
@@ -524,6 +485,144 @@ impl ExecutionPlan for PartitionRemapExec {
     }
 }
 
+/// Top-down partition-aware rewrite for multi-partition `HashJoinExec` nodes that
+/// produce a dynamic filter.
+///
+/// Tracks the child-local partition index across `UnionExec` (where stage partition
+/// `p` maps to `p - offset` of the single active branch) and stops descending across
+/// operators that execute all child partitions locally (such as `CoalescePartitionsExec`
+/// or `RepartitionExec`).
+fn rewrite_single_partition_dynamic_filter_joins_for_partition(
+    partition: usize,
+    node: Arc<dyn ExecutionPlan>,
+) -> ExecutionResult<Arc<dyn ExecutionPlan>> {
+    let parent_partitions = node.output_partitioning().partition_count();
+
+    if node.is::<UnionExec>() {
+        let children = node.children();
+        let mut offset = 0usize;
+        let mut new_children = Vec::with_capacity(children.len());
+        let mut changed = false;
+        for child in children {
+            let child_parts = child.output_partitioning().partition_count();
+            if partition >= offset && partition < offset + child_parts {
+                let local_p = partition - offset;
+                let rewritten = rewrite_single_partition_dynamic_filter_joins_for_partition(
+                    local_p,
+                    Arc::clone(child),
+                )?;
+                changed = true;
+                new_children.push(rewritten);
+            } else {
+                new_children.push(Arc::clone(child));
+            }
+            offset += child_parts;
+        }
+        if !changed {
+            return Ok(node);
+        }
+        return Ok(node.replace_children(
+            new_children,
+            ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+        )?);
+    }
+
+    if let Some(join) = node.downcast_ref::<HashJoinExec>() {
+        let rewritten_children = if parent_partitions > 1
+            && !join.dynamic_expressions_produced().is_empty()
+        {
+            let right_parts = join.right().output_partitioning().partition_count();
+            let left_parts = join.left().output_partitioning().partition_count();
+            let orig_properties = Arc::clone(join.properties());
+            let (new_left, new_right): (Arc<dyn ExecutionPlan>, Arc<dyn ExecutionPlan>) =
+                match join.partition_mode() {
+                    PartitionMode::CollectLeft if partition < right_parts => {
+                        let right = rewrite_single_partition_dynamic_filter_joins_for_partition(
+                            partition,
+                            Arc::clone(join.right()),
+                        )?;
+                        (
+                            Arc::clone(join.left()),
+                            Arc::new(SinglePartitionSelectExec::new(right, partition)),
+                        )
+                    }
+                    PartitionMode::Partitioned
+                        if partition < left_parts && partition < right_parts =>
+                    {
+                        let left = rewrite_single_partition_dynamic_filter_joins_for_partition(
+                            partition,
+                            Arc::clone(join.left()),
+                        )?;
+                        let right = rewrite_single_partition_dynamic_filter_joins_for_partition(
+                            partition,
+                            Arc::clone(join.right()),
+                        )?;
+                        (
+                            Arc::new(SinglePartitionSelectExec::new(left, partition)),
+                            Arc::new(SinglePartitionSelectExec::new(right, partition)),
+                        )
+                    }
+                    _ => return Ok(node),
+                };
+            let rebuilt = node.replace_children(
+                vec![new_left, new_right],
+                ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+            )?;
+            return Ok(
+                Arc::new(PartitionRemapExec::new(rebuilt, orig_properties))
+                    as Arc<dyn ExecutionPlan>,
+            );
+        } else {
+            let left = if join.left().output_partitioning().partition_count() == parent_partitions {
+                rewrite_single_partition_dynamic_filter_joins_for_partition(
+                    partition,
+                    Arc::clone(join.left()),
+                )?
+            } else {
+                Arc::clone(join.left())
+            };
+            let right = if join.right().output_partitioning().partition_count() == parent_partitions
+            {
+                rewrite_single_partition_dynamic_filter_joins_for_partition(
+                    partition,
+                    Arc::clone(join.right()),
+                )?
+            } else {
+                Arc::clone(join.right())
+            };
+            vec![left, right]
+        };
+        return Ok(node.replace_children(
+            rewritten_children,
+            ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+        )?);
+    }
+
+    let children = node.children();
+    if children.is_empty() {
+        return Ok(node);
+    }
+    // Only descend through 1:1 partition-preserving operators; operators like
+    // CoalescePartitionsExec or RepartitionExec execute all child partitions locally.
+    if children
+        .iter()
+        .any(|c| c.output_partitioning().partition_count() != parent_partitions)
+    {
+        return Ok(node);
+    }
+    let mut new_children = Vec::with_capacity(children.len());
+    for child in children {
+        new_children.push(rewrite_single_partition_dynamic_filter_joins_for_partition(
+            partition,
+            Arc::clone(child),
+        )?);
+    }
+    Ok(node.replace_children(
+        new_children,
+        ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+    )?)
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -618,6 +717,63 @@ mod tests {
         release.send(())?;
         assert!(canceled.await?);
         tokio::time::timeout(std::time::Duration::from_secs(5), result_dropped).await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn union_dynamic_filter_join_rewrites_with_branch_local_partition()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use datafusion::arrow::datatypes::{DataType, Field};
+        use datafusion::config::ConfigOptions;
+        use datafusion::datasource::memory::MemorySourceConfig;
+        use datafusion::logical_expr::JoinType;
+        use datafusion::physical_expr::expressions::col;
+        use datafusion::physical_optimizer::PhysicalOptimizerRule;
+        use datafusion::physical_optimizer::filter_pushdown::FilterPushdown;
+        use datafusion::prelude::SessionContext;
+
+        let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int32, false)]));
+        let make_branch = || -> Result<Arc<dyn ExecutionPlan>, Box<dyn std::error::Error>> {
+            let left = MemorySourceConfig::try_new_exec(
+                &[vec![], vec![]],
+                Arc::clone(&schema),
+                None,
+            )?;
+            let right = MemorySourceConfig::try_new_exec(
+                &[vec![], vec![]],
+                Arc::clone(&schema),
+                None,
+            )?;
+            let on = vec![(col("k", &schema)?, col("k", &schema)?)];
+            let join: Arc<dyn ExecutionPlan> = Arc::new(HashJoinExec::try_new(
+                left,
+                right,
+                on,
+                None,
+                &JoinType::Inner,
+                None,
+                PartitionMode::Partitioned,
+                datafusion::common::NullEquality::NullEqualsNothing,
+                false,
+            )?);
+            let mut cfg = ConfigOptions::default();
+            cfg.optimizer.enable_dynamic_filter_pushdown = true;
+            cfg.optimizer.enable_join_dynamic_filter_pushdown = true;
+            Ok(FilterPushdown::new_post_optimization().optimize(join, &cfg)?)
+        };
+
+        let union_plan = UnionExec::try_new(vec![make_branch()?, make_branch()?])?;
+        assert_eq!(union_plan.output_partitioning().partition_count(), 4);
+
+        // Stage partition 3 belongs to branch 1, local partition 1.
+        // Without UnionExec offset tracking, SinglePartitionSelectExec received partition 3
+        // on a 2-partition child and failed with out-of-bounds partition index!
+        let rewritten = rewrite_single_partition_dynamic_filter_joins_for_partition(3, union_plan)?;
+        let ctx = SessionContext::new();
+        let mut stream = rewritten.execute(3, ctx.task_ctx())?;
+        while let Some(batch) = stream.next().await {
+            let _ = batch?;
+        }
         Ok(())
     }
 }

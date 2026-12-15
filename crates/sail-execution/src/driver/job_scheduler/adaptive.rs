@@ -449,20 +449,29 @@ fn rewrite_broadcast_join_plan(
         if let Some(hash_join) = node.downcast_ref::<HashJoinExec>()
             && matches!(hash_join.partition_mode(), PartitionMode::Partitioned)
         {
+            // Reconstruct a clean HashJoinExec without any pre-existing local dynamic
+            // filter before converting or swapping inputs: DataFusion's `swap_inputs()`
+            // asserts `self.dynamic_filter.is_none()` because `FilterPushdown` may have
+            // already attached a dynamic filter during physical optimization.
+            let clean_join = HashJoinExec::try_new(
+                Arc::clone(hash_join.left()),
+                Arc::clone(hash_join.right()),
+                hash_join.on().to_vec(),
+                hash_join.filter().cloned(),
+                hash_join.join_type(),
+                hash_join.projection.as_deref().map(<[usize]>::to_vec),
+                if small_is_left {
+                    PartitionMode::CollectLeft
+                } else {
+                    PartitionMode::Partitioned
+                },
+                hash_join.null_equality(),
+                hash_join.null_aware,
+            )?;
             let new: Arc<dyn ExecutionPlan> = if small_is_left {
-                Arc::new(HashJoinExec::try_new(
-                    Arc::clone(hash_join.left()),
-                    Arc::clone(hash_join.right()),
-                    hash_join.on().to_vec(),
-                    hash_join.filter().cloned(),
-                    hash_join.join_type(),
-                    hash_join.projection.as_deref().map(<[usize]>::to_vec),
-                    PartitionMode::CollectLeft,
-                    hash_join.null_equality(),
-                    hash_join.null_aware,
-                )?)
+                Arc::new(clean_join)
             } else {
-                hash_join.swap_inputs(PartitionMode::CollectLeft)?
+                clean_join.swap_inputs(PartitionMode::CollectLeft)?
             };
             return Ok(Transformed::yes(new));
         }
@@ -1641,6 +1650,56 @@ mod tests {
              =====================================================================",
             (pruned_rows as f64 / total_rows as f64) * 100.0,
         );
+        Ok(())
+    }
+
+    #[test]
+    fn rewrite_broadcast_join_swaps_inputs_even_with_dynamic_filter_attached()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::config::ConfigOptions;
+        use datafusion::logical_expr::JoinType;
+        use datafusion::physical_expr::EquivalenceProperties;
+        use datafusion::physical_expr::expressions::col;
+        use datafusion::physical_optimizer::PhysicalOptimizerRule;
+        use datafusion::physical_optimizer::filter_pushdown::FilterPushdown;
+        use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
+        use datafusion::physical_plan::joins::HashJoinExec;
+
+        let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int32, false)]));
+        let props = Arc::new(PlanProperties::new(
+            EquivalenceProperties::new(Arc::clone(&schema)),
+            Partitioning::UnknownPartitioning(4),
+            EmissionType::Incremental,
+            Boundedness::Bounded,
+        ));
+        let left: Arc<dyn ExecutionPlan> = Arc::new(StageInputExec::new(0usize, Arc::clone(&props)));
+        let right: Arc<dyn ExecutionPlan> = Arc::new(StageInputExec::new(1usize, props));
+        let on = vec![(col("k", &schema)?, col("k", &schema)?)];
+        let join: Arc<dyn ExecutionPlan> = Arc::new(HashJoinExec::try_new(
+            left,
+            right,
+            on,
+            None,
+            &JoinType::Inner,
+            None,
+            PartitionMode::Partitioned,
+            datafusion::common::NullEquality::NullEqualsNothing,
+            false,
+        )?);
+        let mut cfg = ConfigOptions::default();
+        cfg.optimizer.enable_dynamic_filter_pushdown = true;
+        cfg.optimizer.enable_join_dynamic_filter_pushdown = true;
+        let optimized = FilterPushdown::new_post_optimization().optimize(join, &cfg)?;
+
+        // small_is_left = false forces `swap_inputs(PartitionMode::CollectLeft)`
+        let rewritten = rewrite_broadcast_join_plan(&optimized, 1, 0, false, 2);
+        assert!(
+            rewritten.is_some(),
+            "rewrite_broadcast_join_plan must succeed even when FilterPushdown attached a dynamic filter"
+        );
+        let rewritten = rewritten.unwrap();
+        assert_eq!(rewritten.output_partitioning().partition_count(), 2);
         Ok(())
     }
 }

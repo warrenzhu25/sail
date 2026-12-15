@@ -1,0 +1,31 @@
+{
+  "mode": "Local",
+  "passed": 21,
+  "failed": 1,
+  "total_median_ms": 3122091.27,
+  "geomean_ms": 115218.49,
+  "queries": [
+    {"query": "q1", "status": "ok", "median_ms": 142559.69, "rows": 4, "rounds_ms": [142559.69]},
+    {"query": "q2", "status": "ok", "median_ms": 30547.06, "rows": 100, "rounds_ms": [30547.06]},
+    {"query": "q3", "status": "ok", "median_ms": 145629.30, "rows": 10, "rounds_ms": [145629.30]},
+    {"query": "q4", "status": "ok", "median_ms": 127977.90, "rows": 5, "rounds_ms": [127977.90]},
+    {"query": "q5", "status": "ok", "median_ms": 214578.79, "rows": 5, "rounds_ms": [214578.79]},
+    {"query": "q6", "status": "ok", "median_ms": 115202.77, "rows": 1, "rounds_ms": [115202.77]},
+    {"query": "q7", "status": "ok", "median_ms": 183219.96, "rows": 4, "rounds_ms": [183219.96]},
+    {"query": "q8", "status": "ok", "median_ms": 209954.86, "rows": 2, "rounds_ms": [209954.86]},
+    {"query": "q9", "status": "error", "error": "stream error: Resources exhausted: Failed to allocate additional 256.0 KB for HashJoinInput[53] with 368.5 MB already allocated for this reservation - 49.3 KB remain available for the total memory pool: fair(pool_size: 80.0 GB)"},
+    {"query": "q10", "status": "ok", "median_ms": 155434.09, "rows": 20, "rounds_ms": [155434.09]},
+    {"query": "q11", "status": "ok", "median_ms": 24483.40, "rows": 0, "rounds_ms": [24483.40]},
+    {"query": "q12", "status": "ok", "median_ms": 137078.33, "rows": 2, "rounds_ms": [137078.33]},
+    {"query": "q13", "status": "ok", "median_ms": 54931.74, "rows": 30, "rounds_ms": [54931.74]},
+    {"query": "q14", "status": "ok", "median_ms": 118620.55, "rows": 1, "rounds_ms": [118620.55]},
+    {"query": "q15", "status": "ok", "median_ms": 257641.72, "rows": 1, "rounds_ms": [257641.72]},
+    {"query": "q16", "status": "ok", "median_ms": 34953.23, "rows": 27840, "rounds_ms": [34953.23]},
+    {"query": "q17", "status": "ok", "median_ms": 229310.30, "rows": 1, "rounds_ms": [229310.30]},
+    {"query": "q18", "status": "ok", "median_ms": 166115.53, "rows": 100, "rounds_ms": [166115.53]},
+    {"query": "q19", "status": "ok", "median_ms": 134721.78, "rows": 1, "rounds_ms": [134721.78]},
+    {"query": "q20", "status": "ok", "median_ms": 204518.93, "rows": 110759, "rounds_ms": [204518.93]},
+    {"query": "q21", "status": "ok", "median_ms": 415604.55, "rows": 100, "rounds_ms": [415604.55]},
+    {"query": "q22", "status": "ok", "median_ms": 19006.78, "rows": 7, "rounds_ms": [19006.78]}
+  ]
+}

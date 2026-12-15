@@ -36,3 +36,7 @@ thiserror = { workspace = true }
 log = { workspace = true }
 env_logger = { workspace = true }
 uuid = { workspace = true }
+
+[dev-dependencies]
+pyo3 = { workspace = true }
+sail-mimalloc = { path = "../sail-mimalloc" }

@@ -9,6 +9,9 @@ readme = { workspace = true }
 repository = { workspace = true }
 rust-version = { workspace = true }
 
+[features]
+bench-support = []
+
 [lints]
 workspace = true
 
@@ -76,3 +79,7 @@ libc = { workspace = true }
 
 [dev-dependencies]
 h2 = { workspace = true }
+
+[[test]]
+name = "bench_dev_optimizations"
+required-features = ["bench-support"]
