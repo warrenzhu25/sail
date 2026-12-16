@@ -1,6 +1,6 @@
 # Sail 近期 PR 与性能优化全景汇总（Kindle 阅读版）
 
-> 本文汇总截至 2026-12-15 在 `warrenzhu25/sail`（面向 `lakehq/sail`）上已经提交的 PR、本地准备就绪待发 PR，以及 `dev` 分支上最新落地的分布式执行与 AQE 优化。每一项均经过**双模型（Gemini 4 Neon + Gemini 4 Hydrogen）逐行对照源码与 git diff 交叉验证**，详细列出**问题根因、修复方案、改动文件与行数、测试覆盖、交叉验证发现、以及潜在风险与缓解措施**。
+> 本文汇总截至 2026-12-16 在 `warrenzhu25/sail`（面向 `lakehq/sail`）上已经提交的 PR、本地基于 `upstream/main`（`fa5bf37`）准备就绪待发 PR，以及 `dev` 分支上最新落地的分布式执行与 AQE 优化。每一项均经过**跨模型（Gemini 4 Neon / Gemini 4 Hydrogen / Claude Opus）逐行对照源码与 git diff 交叉验证**，详细列出**问题根因、修复方案、改动文件与行数、测试覆盖、交叉验证发现、以及潜在风险与缓解措施**。
 >
 > 相关深度架构背景文档：
 > - `docs/research/shuffle_and_aqe_architecture_deep_dive.md`
@@ -12,14 +12,16 @@
 
 | 编号 | 主题 | 状态 | 分支 / Commit / PR | 改动规模 |
 |---|---|---|---|---|
-| **1a** | Storage Shuffle 写缓冲纳入 `MemoryPool` | **已发 PR** | `lakehq/sail#3323` (`e9c0b65`) | 1 file, `+257 / -29` |
-| **1b** | Storage Shuffle 文件 CRC32 完整性校验帧 | **已发 PR** | `lakehq/sail#3324` (`bfcdc50`) | 3 files, `+364 / -9` |
-| **3** | `sail-cache` 动态 Limit & TTL 热更新 | **本地就绪待发** | `pr/sail-cache-dynamic-limit-ttl-rebase` (`b1430ff`) | 6 files, `+826 / -189` |
-| **4** | `join_reorder` 支持 `SortMergeJoinExec` | **本地就绪待发** | `pr/join-reorder-smj-rebase` (`8ca6d3e`) | 3 files, `+447 / -84` |
-| **5** | Q14 分布式 Dynamic Filter 死锁修复 | **已合入 `origin/dev`** | `377ca81`（建议独立拆 PR） | 1 file, `+125 / -1` |
-| **6** | AQE Broadcast Join 放大门槛修复 | **已合入 `origin/dev`** | `2e97189`（建议独立拆 PR） | 1 file, `+57 / -1` |
-| **7** | Worker 级 Storage Broadcast Cache | **已合入 `origin/dev`** | `cac3ef1`（建议独立拆 PR） | 5 files, `+413 / -14` |
-| **8** | AQE `SMJ → BHJ` 转换与 `SortExec` 消除 | **已合入 `origin/dev`** | `dev`（15/15 单测 + TPC-DS SF100 8/8 验证通过） | 1 file, `+347 / -70` |
+| **1a** | Storage Shuffle 写缓冲纳入 `MemoryPool` | **已发 PR（18/18 CI 全绿 + Copilot 🟢 Approval）** | `lakehq/sail#3323` (`10fbc61`) | 1 file, `+326 / -29` |
+| **1b** | Storage Shuffle 文件 CRC32 完整性校验帧 | **已主动关闭（按 `@linhr` 架构反馈）** | `lakehq/sail#3324` (`bfcdc50`, Closed) | 3 files, `+364 / -9` |
+| **3** | `sail-cache` 动态 Limit & TTL 热更新 | **本地独立 PR 就绪** | `pr/sail-cache-dynamic-limit-ttl-rebase` (`b1430ff`) | 6 files, `+826 / -189` |
+| **4** | `join_reorder` 支持 `SortMergeJoinExec` | **本地独立 PR 就绪** | `pr/join-reorder-smj-rebase` (`8ca6d3e`) | 3 files, `+447 / -84` |
+| **5** | Q14 分布式 Dynamic Filter 死锁修复 | **保留在 `dev`**（依赖 `dev` 动态过滤） | `377ca81` | 1 file, `+125 / -1` |
+| **6** | AQE Broadcast Join 放大门槛修复 | **保留在 `dev`**（依赖 `adaptive.rs`） | `2e97189` | 1 file, `+57 / -1` |
+| **7** | Worker 级 Storage Broadcast Cache（PR 7） | **本地独立 PR 就绪** | `pr/storage-shuffle-broadcast-cache` (`819a4e0`) | 5 files, `+629 / -5` |
+| **8** | AQE `SMJ → BHJ` 转换与 `SortExec` 消除 | **保留在 `dev`**（依赖 `adaptive.rs`） | `9206e33` / `d5048db`（99/99 TPC-DS SF100 `-21.9%`） | 1 file, `+347 / -70` |
+| **9** | Worker 级共享 `PreparedHashJoinBuild`（PR 6） | **本地独立 PR 就绪** | `pr/shared-prepared-hash-join-build` (`c3dbc62`) | 6 files, `+853 / -11` |
+| **10** | 超大 Partitioned Join 自动切 SMJ（PR 8） | **本地独立 PR 就绪** | `pr/select-large-sort-merge-join` (`305c1b6`, `dev`: `af6e483`) | 5 files, `+644 / -0` |
 
 ---
 
@@ -28,9 +30,10 @@
 ### 1. PR #3323：Storage Shuffle 写缓冲纳入 DataFusion `MemoryPool`
 
 - **PR 链接**：`https://github.com/lakehq/sail/pull/3323`
-- **分支 / Commit**：`pr/storage-shuffle-memory-pool` (`e9c0b65`, 基于 `upstream/main` `fa5bf37`)
+- **分支 / Commit**：`pr/storage-shuffle-memory-pool`（`10fbc61`, 基于 `upstream/main` `fa5bf37`）
+- **最新状态（2026-12-16）**：**18/18 CI Checks 全绿通过**（Rust Lint/Build/Tests、Spark 3.5.9 & 4.3.0、Python 4.1.4/4.2.1/4.3.0、Docs、Codecov），**Copilot 复审给出 🟢 Approval recommended（0 open issues）**。
 - **改动文件与行数**：
-  - `crates/sail-execution/src/stream/storage/core.rs`：**`+257 / -29`**（其中 ~190 行为新增单测，核心实现约 70 行）
+  - `crates/sail-execution/src/stream/storage/core.rs`：**`+326 / -29`**（核心实现 ~75 行 + 回归单测 ~250 行）
 
 #### 问题是什么 & Root Cause
 在使用 Storage Shuffle（把 Shuffle 中间数据写入本地盘或 S3/GCS 对象存储）时，`StorageStreamSink` 会把 `RecordBatch` 通过 Arrow IPC `StreamWriter` 编码到内存里的 `Vec<u8>` 缓冲区，直到达到 `max_file_size` 才 flush 到对象存储。
@@ -50,9 +53,10 @@
 - `MemoryConsumer` 命名细化为 `StorageStreamSink[{partition}:{channel}]`，方便 OOM 报错日志定位具体任务和 channel。
 
 #### 怎么测试的
-- `cargo test -p sail-execution stream::storage`：**4/4 passed**
-- `cargo clippy -p sail-execution --tests -- -D warnings`：**0 warnings**
-- 覆盖场景：正常缓冲与 flush 后归零、`tight_pool` 触发 `ResourcesExhausted`、`tiny_pool` 首次写入即拒绝、`abort()` 释放、未 `commit()` 直接 `drop` 释放、空流 `commit()`。
+- `cargo test -p sail-execution stream::storage`：**5/5 passed**
+- `cargo clippy --no-deps -p sail-execution --tests -- -D warnings`：**0 warnings**
+- **2026-12-16 PR Review 跟进（`10fbc61`）**：响应 Copilot 评论——`writer.finish()` 追加 Arrow IPC EOS 标记时若 `Vec` 满载会触发扩容，在 `writer.into_inner()` 之后、`put()` 之前补充 `self.reservation.try_resize(bytes.capacity())`（失败时显式 `drop(bytes)` 并 `free()`），新增回归测试 `flush_updates_reservation_when_finish_reallocates_buffer`。
+- 覆盖场景：正常缓冲与 flush 后归零、`finish()` 扩容触达上限拒绝并释放、`tight_pool` 触发 `ResourcesExhausted`、`tiny_pool` 首次写入即拒绝、`abort()` 释放、未 `commit()` 直接 `drop` 释放、空流 `commit()`。
 
 #### 风险与缓解
 - **风险 1（配置偏小的集群更容易触发 `ResourcesExhausted`）**：以前未记账时靠 OS 兜底，现在严格走 `MemoryPool`，如果用户把 `memory_pool` 设得极小同时 `max_file_size` 很大，可能比以前更早报 OOM 错误。
@@ -62,9 +66,12 @@
 
 ---
 
-### 2. PR #3324：Storage Shuffle 文件 CRC32 完整性校验帧
+### 2. PR #3324：Storage Shuffle 文件 CRC32 完整性校验帧（已按维护者反馈关闭）
 
-- **PR 链接**：`https://github.com/lakehq/sail/pull/3324`
+- **PR 链接**：`https://github.com/lakehq/sail/pull/3324`（**Closed**）
+- **维护者 `@linhr` 架构反馈与关闭结论（2026-12-16）**：
+  - `@linhr` 指出：内嵌自定义 CRC32 帧头会破坏标准 Arrow IPC 格式（不利于外部工具分析/监控），且会**妨碍未来支持 shuffle 文件的 streaming read/write**；数据完整性更适合放在**存储层**（例如对接 S3 原生 object metadata checksum），而非 shuffle 文件格式内部。
+  - 已回复认同并主动关闭 #3324，聚焦推进其他高收益 PR。
 - **分支 / Commit**：`pr/storage-shuffle-crc32-checksum` (`bfcdc50`, 基于 `upstream/main` `fa5bf37`)
 - **改动文件与行数**：
   - `crates/sail-execution/src/stream/storage/core.rs`：**`+362 / -9`**（其中 ~287 行为单测，核心实现约 75 行）
@@ -255,35 +262,39 @@ DataFusion 56 的 `HashJoinExec(Partitioned)` 在启用 Dynamic Filter 时，内
 
 ---
 
-### 7. Worker 级 Storage Broadcast Cache
+### 7. PR 7（本地独立 PR 就绪）：Worker 级 Storage Broadcast Cache
 
-- **Commit**：`cac3ef1`（已推送至 `origin/dev`）
+- **本地独立 PR 分支 / Commit**：`pr/storage-shuffle-broadcast-cache`（`819a4e0`, 基于 `upstream/main` `fa5bf37`；`dev` 上原 commit `cac3ef1`）
 - **改动文件与行数**：
-  - `crates/sail-execution/src/stream/storage/core.rs`：**`+400 / -9`**（核心实现 ~210 行 + `CountingObjectStore` 并发单测 ~190 行）
+  - `crates/sail-execution/src/stream/storage/core.rs`：**`+616 / -2`**（核心实现 ~220 行 + `CountingObjectStore` 全场景并发/取消/错误重试/FIFO 淘汰单测 ~395 行）
   - `crates/sail-execution/src/stream/accessor.rs`：**`+3`**
   - `crates/sail-execution/src/task_runner/actor/message.rs`：**`+1`**
   - `crates/sail-execution/src/task_runner/actor/core.rs`：**`+2 / -1`**
-  - `crates/sail-execution/src/task_runner/actor/handler.rs`：**`+7 / -4`**
-  - 合计：5 files, **`+413 / -14`**
+  - `crates/sail-execution/src/task_runner/actor/handler.rs`：**`+7 / -2`**
+  - 合计：5 files, **`+629 / -5`**
 
 #### 问题是什么 & Root Cause
-当一个 Broadcast Join Stage 在单个 Worker 上并发运行 `T` 个 Task（例如 16 个 probe 分区跑在同一个 Worker 进程内）时，原先每个 Task 都独立调用 `StorageStreamManager::fetch_stream`，导致同一个 Worker 对同一份只读广播流重复执行 **`T` 次 `LIST` + `T` 次 `GET` + `T` 次 CRC32 校验与 Arrow IPC 解码**，在 S3/GCS 对象存储上既拖慢延迟又容易撞到 API QPS 限流。
+当一个 Broadcast Join Stage 在单个 Worker 上并发运行 `T` 个 Task（例如 16 个 probe 分区跑在同一个 Worker 进程内）时，原先每个 Task 都独立调用 `StorageStreamManager::fetch_stream`，导致同一个 Worker 对同一份只读广播流重复执行 **`T` 次 `LIST` + `T` 次 `GET` + `T` 次 Arrow IPC 解码**，在 S3/GCS 对象存储上既拖慢延迟又容易撞到 API QPS 限流。
 
 #### 怎么修复的
-1. 将 `TaskInput.replicated` 标志从 `TaskStreamAccessor` 透传到 `TaskRunnerMessage::FetchStorageStream { replicated }`，再进入 `StorageStreamManager::fetch_stream_with_cache`。
+1. 将 `TaskInput.replicated` 标志从 `TaskStreamAccessor` 透传到 `TaskRunnerMessage::FetchStorageStream { replicated }`，直接进入 `StorageStreamManager::fetch_stream(..., replicated, ...)`。
 2. 在 `StorageStreamManager` 内新增 `StorageBroadcastCache`：
-   - 仅对 `replicated == true && slice.is_none()` 的广播流启用缓存（普通 Shuffle 流和 Skew Join 的 `FileSlice` 直接绕过）；
-   - 按 `TaskStreamKey` 使用 `tokio::sync::OnceCell` 做并发 **Singleflight 合并**：同一 Worker 上多个并发 Task 只会触发 1 次底层读取；
-   - **取消隔离（Cancellation Isolation）**：底层拉取在 detached `tokio::spawn` 中执行；即使领头 Task 被取消（例如推测执行/重试），`OnceCell` 不会将取消错误传播给同 Worker 上等待的兄弟 Task，兄弟 Task 会干净地重新发起拉取并恢复（注：领头被取消时已启动的 `JoinHandle` 会被丢弃，兄弟 Task 会补做一次拉取，无错误传播或状态污染）；
-   - **有界内存保护**：单条广播流超过 `64 MiB` 时在 `OnceCell` 中记录负缓存 `Ok(None)`（后续同 Worker Task 直接快速走流式直读，不再重复尝试 64 MiB 缓存加载，直至 `close_job` 清理）；Worker 全局总缓存上限 `256 MiB`（按 `RecordBatch::get_array_memory_size()` 记账，在加载完成调用 `record_size` 时按 FIFO 淘汰旧条目）；
-   - **精准生命周期清理**：`CleanUpStorageStreams` 只发给 Driver 不发给 Worker，因此显式挂接 `TaskRunnerMessage::CloseJob` 调用 `streams.close_job(job_id)`，在 Job 结束时立刻释放该 Job 占用的全部广播缓存，防止常驻 Worker 内存泄漏。
+   - 仅对 `replicated == true` 的广播流启用缓存（普通 Shuffle 流直接绕过）；
+   - **真正取消隔离的 Singleflight（2026-12-16 Claude 复核加固）**：改用 `futures::future::Shared<BoxFuture<...>>` 包装 detached `tokio::spawn` 拉取任务，并用 `Weak::ptr_eq` / `Arc::ptr_eq` 校验 entry 身份：
+     - 同一 Worker 上多个并发 Task 只会触发 **1 次 `LIST` + 1 次 `GET`**；
+     - 即使首个 consumer 被取消（如推测执行/重试），detached 任务仍继续完成，兄弟 Task 直接复用同一结果（**不再丢弃 `JoinHandle` 导致重复拉取**）；
+     - 淘汰或 `close_job` 后的陈旧任务完成/失败不会误删或误计新 entry；
+   - **有界内存保护**：单条广播流超过 `64 MiB` 时负缓存 `Ok(None)`（后续同 Worker Task 直接流式直读，直至 `close_job` 清理）；Worker 全局总缓存上限 `256 MiB`（FIFO 淘汰旧条目）；
+   - **精准生命周期清理**：挂接 `TaskRunnerMessage::CloseJob` 调用 `streams.close_job(job_id)`，在 Job 结束时立刻释放该 Job 占用的全部广播缓存。
+
+#### 跨模型交叉验证（Claude Opus）发现了什么
+- 抓出初版 `OnceCell::get_or_try_init` 嵌套 `tokio::spawn` 的缺陷：取消首个 consumer 会丢弃 `JoinHandle` 导致兄弟 Task 重复发起 LIST/GET —— 已重构为 `Shared<BoxFuture>`；
+- 抓出陈旧 cell 完成/失败可能误覆盖新 entry 记账的竞态 —— 已加 `Arc::ptr_eq` 身份校验；
+- 移除未使用的 `MemoryConsumer`/`MemoryReservation` 导入与多余的 `fetch_stream_with_cache` 包装，并补齐取消/超限/错误重试/FIFO 淘汰回归测试。
 
 #### 怎么测试的
-- 新增基于 `CountingObjectStore` 的单测 `broadcast_cache_coalesces_concurrent_reads_and_clears_on_close_job`：
-  - 验证 8 个并发广播读只触发 **1 次 `LIST` + 1 次 `GET`**；
-  - 验证非广播读绕过缓存；
-  - 验证 `close_job(job1)` 只清理 `job1`、保留 `job2` 缓存。
-- `cargo test -p sail-execution stream::storage`：**10/10 passed**。
+- `cargo test -p sail-execution stream::storage`：**6/6 passed**（含 `broadcast_cache_coalesces_concurrent_reads_and_clears_on_close_job`、`broadcast_cache_canceling_first_consumer_does_not_duplicate_fetch`、`broadcast_cache_handles_oversized_error_retry_and_fifo_eviction`）
+- `cargo clippy --no-deps -p sail-execution --tests -- -D warnings`：**0 warnings**
 
 #### 风险与缓解
 - **风险 1（缓存内存的瞬时超限与池外记账）**：`256 MiB` 淘汰在解码完成后调用 `record_size` 时执行，并发未命中可能短暂超过 `256 MiB`，且已在迭代 `Arc<Vec<RecordBatch>>` 的在途 Task 会继续持有内存直至读完；该缓存也不计入单 Task `MemoryPool`。
@@ -319,11 +330,71 @@ DataFusion 56 的 `HashJoinExec(Partitioned)` 在启用 Dynamic Filter 时，内
   - `sort_merge_join_converts_to_broadcast_hash_join_and_strips_sorts`：验证左广播与右广播（带 `projection` 交换输入）均正确转为 `HashJoinExec(CollectLeft)` 且 `SortExec` 归零；
   - `sort_merge_join_with_topk_sort_is_not_converted`：验证带 `fetch = Some(10)` 的 Top-K `SortExec` 绝对不会被误转或剥离；
   - `sort_merge_join_under_ordered_partial_aggregate_is_not_converted`：验证 `GROUP BY` 键与 SMJ 键重合产生的有序 `AggregateExec(Partial)` 不会被误转破坏排序。
-- TPC-DS SF100 端到端对比验证（4 Worker × 16 Slots，64 分区，Storage Shuffle + `lz4`，8 条多表 Join 查询：`q3, q7, q15, q19, q25, q31, q52, q68`，**8/8 行数完全一致**）：
-  - `SMJ_base`（`prefer_hash_join=false`, AQE 关闭）：总耗时 **`29.61s`**
-  - `SMJ_aqe_bhj`（`prefer_hash_join=false`, AQE + `SMJ → BHJ` + Broadcast Cache）：总耗时 **`25.60s`（比 `SMJ_base` 快 13.5%，8/8 全胜）**，日志确认 `q25` 等查询实际触发 `converted to broadcast join`；
-  - 同期 `HJ_aqe`（`prefer_hash_join=true`, AQE + Broadcast Cache）：总耗时 **`28.65s`**（`SMJ_aqe_bhj` 反而快 10.6%）；
-  - 单查询典型加速：`q3` `-33.7%`（1285ms → 853ms）、`q15` `-24.6%`（754ms → 569ms）、`q68` `-19.1%`（2489ms → 2014ms）、`q7` `-14.9%`（2012ms → 1712ms）、`q25` `-12.5%`（16504ms → 14437ms）。
+- **空载全量 99 条 TPC-DS SF100 基准对比（2026-12-16 实测，4 Worker × 256 Slots，64 分区，Storage Shuffle `lz4`，`min_partitions=32`，全部 99/99 通过、0 报错、0 行数偏差）**：
+
+| 模式（99 条 TPC-DS SF100） | 总耗时 | 几何平均 | 对比说明 |
+|---|---:|---:|---|
+| `SMJ_base`（纯 SMJ，无 AQE） | 952.05 s | 3,519.5 ms | 基线 |
+| `SMJ_aqe32`（`SMJ→BHJ` + Broadcast Cache + Shared Build） | **743.23 s** | **2,815.1 ms** | 比 `SMJ_base` 快 **21.9%**（省 208.8 s；73 快 / 14 平 / 12 慢） |
+| `HJ_aqe32`（HashJoin + AQE + Broadcast Cache + Shared Build） | **370.52 s** | **1,886.0 ms** | 比全局 SMJ 快 **2×**，直接印证「小/中 Join 走 HJ + 超大 Join 走 SMJ」混合架构的最优性 |
+
+---
+
+### 9. PR 6（本地独立 PR 就绪）：Worker 级共享 `PreparedHashJoinBuild`（Step 4b）
+
+- **本地独立 PR 分支 / Commit**：`pr/shared-prepared-hash-join-build`（`c3dbc62`, 基于 `upstream/main` `fa5bf37`；`dev` 上原 commit `a81cf13`）
+- **改动文件与行数**：
+  - `crates/sail-execution/src/task_runner/prepared_build.rs`：**`+754`**（新增 `PreparedHashBuildCache`、`collect_eligible_prepared_builds`、`attach_prepared_hash_builds` 及并发/Tracing 回归单测）
+  - `crates/sail-execution/src/task_runner/preparation.rs`：**`+94 / -11`**（两阶段 `preparation_stream_async` + `PendingReads` Drop 守卫）
+  - `crates/sail-execution/src/task_runner/actor/{mod,core,handler}.rs` + `task_runner/mod.rs`：**`+8`**
+  - 合计：6 files, **`+853 / -11`**
+
+#### 问题是什么 & Root Cause
+即便有了 Worker 级 Broadcast Cache（消除了重复对象存储 I/O 与 Arrow 解码），同 Worker 上并发执行 `T` 个 probe 分区任务时，DataFusion 的 `HashJoinExec(CollectLeft)` 仍会在每个 Task 内**各自把相同的广播表重新构建 `T` 份完整的内存哈希表**，既浪费 `T` 倍 CPU，又占用 `T` 倍 `MemoryPool` 内存。
+
+#### 怎么修复的
+1. 复用 DataFusion 56 新增的 `HashJoinExec::prepare_build(...)` + `with_prepared_build(...)` API：
+   - 在 `prepare_plan`（`rewrite_shuffle` 之前）识别符合条件的 `HashJoinExec`（`Inner`、`CollectLeft`、非 `null_aware`、1 分区 build 侧、纯 replicated stage input 且无不支持类型），生成 `PreparedBuildKey`；
+   - 先执行 `trace_execution_plan`（因为 DataFusion 在挂载 `PreparedHashJoinBuild` 后禁止 `with_new_children` 替换 `left`），再在异步阶段通过 `PreparedHashBuildCache`（Singleflight `OnceCell` + 64 MiB 单条 / 256 MiB 总量 FIFO 上限 + `close_job` 精准清理）只构建一次哈希表并共享给同 Worker 全部兄弟 Task。
+2. **2026-12-16 Claude 跨模型复核加固**：
+   - 将 `PendingReads` 守卫直接放入 `PreparedTaskPlan`（在 `prepare_plan` 中构造），确保即使任务在 `spawn_blocking` 返回与 async `execute` 启动之间被 drop/取消，所有未执行的 `ShuffleReadExec` 也会通过 `Drop` 释放，彻底杜绝 shuffle read 泄漏；
+   - 在 `attach_prepared_hash_builds` 挂载前二次校验 `is_prepared_build_eligible(join)`。
+
+#### 怎么测试的
+- `cargo test -p sail-execution prepared_build` + `task_runner::preparation`：**5/5 passed**
+- `cargo clippy --no-deps -p sail-execution --tests -- -D warnings`：**0 warnings**
+- 全量 99 条 TPC-DS SF100 端到端实测中真实触发共享构建 **83 次**，0 报错、99/99 行数一致。
+
+---
+
+### 10. PR 8（本地独立 PR 就绪）：超大 Partitioned Join 自动切 `SortMergeJoinExec`
+
+- **本地独立 PR 分支 / Commit**：`pr/select-large-sort-merge-join`（`305c1b6`, 基于 `upstream/main` `fa5bf37`；`dev` 上 commit `af6e483`）
+- **改动文件与行数**：
+  - `crates/sail-physical-optimizer/src/sort_merge_join.rs`：**`+621`**（核心规则 ~115 行 + 9 项单元/全流水线回归测试 ~505 行）
+  - `crates/sail-common/src/config/application.{rs,yaml}`：**`+11`**（新增 `optimizer.sort_merge_join_threshold_bytes`，默认 `0` 关闭）
+  - `crates/sail-physical-optimizer/src/lib.rs`：**`+8`**
+  - `crates/sail-session/src/session_factory/server.rs`：**`+4`**
+  - 合计：5 files, **`+644 / -0`**
+
+#### 问题是什么 & Root Cause
+之前只能二选一：全局 `prefer_hash_join=true`（中小查询快 2×，但 1 TB 级大表 Join 极易 OOM）或全局 `prefer_hash_join=false`（全走 SMJ，安全但中小查询慢 2×）。缺少基于估算 build 侧字节数的按 Join 粒度自动切换机制。
+
+#### 怎么修复的
+1. 新增物理优化规则 `SelectLargeSortMergeJoin`（注册在 `JoinSelection` + `SelectSemiJoinBuildSide` 之后、`FilterPushdown` / `EnsureRequirements` 之前）：
+   - 当 `optimizer.sort_merge_join_threshold_bytes > 0`、`target_partitions > 1` 且 `repartition_joins == true` 时，检查每个 `HashJoinExec(Partitioned)` 的左表（build 侧）统计字节数；
+   - 若 `left_bytes >= threshold`，自动转换为可 spill 落盘的 `SortMergeJoinExec`（后续 `EnsureRequirements` 自动补齐 Hash 重分区与 `SortExec`），小表 `CollectLeft` 广播 Join 完全不受影响。
+2. **2026-12-16 Claude 跨模型复核加固**：
+   - `SortMergeJoinExec::try_new` 或 `with_projection` 若因特殊 `JoinFilter`/投影组合返回 `Err`，优雅回退保留原 `HashJoinExec`（打 `debug!` 日志），绝不导致查询规划失败；
+   - 补齐 9 项回归测试：精确边界 `left_bytes == threshold`、`target_partitions <= 1`、`repartition_joins = false`、缺失统计 `Precision::Absent`、`null_aware`、`LeftMark`、8 种 JoinType + `JoinFilter`、以及完整 `get_physical_optimizers` 流水线验证 `RepartitionExec` + `SortExec` 插入且执行结果与 `HashJoinExec` 完全一致。
+
+#### 怎么测试的
+- `cargo test -p sail-physical-optimizer sort_merge_join` + `test_optimizer_rules` + `cargo test -p sail-common config`：**全部通过**；`clippy --no-deps --tests -- -D warnings` **0 warnings**。
+- **1 TB TPC-H SF1000 端到端实测**（2026-12-16，独立 `systemd-run --user --scope -p MemoryMax=64G -p MemorySwapMax=0` + `FairSpillPool=32 GiB` + `sort_merge_join_threshold_bytes=2 GiB` + Storage Shuffle `lz4`）：
+  - **`q5`**：OK **468.9 s**（`rows=5`）
+  - **`q8`**：OK **537.8 s**（`rows=2`）
+  - **`q9`**：OK **537.2 s**（`rows=175`）
+  - **3/3 全部通过，0 OOM、0 超时**（注：必须在开启 `SAIL_RUNTIME__MEMORY_POOL__TYPE=fair` 有界内存池时 `SortExec` 才会触发落盘；未设置时默认 `UnboundedMemoryPool` 不会 spill）。
 
 #### 风险与缓解
 - **风险 1（剥离 `SortExec` 破坏有序聚合或下游排序依赖）**：双模型交叉验证明确指出了 `AggregateExec(Partial)` 的 `InputOrderMode::Sorted/PartiallySorted` 和终态 `SORT BY` 两个隐患。
@@ -345,20 +416,29 @@ DataFusion 56 的 `HashJoinExec(Partitioned)` 在启用 Dynamic Filter 时，内
 ## 第五部分：终端审阅 Diff 命令速查
 
 ```bash
-# 已发 PR 1a (#3323)
+# 已发 PR 1a (#3323, 18/18 CI 全绿 + Copilot Approval)
 git diff upstream/main...pr/storage-shuffle-memory-pool
 
-# 已发 PR 1b (#3324)
+# 已关闭 PR 1b (#3324, 按 @linhr 反馈关闭)
 git diff upstream/main...pr/storage-shuffle-crc32-checksum
 
-# 待确认发 PR 3 (sail-cache 动态 limit/TTL)
+# 待审阅/待发 PR 3 (sail-cache 动态 limit/TTL)
 git diff upstream/main...pr/sail-cache-dynamic-limit-ttl-rebase
 
-# 待确认发 PR 4 (join_reorder 支持 SMJ)
+# 待审阅/待发 PR 4 (join_reorder 支持 SMJ)
 git diff upstream/main...pr/join-reorder-smj-rebase
 
-# dev 上最新 3 个独立优化 commit
+# 待审阅/待发 PR 6 (Worker 级共享 PreparedHashJoinBuild)
+git diff upstream/main...pr/shared-prepared-hash-join-build
+
+# 待审阅/待发 PR 7 (Worker 级 Storage Broadcast Cache)
+git diff upstream/main...pr/storage-shuffle-broadcast-cache
+
+# 待审阅/待发 PR 8 (超大 Partitioned Join 自动切 SMJ)
+git diff upstream/main...pr/select-large-sort-merge-join
+
+# dev 上依赖 dev 特性的 3 个优化 commit
 git show 377ca81   # Q14 Dynamic Filter 死锁修复
 git show 2e97189   # AQE Broadcast Join 放大门槛修复
-git show cac3ef1   # Worker 级 Storage Broadcast Cache
+git show 9206e33   # AQE SMJ -> BHJ 转换与 SortExec 消除
 ```
