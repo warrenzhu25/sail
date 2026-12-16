@@ -1256,6 +1256,17 @@
     Hash join is generally faster but can require substantially more memory.
   experimental: true
 
+- key: optimizer.sort_merge_join_threshold_bytes
+  type: number
+  default: "0"
+  description: |
+    When greater than 0, partitioned hash joins whose estimated build-side size in bytes
+    meets or exceeds this threshold are converted into spillable sort-merge joins.
+    Small broadcast (`CollectLeft`) joins are unaffected. Converting large joins to
+    sort-merge joins bounds memory usage via disk spilling, though it forgoes hash-join
+    optimizations such as dynamic filter pushdown.
+  experimental: true
+
 - key: optimizer.broadcast_join_threshold_bytes
   type: number
   default: "10485760"
