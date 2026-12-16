@@ -22,6 +22,9 @@
 | **8** | AQE `SMJ → BHJ` 转换与 `SortExec` 消除 | **保留在 `dev`**（依赖 `adaptive.rs`） | `9206e33` / `d5048db`（99/99 TPC-DS SF100 `-21.9%`） | 1 file, `+347 / -70` |
 | **9** | Worker 级共享 `PreparedHashJoinBuild`（PR 6） | **本地独立 PR 就绪** | `pr/shared-prepared-hash-join-build` (`c3dbc62`) | 6 files, `+853 / -11` |
 | **10** | 超大 Partitioned Join 自动切 SMJ（PR 8） | **本地独立 PR 就绪** | `pr/select-large-sort-merge-join` (`305c1b6`, `dev`: `af6e483`) | 5 files, `+644 / -0` |
+| **11** | Delta Lake `.files` 元数据表（PR 5） | **本地独立 PR 就绪** | `pr/delta-files-rebase` (`acb1fa5`) | 4 files, `+921 / -7` |
+| **12** | Storage Shuffle 流式读写（Multipart + `StreamDecoder`） | **已合入 `dev`**（可独立拆 PR） | `aafec1e`（SF1000 峰值 RSS `-37%`） | 1 file, `+455 / -207` |
+| **13** | AQE Worker 级广播放大核算 + SMJ Skew 单测 | **已合入 `dev`**（依赖 `adaptive.rs`） | `1ab2eff`（17/17 单测） | 4 files, `+162 / -10` |
 
 ---
 
@@ -390,11 +393,38 @@ DataFusion 56 的 `HashJoinExec(Partitioned)` 在启用 Dynamic Filter 时，内
 
 #### 怎么测试的
 - `cargo test -p sail-physical-optimizer sort_merge_join` + `test_optimizer_rules` + `cargo test -p sail-common config`：**全部通过**；`clippy --no-deps --tests -- -D warnings` **0 warnings**。
-- **1 TB TPC-H SF1000 端到端实测**（2026-12-16，独立 `systemd-run --user --scope -p MemoryMax=64G -p MemorySwapMax=0` + `FairSpillPool=32 GiB` + `sort_merge_join_threshold_bytes=2 GiB` + Storage Shuffle `lz4`）：
-  - **`q5`**：OK **468.9 s**（`rows=5`）
-  - **`q8`**：OK **537.8 s**（`rows=2`）
-  - **`q9`**：OK **537.2 s**（`rows=175`）
-  - **3/3 全部通过，0 OOM、0 超时**（注：必须在开启 `SAIL_RUNTIME__MEMORY_POOL__TYPE=fair` 有界内存池时 `SortExec` 才会触发落盘；未设置时默认 `UnboundedMemoryPool` 不会 spill）。
+- **1 TB TPC-H SF1000 端到端实测与瓶颈优化**（2026-12-16，独立 `systemd-run --user --scope -p MemoryMax=64G -p MemorySwapMax=0` + `FairSpillPool=32 GiB` + Storage Shuffle `lz4`）：
+  - 全量验证（`sort_merge_join_threshold_bytes=2 GiB`）：**`q5` 468.9 s (`rows=5`) / `q8` 537.8 s (`rows=2`) / `q9` 537.2 s (`rows=175`)**，**3/3 全部通过，0 OOM、0 超时**（注：必须开启 `SAIL_RUNTIME__MEMORY_POOL__TYPE=fair` 有界内存池，`SortExec` 才会触发落盘）。
+  - 结合 **Storage Shuffle 流式读写（`aafec1e`）+ Worker 级 AQE（`1ab2eff`）+ 调优阈值（`SMJ>=10 GiB`, `AQE Bcast<=64 MiB`）** 对 `q5` 做 `/usr/bin/time -v` 前后对比：
+    - 峰值 RSS：从流式前的 ~38 GiB 降至 **23.67–24.07 GiB**（`Swaps: 0`，`Major page faults: 0`）；
+    - 耗时：**485.1 s → 384.5 s（-20.8%，省 100.7 s）**；
+    - 写盘量：**206.3 GiB → 114.0 GiB（-44.7%，省 92.3 GiB）**；读盘量：**361.6 GiB → 285.9 GiB（-20.9%）**；用户态 CPU **-36.6%**（避免对 3.4 GiB 的过滤后 `orders` 错切 SMJ 导致 60 亿行 `lineitem` 全量外排）。
+
+---
+
+### 11. PR 5（本地独立 PR 就绪）：Delta Lake `.files` 元数据检查表
+
+- **本地独立 PR 分支 / Commit**：`pr/delta-files-rebase`（`acb1fa5`, 基于 `upstream/main` `fa5bf37`）
+- **改动文件与行数**：`crates/sail-delta-lake/src/inspection/{files,mod}.rs`、`lake_source.rs`、`spec/inspection.rs`（4 files, `+921 / -7`）
+- **验证与 Claude 复核**：已修复 `TableProvider` 非测试 build 未用导入与 `pub(crate)` 可见性收窄；`cargo clippy --no-deps -p sail-delta-lake --lib -- -D warnings` 与 `--tests` 双路 **0 warnings**，4/4 inspection 单测通过。
+
+---
+
+### 12. Storage Shuffle 流式读写（Multipart 写 + Arrow `StreamDecoder` 读）
+
+- **Commit**：`aafec1e`（已合入 `dev`，响应 `@linhr` 在 #3324 中提出的标准 Arrow IPC + 流式读写方向）
+- **核心改动**（`crates/sail-execution/src/stream/storage/core.rs`）：
+  - **写端**：移除自定义 `SAILSHF1` 帧头，输出纯标准 Arrow IPC 流；小文件（`< 5 MiB`）保持单次 `put()` 零额外 RPC 开销，大文件自动升级 `store.put_multipart()` 按 **5 MiB** 分块流式上传并实时归零 `MemoryReservation`；`complete()` 失败与 `Drop` 时均自动取消在途 multipart upload 防止孤儿分片泄漏。
+  - **读端**：改为 `GetResult::into_stream()` + `arrow::ipc::reader::StreamDecoder` + 零拷贝 `Buffer::from(chunk)` 增量解码，不再一次性把 128 MiB 对象全读入内存。
+- **验证**：`cargo test -p sail-execution stream::storage` **10/10 passed**（含 17 字节非对齐分块流式读、`CountingUpload` multipart 分片/abort/`Drop` 计数与截断流报错）；1 TB SF1000 `q5` 峰值 RSS 降至 **23.67 GiB**。
+
+---
+
+### 13. AQE Worker 级广播放大核算 + SMJ Skew Join 回归测试
+
+- **Commit**：`1ab2eff`（已合入 `dev`）
+- **核心改动**：在 `AdaptiveCoalesceOptions` 增加 `broadcast_workers`（取集群 Worker 上限），`convert_to_broadcast_join` 的广播放大系数从 `n` 升级为 `min(n, broadcast_workers)`（反映 4a Broadcast Cache + 4b 共享 `PreparedHashJoinBuild` 的真实每 Worker 一次读/建成本）；补充 `sort_merge_join_skew_join_splits_skewed_partition` 与 `adaptive_broadcast_join_uses_worker_amplification_factor` 回归测试。
+- **验证**：`cargo test -p sail-execution driver::job_scheduler::adaptive` **17/17 passed**。
 
 #### 风险与缓解
 - **风险 1（剥离 `SortExec` 破坏有序聚合或下游排序依赖）**：双模型交叉验证明确指出了 `AggregateExec(Partial)` 的 `InputOrderMode::Sorted/PartiallySorted` 和终态 `SORT BY` 两个隐患。
@@ -408,8 +438,7 @@ DataFusion 56 的 `HashJoinExec(Partitioned)` 在启用 Dynamic Filter 时，内
 
 1. **PR 2（`local-process-cluster` 默认 `task_stream_memory_limit`，原 commit `3c9858f`）**
    - **原因**：`ExecutionMode::LocalProcessCluster` 仅存在于 `dev`，尚未合入 `upstream/main`，无法独立开 PR，随 `local-process-cluster` 特性一起保留在 `dev`。
-2. **PR 5（`delta-lake` `.files` 表，原 commit `b1549e9`）**
-   - **状态**：已在 `wt-5` (`pr/delta-files-rebase`) cherry-pick 到 `upstream/main`，仅剩 `crates/sail-delta-lake/src/lake_source.rs` 1 处合并冲突（需同时保留 HEAD 的 `with_metadata_columns` 和 `b1549e9` 的 `relation_provider`），待本轮 SMJ→BHJ E2E 验证完成后继续解决冲突并走双模型交叉验证。
+2. **PR 5（`delta-lake` `.files` 表）**：已于 2026-12-16 完成 rebase、Claude 跨模型复核与 `--lib`/`--tests` 双路 `clippy -D warnings` 验收（见第 11 节，`pr/delta-files-rebase` `acb1fa5`），已移入「本地独立 PR 就绪」队列。
 
 ---
 
@@ -428,6 +457,9 @@ git diff upstream/main...pr/sail-cache-dynamic-limit-ttl-rebase
 # 待审阅/待发 PR 4 (join_reorder 支持 SMJ)
 git diff upstream/main...pr/join-reorder-smj-rebase
 
+# 待审阅/待发 PR 5 (Delta Lake .files 元数据表)
+git diff upstream/main...pr/delta-files-rebase
+
 # 待审阅/待发 PR 6 (Worker 级共享 PreparedHashJoinBuild)
 git diff upstream/main...pr/shared-prepared-hash-join-build
 
@@ -437,8 +469,10 @@ git diff upstream/main...pr/storage-shuffle-broadcast-cache
 # 待审阅/待发 PR 8 (超大 Partitioned Join 自动切 SMJ)
 git diff upstream/main...pr/select-large-sort-merge-join
 
-# dev 上依赖 dev 特性的 3 个优化 commit
+# dev 上最新优化 commit
 git show 377ca81   # Q14 Dynamic Filter 死锁修复
 git show 2e97189   # AQE Broadcast Join 放大门槛修复
 git show 9206e33   # AQE SMJ -> BHJ 转换与 SortExec 消除
+git show aafec1e   # Storage Shuffle 流式读写 (Multipart + StreamDecoder)
+git show 1ab2eff   # AQE Worker 级广播放大核算 + SMJ Skew 单测
 ```
