@@ -1,21 +1,21 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::collections::{HashMap, VecDeque};
-use std::io::Cursor;
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 use datafusion::arrow::array::RecordBatch;
+use datafusion::arrow::buffer::Buffer;
 use datafusion::arrow::datatypes::SchemaRef;
-use datafusion::arrow::error::ArrowError;
-use datafusion::arrow::ipc::reader::StreamReader;
+use datafusion::arrow::ipc::reader::StreamDecoder;
 use datafusion::arrow::ipc::writer::{IpcWriteOptions, StreamWriter};
 use datafusion::common::{DataFusionError, Result};
 use datafusion::execution::TaskContext;
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
+use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
 use object_store::path::Path;
-use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
+use object_store::{MultipartUpload, ObjectStore, ObjectStoreExt, PutPayload};
 use tokio::sync::OnceCell;
 use url::Url;
 
@@ -27,8 +27,10 @@ use crate::stream::reader::TaskStreamSource;
 use crate::stream::writer::{TaskStreamChannelSink, TaskStreamWriteState};
 use crate::task::definition::FileSlice;
 
-const STORAGE_FRAME_MAGIC: &[u8; 8] = b"SAILSHF1";
-const STORAGE_FRAME_HEADER_LEN: usize = STORAGE_FRAME_MAGIC.len() + std::mem::size_of::<u32>();
+/// Default multipart upload chunk threshold (5 MiB, matching S3's minimum part size).
+/// Files smaller than this threshold are written with a single `put()` RPC; larger files
+/// promote to `put_multipart()` and stream chunks incrementally to bound write memory.
+const DEFAULT_MULTIPART_CHUNK_SIZE: usize = 5 * 1024 * 1024;
 const MAX_BROADCAST_CACHE_ENTRY_BYTES: usize = 64 * 1024 * 1024;
 const MAX_BROADCAST_CACHE_TOTAL_BYTES: usize = 256 * 1024 * 1024;
 
@@ -298,34 +300,52 @@ impl StorageStreamManager {
                     StorageReadState {
                         store: Arc::clone(&store),
                         locations: locations.into_iter(),
-                        reader: None,
+                        byte_stream: None,
+                        decoder: StreamDecoder::new(),
+                        pending: Buffer::from(&[][..]),
                     },
                     |mut state| async move {
                         loop {
-                            if let Some(reader) = state.reader.as_mut() {
-                                match reader.next() {
-                                    Some(Ok(batch)) => return Ok(Some((batch, state))),
+                            if let Some(byte_stream) = state.byte_stream.as_mut() {
+                                match state.decoder.decode(&mut state.pending) {
+                                    Ok(Some(batch)) => return Ok(Some((batch, state))),
+                                    Ok(None) => {}
+                                    Err(error) => {
+                                        return Err(TaskStreamError::External(Arc::new(error)));
+                                    }
+                                }
+                                match byte_stream.next().await {
+                                    Some(Ok(chunk)) => {
+                                        if !chunk.is_empty() {
+                                            state.pending = Buffer::from(chunk);
+                                        }
+                                    }
                                     Some(Err(error)) => {
                                         return Err(TaskStreamError::External(Arc::new(error)));
                                     }
-                                    None => state.reader = None,
+                                    None => {
+                                        state
+                                            .decoder
+                                            .finish()
+                                            .map_err(|e| TaskStreamError::External(Arc::new(e)))?;
+                                        state.byte_stream = None;
+                                        state.pending = Buffer::from(&[][..]);
+                                    }
                                 }
+                                continue;
                             }
                             let Some(location) = state.locations.next() else {
                                 return Ok(None);
                             };
-                            let bytes = state
+                            let byte_stream = state
                                 .store
                                 .get(&location)
                                 .await
                                 .map_err(|e| TaskStreamError::External(Arc::new(e)))?
-                                .bytes()
-                                .await
-                                .map_err(|e| TaskStreamError::External(Arc::new(e)))?;
-                            let payload = decode_storage_frame(bytes, &location)?;
-                            let reader = StreamReader::try_new(Cursor::new(payload), None)
-                                .map_err(|e| TaskStreamError::External(Arc::new(e)))?;
-                            state.reader = Some(Box::new(reader));
+                                .into_stream();
+                            state.byte_stream = Some(byte_stream);
+                            state.decoder = StreamDecoder::new();
+                            state.pending = Buffer::from(&[][..]);
                         }
                     },
                 )),
@@ -401,11 +421,10 @@ impl StorageStreamManager {
 struct StorageReadState {
     store: Arc<dyn ObjectStore>,
     locations: std::vec::IntoIter<Path>,
-    reader: Option<StorageBatchReader>,
+    byte_stream: Option<BoxStream<'static, object_store::Result<Bytes>>>,
+    decoder: StreamDecoder,
+    pending: Buffer,
 }
-
-type StorageBatchReader =
-    Box<dyn Iterator<Item = std::result::Result<RecordBatch, ArrowError>> + Send>;
 
 struct StorageStreamSink {
     store: Arc<dyn ObjectStore>,
@@ -413,7 +432,10 @@ struct StorageStreamSink {
     schema: SchemaRef,
     options: IpcWriteOptions,
     max_file_size: usize,
+    chunk_size: usize,
     writer: Option<StreamWriter<Vec<u8>>>,
+    upload: Option<Box<dyn MultipartUpload>>,
+    written_file_bytes: usize,
     file_index: usize,
     has_batches: bool,
     reservation: MemoryReservation,
@@ -428,77 +450,182 @@ impl StorageStreamSink {
         max_file_size: usize,
         reservation: MemoryReservation,
     ) -> Self {
+        Self::with_chunk_size(
+            store,
+            prefix,
+            schema,
+            options,
+            max_file_size,
+            DEFAULT_MULTIPART_CHUNK_SIZE,
+            reservation,
+        )
+    }
+
+    fn with_chunk_size(
+        store: Arc<dyn ObjectStore>,
+        prefix: Path,
+        schema: SchemaRef,
+        options: IpcWriteOptions,
+        max_file_size: usize,
+        chunk_size: usize,
+        reservation: MemoryReservation,
+    ) -> Self {
         Self {
             store,
             prefix,
             schema,
             options,
             max_file_size,
+            chunk_size: chunk_size.max(1),
             writer: None,
+            upload: None,
+            written_file_bytes: 0,
             file_index: 0,
             has_batches: false,
             reservation,
         }
     }
 
+    fn current_file_path(&self) -> Path {
+        self.prefix
+            .clone()
+            .join(format!("part-{:020}.arrow", self.file_index))
+    }
+
     fn new_writer(&self) -> Result<StreamWriter<Vec<u8>>> {
-        let mut buffer = Vec::new();
-        buffer.extend_from_slice(&[0u8; STORAGE_FRAME_HEADER_LEN]);
-        StreamWriter::try_new_with_options(buffer, self.schema.as_ref(), self.options.clone())
+        StreamWriter::try_new_with_options(Vec::new(), self.schema.as_ref(), self.options.clone())
             .map_err(|e| DataFusionError::External(Box::new(e)))
     }
 
-    fn update_reservation(&mut self, buffer_size: usize) -> Result<()> {
-        let reserved = self.reservation.size();
-        if buffer_size > reserved {
-            if let Err(error) = self.reservation.try_grow(buffer_size - reserved) {
-                self.writer = None;
-                self.has_batches = false;
-                self.reservation.free();
-                return Err(error);
-            }
-        } else if buffer_size < reserved {
-            self.reservation.shrink(reserved - buffer_size);
+    fn clear_buffer(&mut self) {
+        self.writer = None;
+        self.has_batches = false;
+        self.written_file_bytes = 0;
+        self.reservation.free();
+    }
+
+    async fn abort_active_upload(&mut self) {
+        if let Some(mut upload) = self.upload.take() {
+            let _ = upload.abort().await;
         }
+        self.clear_buffer();
+    }
+
+    async fn update_reservation(&mut self, buffer_bytes: usize) -> Result<()> {
+        if let Err(error) = self.reservation.try_resize(buffer_bytes) {
+            self.abort_active_upload().await;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    async fn flush_multipart_chunk(&mut self) -> Result<()> {
+        let chunk = {
+            let Some(writer) = self.writer.as_mut() else {
+                return Ok(());
+            };
+            std::mem::take(writer.get_mut())
+        };
+        if chunk.is_empty() {
+            return Ok(());
+        }
+        let chunk_len = chunk.len();
+        if self.upload.is_none() {
+            let path = self.current_file_path();
+            match self.store.put_multipart(&path).await {
+                Ok(upload) => self.upload = Some(upload),
+                Err(error) => {
+                    drop(chunk);
+                    self.clear_buffer();
+                    return Err(DataFusionError::External(Box::new(error)));
+                }
+            }
+        }
+        let Some(upload) = self.upload.as_mut() else {
+            drop(chunk);
+            self.clear_buffer();
+            return Err(DataFusionError::Internal(
+                "storage shuffle multipart upload is not present".to_string(),
+            ));
+        };
+        let put_result = upload
+            .put_part(PutPayload::from(chunk))
+            .await
+            .map_err(|e| DataFusionError::External(Box::new(e)));
+        self.reservation.free();
+        if let Err(error) = put_result {
+            self.abort_active_upload().await;
+            return Err(error);
+        }
+        self.written_file_bytes = self.written_file_bytes.saturating_add(chunk_len);
         Ok(())
     }
 
     async fn flush_file(&mut self) -> Result<()> {
         if !self.has_batches {
-            self.writer = None;
-            self.reservation.free();
+            self.abort_active_upload().await;
             return Ok(());
         }
-        let mut writer = self.writer.take().ok_or_else(|| {
-            DataFusionError::Internal("storage shuffle writer is not present".to_string())
-        })?;
+        let Some(mut writer) = self.writer.take() else {
+            self.abort_active_upload().await;
+            return Err(DataFusionError::Internal(
+                "storage shuffle writer is not present".to_string(),
+            ));
+        };
         self.has_batches = false;
-        let finish_result = writer
-            .finish()
-            .map_err(|e| DataFusionError::External(Box::new(e)));
-        if let Err(error) = finish_result {
-            self.reservation.free();
-            return Err(error);
+        if let Err(error) = writer.finish() {
+            drop(writer);
+            self.abort_active_upload().await;
+            return Err(DataFusionError::External(Box::new(error)));
         }
-        let mut bytes = match writer.into_inner() {
+        let bytes = match writer.into_inner() {
             Ok(bytes) => bytes,
             Err(error) => {
-                self.reservation.free();
+                self.abort_active_upload().await;
                 return Err(DataFusionError::External(Box::new(error)));
             }
         };
-        finalize_storage_frame(&mut bytes)?;
-        let path = self
-            .prefix
-            .clone()
-            .join(format!("part-{:020}.arrow", self.file_index));
-        let put_result = self
-            .store
-            .put(&path, PutPayload::from(bytes))
-            .await
-            .map_err(|e| DataFusionError::External(Box::new(e)));
+        if let Err(error) = self.reservation.try_resize(bytes.capacity()) {
+            drop(bytes);
+            self.abort_active_upload().await;
+            return Err(error);
+        }
+
+        let result = if let Some(mut upload) = self.upload.take() {
+            let tail_res = if !bytes.is_empty() {
+                upload
+                    .put_part(PutPayload::from(bytes))
+                    .await
+                    .map_err(|e| DataFusionError::External(Box::new(e)))
+            } else {
+                drop(bytes);
+                Ok(())
+            };
+            match tail_res {
+                Ok(()) => match upload.complete().await {
+                    Ok(_) => Ok(()),
+                    Err(err) => {
+                        let _ = upload.abort().await;
+                        Err(DataFusionError::External(Box::new(err)))
+                    }
+                },
+                Err(err) => {
+                    let _ = upload.abort().await;
+                    Err(err)
+                }
+            }
+        } else {
+            let path = self.current_file_path();
+            self.store
+                .put(&path, PutPayload::from(bytes))
+                .await
+                .map(|_| ())
+                .map_err(|e| DataFusionError::External(Box::new(e)))
+        };
+
+        self.written_file_bytes = 0;
         self.reservation.free();
-        put_result?;
+        result?;
         self.file_index += 1;
         Ok(())
     }
@@ -506,8 +633,14 @@ impl StorageStreamSink {
 
 impl Drop for StorageStreamSink {
     fn drop(&mut self) {
-        self.writer = None;
-        self.reservation.free();
+        if let Some(mut upload) = self.upload.take()
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            handle.spawn(async move {
+                let _ = upload.abort().await;
+            });
+        }
+        self.clear_buffer();
     }
 }
 
@@ -517,19 +650,24 @@ impl TaskStreamChannelSink for StorageStreamSink {
         if self.writer.is_none() {
             self.writer = Some(self.new_writer()?);
         }
-        let buffer_size = {
+        let (buffer_len, buffer_capacity) = {
             let writer = self.writer.as_mut().ok_or_else(|| {
                 DataFusionError::Internal("storage shuffle writer is not present".to_string())
             })?;
-            writer
-                .write(&batch)
-                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            if let Err(error) = writer.write(&batch) {
+                self.abort_active_upload().await;
+                return Err(DataFusionError::External(Box::new(error)));
+            }
             self.has_batches = true;
-            writer.get_ref().len()
+            let buf = writer.get_ref();
+            (buf.len(), buf.capacity())
         };
-        self.update_reservation(buffer_size)?;
-        if buffer_size >= self.max_file_size {
+        self.update_reservation(buffer_capacity).await?;
+        let total_file_bytes = self.written_file_bytes.saturating_add(buffer_len);
+        if total_file_bytes >= self.max_file_size {
             self.flush_file().await?;
+        } else if buffer_len >= self.chunk_size {
+            self.flush_multipart_chunk().await?;
         }
         Ok(TaskStreamWriteState::Active)
     }
@@ -539,9 +677,7 @@ impl TaskStreamChannelSink for StorageStreamSink {
     }
 
     async fn abort(mut self: Box<Self>) -> Result<()> {
-        self.writer = None;
-        self.has_batches = false;
-        self.reservation.free();
+        self.abort_active_upload().await;
         let locations = self
             .store
             .list(Some(&self.prefix))
@@ -554,54 +690,6 @@ impl TaskStreamChannelSink for StorageStreamSink {
             .map_err(|e| DataFusionError::External(Box::new(e)))?;
         Ok(())
     }
-}
-
-fn finalize_storage_frame(bytes: &mut [u8]) -> Result<()> {
-    if bytes.len() < STORAGE_FRAME_HEADER_LEN {
-        return Err(DataFusionError::Internal(format!(
-            "storage shuffle frame buffer too small: {} bytes",
-            bytes.len()
-        )));
-    }
-    let checksum = crc32fast::hash(&bytes[STORAGE_FRAME_HEADER_LEN..]);
-    bytes[..STORAGE_FRAME_MAGIC.len()].copy_from_slice(STORAGE_FRAME_MAGIC);
-    bytes[STORAGE_FRAME_MAGIC.len()..STORAGE_FRAME_HEADER_LEN]
-        .copy_from_slice(&checksum.to_le_bytes());
-    Ok(())
-}
-
-fn decode_storage_frame(
-    bytes: Bytes,
-    location: &Path,
-) -> std::result::Result<Bytes, TaskStreamError> {
-    if !bytes.starts_with(STORAGE_FRAME_MAGIC) {
-        return Ok(bytes);
-    }
-    if bytes.len() < STORAGE_FRAME_HEADER_LEN {
-        return Err(TaskStreamError::External(Arc::new(
-            DataFusionError::IoError(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!(
-                    "storage shuffle checksum mismatch: truncated frame header ({} bytes) for {location}",
-                    bytes.len()
-                ),
-            )),
-        )));
-    }
-    let expected = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
-    let payload = bytes.slice(STORAGE_FRAME_HEADER_LEN..);
-    let actual = crc32fast::hash(&payload);
-    if actual != expected {
-        return Err(TaskStreamError::External(Arc::new(
-            DataFusionError::IoError(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!(
-                    "storage shuffle checksum mismatch for {location}: expected {expected:08x}, actual {actual:08x}"
-                ),
-            )),
-        )));
-    }
-    Ok(payload)
 }
 
 fn stream_prefix(url: &Url, key: &TaskStreamKey, session_id: &str) -> ExecutionResult<Path> {
@@ -640,7 +728,6 @@ mod tests {
     use datafusion::execution::runtime_env::RuntimeEnvBuilder;
     use datafusion::prelude::SessionConfig;
     use object_store::memory::InMemory;
-    use sail_common_datafusion::error::CommonErrorCause;
 
     use super::*;
 
@@ -717,7 +804,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn round_trip_with_checksum_uncompressed_and_compressed() {
+    async fn round_trip_streaming_uncompressed_and_compressed() {
         for compression in [
             ShuffleCompression::None,
             ShuffleCompression::Lz4,
@@ -748,11 +835,11 @@ mod tests {
             sink.commit().await.unwrap();
             assert_eq!(pool.reserved(), 0);
 
-            // Stored object starts with the integrity frame magic header.
+            // Stored object is a standard Arrow IPC stream (starts with continuation marker).
             let (_, prefix) = manager.store_and_prefix(&key, &context).unwrap();
             let file_path = prefix.join("part-00000000000000000000.arrow");
             let stored = store.get(&file_path).await.unwrap().bytes().await.unwrap();
-            assert!(stored.starts_with(STORAGE_FRAME_MAGIC));
+            assert_eq!(&stored[..4], &[0xFF, 0xFF, 0xFF, 0xFF]);
 
             let actual = manager
                 .fetch_stream(key, None, schema, &context)
@@ -764,103 +851,265 @@ mod tests {
         }
     }
 
+    #[derive(Debug)]
+    struct CountingUpload {
+        inner: Box<dyn MultipartUpload>,
+        part_calls: Arc<std::sync::atomic::AtomicUsize>,
+        abort_calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[tonic::async_trait]
+    impl MultipartUpload for CountingUpload {
+        fn put_part(&mut self, data: PutPayload) -> object_store::UploadPart {
+            self.part_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.put_part(data)
+        }
+
+        async fn complete(&mut self) -> object_store::Result<object_store::PutResult> {
+            self.inner.complete().await
+        }
+
+        async fn abort(&mut self) -> object_store::Result<()> {
+            self.abort_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.abort().await
+        }
+    }
+
+    #[derive(Debug)]
+    struct ChunkedObjectStore {
+        inner: Arc<InMemory>,
+        read_chunk_bytes: usize,
+        multipart_calls: std::sync::atomic::AtomicUsize,
+        put_calls: std::sync::atomic::AtomicUsize,
+        part_calls: Arc<std::sync::atomic::AtomicUsize>,
+        abort_calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl std::fmt::Display for ChunkedObjectStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "ChunkedObjectStore")
+        }
+    }
+
+    #[tonic::async_trait]
+    impl ObjectStore for ChunkedObjectStore {
+        async fn put_opts(
+            &self,
+            location: &Path,
+            payload: PutPayload,
+            opts: object_store::PutOptions,
+        ) -> object_store::Result<object_store::PutResult> {
+            self.put_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.put_opts(location, payload, opts).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            location: &Path,
+            opts: object_store::PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn MultipartUpload>> {
+            self.multipart_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let inner = self.inner.put_multipart_opts(location, opts).await?;
+            Ok(Box::new(CountingUpload {
+                inner,
+                part_calls: Arc::clone(&self.part_calls),
+                abort_calls: Arc::clone(&self.abort_calls),
+            }))
+        }
+
+        async fn get_opts(
+            &self,
+            location: &Path,
+            options: object_store::GetOptions,
+        ) -> object_store::Result<object_store::GetResult> {
+            let res = self.inner.get_opts(location, options).await?;
+            let meta = res.meta.clone();
+            let range = res.range.clone();
+            let attributes = res.attributes.clone();
+            let extensions = res.extensions.clone();
+            let full = res.bytes().await?;
+            let step = self.read_chunk_bytes.max(1);
+            let chunks: Vec<object_store::Result<Bytes>> = (0..full.len())
+                .step_by(step)
+                .map(|start| Ok(full.slice(start..(start + step).min(full.len()))))
+                .collect();
+            Ok(object_store::GetResult {
+                payload: object_store::GetResultPayload::Stream(Box::pin(futures::stream::iter(
+                    chunks,
+                ))),
+                meta,
+                range,
+                attributes,
+                extensions,
+            })
+        }
+
+        fn delete_stream(
+            &self,
+            locations: BoxStream<'static, object_store::Result<Path>>,
+        ) -> BoxStream<'static, object_store::Result<Path>> {
+            self.inner.delete_stream(locations)
+        }
+
+        fn list(
+            &self,
+            prefix: Option<&Path>,
+        ) -> BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+            self.inner.list(prefix)
+        }
+
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&Path>,
+        ) -> object_store::Result<object_store::ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &Path,
+            to: &Path,
+            options: object_store::CopyOptions,
+        ) -> object_store::Result<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
+    }
+
     #[tokio::test]
-    async fn corrupted_shuffle_file_triggers_checksum_mismatch() {
-        let store = Arc::new(InMemory::new());
+    async fn multipart_streaming_write_and_chunked_streaming_read() {
+        use std::sync::atomic::Ordering;
+
+        let store = Arc::new(ChunkedObjectStore {
+            inner: Arc::new(InMemory::new()),
+            read_chunk_bytes: 17, // intentionally unaligned tiny chunks
+            multipart_calls: std::sync::atomic::AtomicUsize::new(0),
+            put_calls: std::sync::atomic::AtomicUsize::new(0),
+            part_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            abort_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        });
         let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1024 * 1024));
-        let context = test_context(Arc::clone(&store), Arc::clone(&pool));
-        let manager = StorageStreamManager::new(
-            Some("memory:///shuffle".to_string()),
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::clone(&pool))
+            .build_arc()
+            .unwrap();
+        let url = Url::parse("memory:///").unwrap();
+        runtime.register_object_store(&url, Arc::clone(&store) as Arc<dyn ObjectStore>);
+        let context = TaskContext::new(
+            None,
             "session-1".to_string(),
-            1024 * 1024,
-            ShuffleCompression::None,
+            SessionConfig::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            runtime,
         );
+        let schema = test_schema();
         let key = test_key(1);
-        let schema = test_schema();
-
-        let mut sink = manager
-            .create_stream(key.clone(), Arc::clone(&schema), &context)
-            .unwrap();
-        sink.write(test_batch(vec![300, 301, 302, 303]))
-            .await
-            .unwrap();
-        sink.commit().await.unwrap();
-
-        // Flip a bit in a data value (300 -> 301) so Arrow IPC would otherwise decode silently.
-        let (_, prefix) = manager.store_and_prefix(&key, &context).unwrap();
-        let file_path = prefix.join("part-00000000000000000000.arrow");
-        let mut bytes = store
-            .get(&file_path)
-            .await
-            .unwrap()
-            .bytes()
-            .await
-            .unwrap()
-            .to_vec();
-        let needle = 300i32.to_le_bytes();
-        let payload = &bytes[STORAGE_FRAME_HEADER_LEN..];
-        let offset = payload
-            .windows(needle.len())
-            .position(|w| w == needle)
-            .unwrap();
-        bytes[STORAGE_FRAME_HEADER_LEN + offset] ^= 0x01;
-        store
-            .put(&file_path, PutPayload::from(bytes))
-            .await
-            .unwrap();
-
-        let error = manager
-            .fetch_stream(key, None, schema, &context)
-            .unwrap()
-            .try_collect::<Vec<_>>()
-            .await
-            .unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("storage shuffle checksum mismatch"),
-            "unexpected error: {error}"
-        );
-        assert!(CommonErrorCause::from(error).is_retryable());
-    }
-
-    #[tokio::test]
-    async fn truncated_framed_header_triggers_checksum_error() {
-        let store = Arc::new(InMemory::new());
-        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1024 * 1024));
-        let context = test_context(Arc::clone(&store), Arc::clone(&pool));
         let manager = StorageStreamManager::new(
             Some("memory:///shuffle".to_string()),
             "session-1".to_string(),
-            1024 * 1024,
-            ShuffleCompression::None,
+            64 * 1024, // max_file_size = 64 KiB
+            ShuffleCompression::Lz4,
         );
-        let key = test_key(2);
-        let schema = test_schema();
         let (_, prefix) = manager.store_and_prefix(&key, &context).unwrap();
-        let file_path = prefix.join("part-00000000000000000000.arrow");
-        store
-            .put(&file_path, PutPayload::from_static(b"SAILSHF1\x01\x02"))
-            .await
-            .unwrap();
+        let options = ShuffleCompression::Lz4.ipc_write_options().unwrap();
+        let reservation = MemoryConsumer::new("StorageStreamSink").register(&pool);
+        // chunk_size = 512 bytes forces multipart streaming within a single file.
+        let mut sink = Box::new(StorageStreamSink::with_chunk_size(
+            Arc::clone(&store) as Arc<dyn ObjectStore>,
+            prefix,
+            Arc::clone(&schema),
+            options,
+            64 * 1024,
+            512,
+            reservation,
+        ));
+        let expected: Vec<RecordBatch> = (0..6)
+            .map(|i| test_batch(((i * 200)..((i + 1) * 200)).collect()))
+            .collect();
+        for batch in &expected {
+            sink.write(batch.clone()).await.unwrap();
+            // After each chunk flush, memory reservation drops back to 0.
+            assert_eq!(pool.reserved(), 0);
+        }
+        sink.commit().await.unwrap();
+        assert_eq!(pool.reserved(), 0);
+        assert_eq!(store.multipart_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(store.put_calls.load(Ordering::SeqCst), 0);
+        assert!(store.part_calls.load(Ordering::SeqCst) >= 2);
 
-        let error = manager
+        // Streamed read across 17-byte chunks must decode all 6 batches identically.
+        let actual = manager
             .fetch_stream(key, None, schema, &context)
             .unwrap()
             .try_collect::<Vec<_>>()
             .await
-            .unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("storage shuffle checksum mismatch"),
-            "unexpected error: {error}"
-        );
-        assert!(CommonErrorCause::from(error).is_retryable());
+            .unwrap();
+        assert_eq!(actual, expected);
     }
 
     #[tokio::test]
-    async fn legacy_unframed_ipc_file_is_readable() {
+    async fn abort_and_drop_clean_up_in_flight_multipart_upload() {
+        use std::sync::atomic::Ordering;
+
+        let store = Arc::new(ChunkedObjectStore {
+            inner: Arc::new(InMemory::new()),
+            read_chunk_bytes: 64,
+            multipart_calls: std::sync::atomic::AtomicUsize::new(0),
+            put_calls: std::sync::atomic::AtomicUsize::new(0),
+            part_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            abort_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        });
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1024 * 1024));
+        let schema = test_schema();
+        let options = ShuffleCompression::None.ipc_write_options().unwrap();
+        let prefix = Path::from("shuffle/session-1/job-1/stage-2/partition-3/attempt-4/channel-2");
+
+        // 1. Explicit abort() invokes upload.abort().
+        let mut sink = Box::new(StorageStreamSink::with_chunk_size(
+            Arc::clone(&store) as Arc<dyn ObjectStore>,
+            prefix.clone(),
+            Arc::clone(&schema),
+            options.clone(),
+            64 * 1024,
+            256,
+            MemoryConsumer::new("StorageStreamSink").register(&pool),
+        ));
+        sink.write(test_batch((0..200).collect())).await.unwrap();
+        assert!(sink.upload.is_some());
+        sink.abort().await.unwrap();
+        assert_eq!(pool.reserved(), 0);
+        assert_eq!(store.abort_calls.load(Ordering::SeqCst), 1);
+
+        // 2. Dropping a sink with an in-flight multipart upload spawns upload.abort().
+        let mut drop_sink = Box::new(StorageStreamSink::with_chunk_size(
+            Arc::clone(&store) as Arc<dyn ObjectStore>,
+            prefix,
+            schema,
+            options,
+            64 * 1024,
+            256,
+            MemoryConsumer::new("StorageStreamSink").register(&pool),
+        ));
+        drop_sink
+            .write(test_batch((0..200).collect()))
+            .await
+            .unwrap();
+        assert!(drop_sink.upload.is_some());
+        drop(drop_sink);
+        tokio::task::yield_now().await;
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        assert_eq!(pool.reserved(), 0);
+        assert_eq!(store.abort_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn truncated_ipc_stream_returns_error() {
         let store = Arc::new(InMemory::new());
         let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1024 * 1024));
         let context = test_context(Arc::clone(&store), Arc::clone(&pool));
@@ -872,27 +1121,26 @@ mod tests {
         );
         let key = test_key(3);
         let schema = test_schema();
-        let batch = test_batch(vec![10, 20, 30]);
-
+        let batch = test_batch((0..128).collect());
         let mut writer = StreamWriter::try_new(Vec::new(), schema.as_ref()).unwrap();
         writer.write(&batch).unwrap();
         writer.finish().unwrap();
-        let raw_ipc = writer.into_inner().unwrap();
+        let full = writer.into_inner().unwrap();
+        let truncated = full[..full.len() / 2].to_vec();
 
         let (_, prefix) = manager.store_and_prefix(&key, &context).unwrap();
         let file_path = prefix.join("part-00000000000000000000.arrow");
         store
-            .put(&file_path, PutPayload::from(raw_ipc))
+            .put(&file_path, PutPayload::from(truncated))
             .await
             .unwrap();
 
-        let actual = manager
+        let result = manager
             .fetch_stream(key, None, schema, &context)
             .unwrap()
             .try_collect::<Vec<_>>()
-            .await
-            .unwrap();
-        assert_eq!(actual, vec![batch]);
+            .await;
+        assert!(result.is_err());
     }
 
     #[tokio::test]
