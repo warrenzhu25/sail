@@ -3461,7 +3461,10 @@ pub(super) mod tests {
 
         let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
         let empty: Arc<dyn ExecutionPlan> = Arc::new(EmptyExec::new(Arc::clone(&schema)));
-        assert_eq!(JobScheduler::extract_stage_partition_affinity(&empty, 0), None);
+        assert_eq!(
+            JobScheduler::extract_stage_partition_affinity(&empty, 0),
+            None
+        );
 
         let build_scan = |url: &str, files: Vec<&str>| -> Arc<dyn ExecutionPlan> {
             let groups = files
@@ -3477,10 +3480,18 @@ pub(super) mod tests {
             DataSourceExec::from_data_source(config)
         };
 
-        let scan1 = build_scan("s3://bucket-a/", vec!["t/part-0.parquet", "t/part-1.parquet"]);
-        let scan2 = build_scan("s3://bucket-a/", vec!["t/part-0.parquet", "t/part-1.parquet"]);
-        let other_bucket =
-            build_scan("s3://bucket-b/", vec!["t/part-0.parquet", "t/part-1.parquet"]);
+        let scan1 = build_scan(
+            "s3://bucket-a/",
+            vec!["t/part-0.parquet", "t/part-1.parquet"],
+        );
+        let scan2 = build_scan(
+            "s3://bucket-a/",
+            vec!["t/part-0.parquet", "t/part-1.parquet"],
+        );
+        let other_bucket = build_scan(
+            "s3://bucket-b/",
+            vec!["t/part-0.parquet", "t/part-1.parquet"],
+        );
 
         let a0 = JobScheduler::extract_stage_partition_affinity(&scan1, 0);
         let a1 = JobScheduler::extract_stage_partition_affinity(&scan1, 1);
@@ -3492,7 +3503,10 @@ pub(super) mod tests {
         assert_eq!(a0, a0_repeat);
         assert_ne!(a0, a1);
         assert_ne!(a0, a0_other_bucket);
-        assert_eq!(JobScheduler::extract_stage_partition_affinity(&scan1, 2), None);
+        assert_eq!(
+            JobScheduler::extract_stage_partition_affinity(&scan1, 2),
+            None
+        );
         Ok(())
     }
 
@@ -3534,7 +3548,9 @@ pub(super) mod tests {
 
         let left_schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)]));
         let right_schema = Arc::new(Schema::new(vec![Field::new("b", DataType::Int32, false)]));
-        let side = |schema: Arc<Schema>, col: &str| -> Result<Arc<dyn ExecutionPlan>, Box<dyn std::error::Error>> {
+        let side = |schema: Arc<Schema>,
+                    col: &str|
+         -> Result<Arc<dyn ExecutionPlan>, Box<dyn std::error::Error>> {
             let src = MemorySourceConfig::try_new_exec(&vec![vec![]; 4], schema, None)?;
             Ok(Arc::new(RepartitionExec::try_new(
                 src,
@@ -3627,6 +3643,7 @@ pub(super) mod tests {
                 min_partitions: 0,
                 skew_join: None,
                 broadcast_join_threshold_bytes: 100,
+                broadcast_workers: 0,
             },
         );
 

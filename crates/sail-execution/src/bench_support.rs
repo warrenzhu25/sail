@@ -101,6 +101,7 @@ pub fn bench_aqe_coalesce_decision(
             min_partitions: 0,
             skew_join: None,
             broadcast_join_threshold_bytes: 0,
+            broadcast_workers: 0,
         },
     );
     let decision_us = t0.elapsed().as_micros();
@@ -230,6 +231,7 @@ pub fn bench_aqe_broadcast_decision(
             min_partitions: 0,
             skew_join: None,
             broadcast_join_threshold_bytes: broadcast_threshold_bytes,
+            broadcast_workers: 0,
         },
     );
     let decision_us = t0.elapsed().as_micros();
@@ -391,7 +393,8 @@ pub async fn bench_storage_shuffle_roundtrip(
     let runtime = RuntimeEnvBuilder::new()
         .with_memory_pool(Arc::clone(&pool))
         .build_arc()?;
-    let url = Url::parse("memory:///").map_err(|e| ExecutionError::InvalidArgument(e.to_string()))?;
+    let url =
+        Url::parse("memory:///").map_err(|e| ExecutionError::InvalidArgument(e.to_string()))?;
     runtime.register_object_store(&url, Arc::clone(&store) as Arc<dyn ObjectStore>);
     let context = TaskContext::default().with_runtime(runtime);
 

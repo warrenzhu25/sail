@@ -590,14 +590,21 @@ fn convert_to_broadcast_join(
     let partitions = large_bytes.len();
     // Both sides are already hash-partitioned on storage; converting to broadcast only pays
     // off when coalescing actually reduces the probe task count (`n < partitions`) and the
-    // amplified small-side read/build volume (`small_total * n`) stays within the threshold.
+    // amplified small-side read/build volume stays within the threshold.
+    // With worker-level broadcast caching and shared `PreparedHashJoinBuild`, amplification
+    // scales with `min(n, broadcast_workers)` rather than `n`.
     if n == 0 || n >= partitions {
         return false;
     }
     let small_total = sizes[small]
         .iter()
         .fold(0u64, |acc, &x| acc.saturating_add(x));
-    if small_total.saturating_mul(n as u64) > options.broadcast_join_threshold_bytes {
+    let amplification = if options.broadcast_workers > 0 {
+        n.min(options.broadcast_workers)
+    } else {
+        n
+    };
+    if small_total.saturating_mul(amplification as u64) > options.broadcast_join_threshold_bytes {
         return false;
     }
     let single_region = job
@@ -879,6 +886,7 @@ mod tests {
             min_partitions: 0,
             skew_join: None,
             broadcast_join_threshold_bytes: 0,
+            broadcast_workers: 0,
         };
         coalesce_job_stages(JobId::from(1), &mut job, &options);
         let coalesced = job.stages[consumer]
@@ -1252,6 +1260,7 @@ mod tests {
                 min_partitions: 0,
                 skew_join: None,
                 broadcast_join_threshold_bytes: 100,
+                broadcast_workers: 0,
             };
             coalesce_job_stages(JobId::from(10 + small_side as u64), &mut job, &options);
 
@@ -1310,6 +1319,7 @@ mod tests {
             min_partitions: 0,
             skew_join: None,
             broadcast_join_threshold_bytes: 100,
+            broadcast_workers: 0,
         };
         coalesce_job_stages(JobId::from(20), &mut job, &options);
         assert!(job.stages[join_stage].coalesced.is_none());
@@ -1341,6 +1351,7 @@ mod tests {
             min_partitions: 0,
             skew_join: None,
             broadcast_join_threshold_bytes: 1000,
+            broadcast_workers: 0,
         };
         coalesce_job_stages(JobId::from(21), &mut job, &options);
         assert!(job.stages[join_stage].coalesced.is_none());
@@ -1358,6 +1369,7 @@ mod tests {
             min_partitions: 0,
             skew_join: None,
             broadcast_join_threshold_bytes: 100,
+            broadcast_workers: 0,
         };
         coalesce_job_stages(JobId::from(22), &mut job2, &options2);
         assert!(
@@ -1393,6 +1405,7 @@ mod tests {
                 min_partitions: 0,
                 skew_join: None,
                 broadcast_join_threshold_bytes: 100,
+                broadcast_workers: 0,
             };
             coalesce_job_stages(JobId::from(30 + idx as u64), &mut job, &options);
             assert!(
@@ -1513,6 +1526,7 @@ mod tests {
                 min_partitions: 0,
                 skew_join: None,
                 broadcast_join_threshold_bytes: 0,
+                broadcast_workers: 0,
             },
         );
         let coalesce_after = coalesce_job.stages[2].tasks.len();
@@ -1540,6 +1554,7 @@ mod tests {
                     threshold_bytes: 256 * mib,
                 }),
                 broadcast_join_threshold_bytes: 0,
+                broadcast_workers: 0,
             },
         );
         let skew_coalesced = skew_job.stages[skew_stage]
@@ -1576,6 +1591,7 @@ mod tests {
                     threshold_bytes: 256 * mib,
                 }),
                 broadcast_join_threshold_bytes: 32 * mib,
+                broadcast_workers: 0,
             },
         );
         let mut converted_to_collect_left = false;
@@ -2036,6 +2052,113 @@ mod tests {
             find_partitioned_join(&plan, &[0, 1]).is_none(),
             "SMJ under ordered Partial AggregateExec must not be converted"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn sort_merge_join_skew_join_splits_skewed_partition() -> Result<(), Box<dyn std::error::Error>>
+    {
+        use datafusion::arrow::compute::SortOptions;
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::common::NullEquality;
+        use datafusion::logical_expr::JoinType;
+        use datafusion::physical_expr::expressions::col;
+        use datafusion::physical_expr::{EquivalenceProperties, PhysicalSortExpr};
+        use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
+        use datafusion::physical_plan::joins::SortMergeJoinExec;
+        use datafusion::physical_plan::sorts::sort::SortExec;
+
+        let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int32, false)]));
+        let props = Arc::new(PlanProperties::new(
+            EquivalenceProperties::new(Arc::clone(&schema)),
+            Partitioning::UnknownPartitioning(4),
+            EmissionType::Incremental,
+            Boundedness::Bounded,
+        ));
+        let left_in: Arc<dyn ExecutionPlan> =
+            Arc::new(StageInputExec::new(0usize, Arc::clone(&props)));
+        let right_in: Arc<dyn ExecutionPlan> = Arc::new(StageInputExec::new(1usize, props));
+        let left_sort: Arc<dyn ExecutionPlan> = Arc::new(
+            SortExec::new(
+                [PhysicalSortExpr::new_default(col("k", &schema)?)].into(),
+                left_in,
+            )
+            .with_preserve_partitioning(true),
+        );
+        let right_sort: Arc<dyn ExecutionPlan> = Arc::new(
+            SortExec::new(
+                [PhysicalSortExpr::new_default(col("k", &schema)?)].into(),
+                right_in,
+            )
+            .with_preserve_partitioning(true),
+        );
+        let smj: Arc<dyn ExecutionPlan> = Arc::new(SortMergeJoinExec::try_new(
+            left_sort,
+            right_sort,
+            vec![(col("k", &schema)?, col("k", &schema)?)],
+            None,
+            JoinType::Inner,
+            vec![SortOptions::default()],
+            NullEquality::NullEqualsNothing,
+        )?);
+
+        // Partition 0 on the right side is heavily skewed (1000 vs median 10).
+        let sizes = vec![vec![10, 10, 10, 10], vec![1000, 10, 10, 10]];
+        let skew = SkewJoinOptions {
+            factor: 5.0,
+            threshold_bytes: 100,
+        };
+        let plan_skew = find_skewed_partitions(&smj, &[0, 1], &[0, 1], &sizes, &skew, 250)
+            .expect("SMJ with skewed right partition must produce a SkewJoinPlan");
+        assert_eq!(plan_skew.len(), 4);
+        assert_eq!(plan_skew[0], Some((1, 4)));
+        assert!(plan_skew[1].is_none());
+        assert!(plan_skew[2].is_none());
+        assert!(plan_skew[3].is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn adaptive_broadcast_join_uses_worker_amplification_factor()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // 8 partitions coalesced to 4 probe tasks (n = 4 < 8), small side total = 400 bytes,
+        // threshold = 1000 bytes:
+        // - Per-task amplification (broadcast_workers = 0): 400 * 4 = 1600 > 1000 -> rejected
+        // - Worker-aware (broadcast_workers = 2): 400 * min(4, 2) = 800 <= 1000 -> accepted
+        let (mut job_rejected, stage) = build_partitioned_hash_join_job(
+            JoinType::Inner,
+            8,
+            vec![50; 8],  // total = 400
+            vec![200; 8], // total = 1600, target = 400 -> coalesces to n = 4
+            true,
+        )?;
+        assert!(!coalesce_stage(
+            JobId::from(1),
+            &mut job_rejected,
+            stage,
+            &AdaptiveCoalesceOptions {
+                target_partition_bytes: 400,
+                min_partitions: 1,
+                skew_join: None,
+                broadcast_join_threshold_bytes: 1000,
+                broadcast_workers: 0,
+            },
+        ));
+
+        let (mut job_accepted, stage) =
+            build_partitioned_hash_join_job(JoinType::Inner, 8, vec![50; 8], vec![200; 8], true)?;
+        assert!(coalesce_stage(
+            JobId::from(1),
+            &mut job_accepted,
+            stage,
+            &AdaptiveCoalesceOptions {
+                target_partition_bytes: 400,
+                min_partitions: 1,
+                skew_join: None,
+                broadcast_join_threshold_bytes: 1000,
+                broadcast_workers: 2,
+            },
+        ));
         Ok(())
     }
 }

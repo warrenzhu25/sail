@@ -54,6 +54,10 @@ pub struct AdaptiveCoalesceOptions {
     /// The maximum total shuffle output size (in bytes) of one side of a partitioned hash join
     /// for converting it into a broadcast hash join at runtime (`0` disables the conversion).
     pub broadcast_join_threshold_bytes: u64,
+    /// Upper bound on distinct workers executing broadcast tasks (`0` falls back to task count `n`).
+    /// With worker-level broadcast caching and shared `PreparedHashJoinBuild`, broadcast read and
+    /// build amplification scales with `min(n, broadcast_workers)` rather than `n`.
+    pub broadcast_workers: usize,
 }
 
 /// Options for splitting skewed partitions of partitioned hash joins at runtime.
@@ -168,6 +172,11 @@ impl DriverOptions {
                     broadcast_join_threshold_bytes: config
                         .cluster
                         .adaptive_broadcast_join_threshold_bytes,
+                    broadcast_workers: config
+                        .cluster
+                        .worker_max_count
+                        .max(config.cluster.worker_initial_count)
+                        .max(1),
                 }
             }),
             speculation,
