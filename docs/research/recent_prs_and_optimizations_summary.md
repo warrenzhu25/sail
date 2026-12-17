@@ -356,58 +356,82 @@ DataFusion 56 的 `HashJoinExec(Partitioned)` 在启用 Dynamic Filter 时，内
 | `SMJ_aqe32`（`SMJ→BHJ` + Broadcast Cache + Shared Build） | **743.23 s** | **2,815.1 ms** | 比 `SMJ_base` 快 **21.9%**（省 208.8 s；73 快 / 14 平 / 12 慢） |
 | `HJ_aqe32`（HashJoin + AQE + Broadcast Cache + Shared Build） | **370.52 s** | **1,886.0 ms** | 比全局 SMJ 快 **2×**，直接印证「小/中 Join 走 HJ + 超大 Join 走 SMJ」混合架构的最优性 |
 
+#### 风险与缓解
+- **风险 1（剥离 `SortExec` 破坏有序聚合或下游排序依赖）**：双模型交叉验证明确指出了 `AggregateExec(Partial)` 的 `InputOrderMode::Sorted/PartiallySorted` 和终态 `SORT BY` 两个隐患。
+  - **缓解**：已在代码中加上两道硬保护（`InputOrderMode::Linear` 检查 + 无下游终态 `output_ordering().is_some()` 拒绝转换）并补齐回归单测；有下游消费者时 `coalesce_stage` 已要求消费者只能是 `Shuffle` 或 `Broadcast`。
+- **风险 2（SMJ Skew Join 路径覆盖）**：已在第 13 节补充 `sort_merge_join_skew_join_splits_skewed_partition` 回归单测覆盖 SMJ 倾斜分区识别与拆分。
+
 ---
 
 ### 9. PR 6（本地独立 PR 就绪）：Worker 级共享 `PreparedHashJoinBuild`（Step 4b）
 
 - **本地独立 PR 分支 / Commit**：`pr/shared-prepared-hash-join-build`（`c3dbc62`, 基于 `upstream/main` `fa5bf37`；`dev` 上原 commit `a81cf13`）
 - **改动文件与行数**：
-  - `crates/sail-execution/src/task_runner/prepared_build.rs`：**`+754`**（新增 `PreparedHashBuildCache`、`collect_eligible_prepared_builds`、`attach_prepared_hash_builds` 及并发/Tracing 回归单测）
-  - `crates/sail-execution/src/task_runner/preparation.rs`：**`+94 / -11`**（两阶段 `preparation_stream_async` + `PendingReads` Drop 守卫）
-  - `crates/sail-execution/src/task_runner/actor/{mod,core,handler}.rs` + `task_runner/mod.rs`：**`+8`**
+  - `crates/sail-execution/src/task_runner/prepared_build.rs`：**`+754`**（新增模块：`PreparedHashBuildCache`、`PreparedBuildKey`、`collect_eligible_prepared_builds`、`attach_prepared_hash_builds` 及单测）
+  - `crates/sail-execution/src/task_runner/preparation.rs`：**`+94 / -11`**（将同步 `preparation_stream` 拆为两阶段 `preparation_stream_async` + 模块级 `PendingReads` Drop 守卫）
+  - `crates/sail-execution/src/task_runner/actor/{mod,core,handler}.rs` + `task_runner/mod.rs`：**`+8`**（在 `TaskRunnerActor` 挂载 `prepared_builds: Arc<PreparedHashBuildCache>` 并在 `handle_close_job` 调用 `close_job(job_id)`）
   - 合计：6 files, **`+853 / -11`**
 
 #### 问题是什么 & Root Cause
 即便有了 Worker 级 Broadcast Cache（消除了重复对象存储 I/O 与 Arrow 解码），同 Worker 上并发执行 `T` 个 probe 分区任务时，DataFusion 的 `HashJoinExec(CollectLeft)` 仍会在每个 Task 内**各自把相同的广播表重新构建 `T` 份完整的内存哈希表**，既浪费 `T` 倍 CPU，又占用 `T` 倍 `MemoryPool` 内存。
 
-#### 怎么修复的
-1. 复用 DataFusion 56 新增的 `HashJoinExec::prepare_build(...)` + `with_prepared_build(...)` API：
-   - 在 `prepare_plan`（`rewrite_shuffle` 之前）识别符合条件的 `HashJoinExec`（`Inner`、`CollectLeft`、非 `null_aware`、1 分区 build 侧、纯 replicated stage input 且无不支持类型），生成 `PreparedBuildKey`；
-   - 先执行 `trace_execution_plan`（因为 DataFusion 在挂载 `PreparedHashJoinBuild` 后禁止 `with_new_children` 替换 `left`），再在异步阶段通过 `PreparedHashBuildCache`（Singleflight `OnceCell` + 64 MiB 单条 / 256 MiB 总量 FIFO 上限 + `close_job` 精准清理）只构建一次哈希表并共享给同 Worker 全部兄弟 Task。
-2. **2026-12-16 Claude 跨模型复核加固**：
-   - 将 `PendingReads` 守卫直接放入 `PreparedTaskPlan`（在 `prepare_plan` 中构造），确保即使任务在 `spawn_blocking` 返回与 async `execute` 启动之间被 drop/取消，所有未执行的 `ShuffleReadExec` 也会通过 `Drop` 释放，彻底杜绝 shuffle read 泄漏；
-   - 在 `attach_prepared_hash_builds` 挂载前二次校验 `is_prepared_build_eligible(join)`。
+#### 具体怎么改的
+1. **资格判定（`collect_eligible_prepared_builds` & `is_prepared_build_eligible`）**：
+   - 在 `prepare_plan`（`rewrite_shuffle` 替换 `StageInputExec` 之前）遍历物理计划，给每个 `HashJoinExec` 分配顺序号 `join_ordinal`。
+   - 仅放行满足全部条件的节点：`JoinType::Inner`、`PartitionMode::CollectLeft`、`!null_aware`、`left` 分区数为 1、无不支持的复杂类型、且 `left` 子树只依赖 `replicated == true` 的单 key stage input（不穿透 `DataSourceExec` 等本地扫描），生成稳定缓存键 `PreparedBuildKey { job_id, stage, join_ordinal, inputs }`。
+2. **两阶段准备与 Tracing 顺序不变量（`preparation.rs`）**：
+   - DataFusion 规定一旦 `HashJoinExec` 挂载了 `PreparedHashJoinBuild`，`with_new_children()` 就会拒绝替换 `left` 子节点；而 `trace_execution_plan` 会用 `TracingExec` 包裹子节点。
+   - 因此把任务准备拆成两阶段 `preparation_stream_async`：
+     - **阶段 1（`spawn_blocking`）**：反序列化计划 → `collect_eligible_prepared_builds` → `rewrite_shuffle` → `trace_execution_plan` → 封装 `PreparedTaskPlan { plan, eligible_builds, reads: PendingReads, context }`；
+     - **阶段 2（async）**：调用 `attach_prepared_hash_builds(...)` 异步构建或复用共享哈希表并挂载到 `HashJoinExec::with_prepared_build(...)`，随后再执行 `plan.execute(partition, context)`。
+3. **Worker 级缓存与生命周期（`PreparedHashBuildCache`）**：
+   - 按 `PreparedBuildKey` 使用 `tokio::sync::OnceCell` 做 Singleflight 合并：首个 Task 调用 `join.prepare_build(input_stream, memory_pool, options).await` 构建一次哈希表，同 Worker 并发兄弟 Task 等待并直接共享 `Arc<PreparedHashJoinBuild>`；
+   - 单条上限 `64 MiB`、Worker 全局总量上限 `256 MiB`（FIFO 淘汰）；
+   - `TaskRunnerActor::handle_close_job` 调用 `self.prepared_builds.close_job(job_id)` 在 Job 结束时即刻释放 `MemoryPool` 预留。
+4. **跨模型复核（Claude Opus）发现与修复**：
+   - **修复 Shuffle Read 泄漏**：初版 `PreparedTaskPlan` 只存了裸 `Vec<ShuffleReadExec>`，若任务在 `spawn_blocking` 返回与 async 阶段启动之间被 drop，未执行的 `ShuffleReadExec` 不会调用 `release_unexecuted()`。现已将 `PendingReads` 守卫直接移入 `PreparedTaskPlan` 并在 `prepare_plan` 中构造；
+   - 在 `attach_prepared_hash_builds` 挂载前增加二次 `is_prepared_build_eligible(join)` 防御校验；移除 `upstream/main` 上不存在的 `TaskInputLocator::Storage { slices }` 字段。
 
-#### 怎么测试的
-- `cargo test -p sail-execution prepared_build` + `task_runner::preparation`：**5/5 passed**
-- `cargo clippy --no-deps -p sail-execution --tests -- -D warnings`：**0 warnings**
-- 全量 99 条 TPC-DS SF100 端到端实测中真实触发共享构建 **83 次**，0 报错、99/99 行数一致。
+#### 测试增删明细
+- **新增测试（2 个核心单测，无删减旧测试）**：
+  - `shared_prepared_build_executes_build_once_across_concurrent_tasks_and_clears_on_close_job`：8 个并发任务共享同一广播表，断言 build 侧只执行 **1 次**、所有任务连接结果一致、`close_job` 精准清理当前 Job 条目；
+  - `trace_execution_plan_before_attach_prepared_build_succeeds`：回归验证先 `trace_execution_plan` 再 `attach_prepared_hash_builds` 不触发 DataFusion `with_new_children` 报错且结果正确。
+- **保留全部原有 `preparation.rs` 测试（3 个）**：`dropping_an_unpolled_stream_does_not_prepare`、`preparation_errors_and_panics_are_stream_errors`、`cancellation_during_preparation_drops_the_abandoned_result`（合计 **5/5 passed**，`clippy --no-deps --tests -- -D warnings` **0 warnings**）。
+- **端到端验证**：全量 99 条 TPC-DS SF100 实测中真实触发共享构建 **83 次**，0 报错、99/99 行数一致。
+
+#### 风险与缓解
+- **风险 1（改动体量偏大且默认开启）**：缓存的 `PreparedHashJoinBuild` 持有 `MemoryPool` 预留直到 `close_job`（或 256 MiB 淘汰），在超长多 Stage Job 中会延长部分内存占用窗口。
+  - **缓解**：已通过 64 MiB 单条 / 256 MiB 总量硬上限控制，发上游前建议评估是否增加一个配置开关。
 
 ---
 
-### 10. PR 8（本地独立 PR 就绪）：超大 Partitioned Join 自动切 `SortMergeJoinExec`
+### 10. PR 8（本地独立 PR 就绪，暂建议留本地/先讨论）：超大 Partitioned Join 自动切 `SortMergeJoinExec`
 
 - **本地独立 PR 分支 / Commit**：`pr/select-large-sort-merge-join`（`305c1b6`, 基于 `upstream/main` `fa5bf37`；`dev` 上 commit `af6e483`）
 - **改动文件与行数**：
-  - `crates/sail-physical-optimizer/src/sort_merge_join.rs`：**`+621`**（核心规则 ~115 行 + 9 项单元/全流水线回归测试 ~505 行）
+  - `crates/sail-physical-optimizer/src/sort_merge_join.rs`：**`+621`**（新增规则 `SelectLargeSortMergeJoin`，核心 ~115 行 + 5 组 9 项回归测试 ~505 行）
   - `crates/sail-common/src/config/application.{rs,yaml}`：**`+11`**（新增 `optimizer.sort_merge_join_threshold_bytes`，默认 `0` 关闭）
-  - `crates/sail-physical-optimizer/src/lib.rs`：**`+8`**
-  - `crates/sail-session/src/session_factory/server.rs`：**`+4`**
+  - `crates/sail-physical-optimizer/src/lib.rs`：**`+8`**（扩展 `PhysicalOptimizerOptions`，当 `threshold > 0` 时注册规则）
+  - `crates/sail-session/src/session_factory/server.rs`：**`+4`**（透传配置到 `PhysicalOptimizerOptions`）
   - 合计：5 files, **`+644 / -0`**
 
 #### 问题是什么 & Root Cause
-之前只能二选一：全局 `prefer_hash_join=true`（中小查询快 2×，但 1 TB 级大表 Join 极易 OOM）或全局 `prefer_hash_join=false`（全走 SMJ，安全但中小查询慢 2×）。缺少基于估算 build 侧字节数的按 Join 粒度自动切换机制。
+之前只能二选一：全局 `prefer_hash_join=true`（中小查询快 2×，但 1 TB 级大表 Join 极易 OOM）或全局 `prefer_hash_join=false`（全走 SMJ，安全但中小查询慢 2×）。缺少按单个 Join 估算 build 侧字节数自动切换的机制。
 
-#### 怎么修复的
-1. 新增物理优化规则 `SelectLargeSortMergeJoin`（注册在 `JoinSelection` + `SelectSemiJoinBuildSide` 之后、`FilterPushdown` / `EnsureRequirements` 之前）：
-   - 当 `optimizer.sort_merge_join_threshold_bytes > 0`、`target_partitions > 1` 且 `repartition_joins == true` 时，检查每个 `HashJoinExec(Partitioned)` 的左表（build 侧）统计字节数；
-   - 若 `left_bytes >= threshold`，自动转换为可 spill 落盘的 `SortMergeJoinExec`（后续 `EnsureRequirements` 自动补齐 Hash 重分区与 `SortExec`），小表 `CollectLeft` 广播 Join 完全不受影响。
-2. **2026-12-16 Claude 跨模型复核加固**：
-   - `SortMergeJoinExec::try_new` 或 `with_projection` 若因特殊 `JoinFilter`/投影组合返回 `Err`，优雅回退保留原 `HashJoinExec`（打 `debug!` 日志），绝不导致查询规划失败；
-   - 补齐 9 项回归测试：精确边界 `left_bytes == threshold`、`target_partitions <= 1`、`repartition_joins = false`、缺失统计 `Precision::Absent`、`null_aware`、`LeftMark`、8 种 JoinType + `JoinFilter`、以及完整 `get_physical_optimizers` 流水线验证 `RepartitionExec` + `SortExec` 插入且执行结果与 `HashJoinExec` 完全一致。
+#### 具体怎么改的
+1. 新增 `SelectLargeSortMergeJoin` 规则，注册在 `JoinSelection` + `SelectSemiJoinBuildSide` 之后、`FilterPushdown` / `EnsureRequirements` 之前（因此 `CollectLeft` 小表广播不受影响，且转换出的 `SortMergeJoinExec` 会由后续 `EnsureRequirements` 自动补齐 Hash 重分区与 `SortExec`）。
+2. 在 `optimize()` 中通过 `StatisticsContext::new_with_registry(crate::sail_statistics_registry())` 计算每个 `HashJoinExec(Partitioned)` 左表（build 侧）的 `total_byte_size`：
+   - 跳过 `threshold == 0`、`target_partitions <= 1`、`!repartition_joins`、`CollectLeft`、`null_aware`、`LeftMark`/`RightMark`、以及 `total_byte_size == Precision::Absent`；
+   - 当 `left_bytes >= threshold` 时尝试构建 `SortMergeJoinExec::try_new(...)` 并保留原 `projection`；
+   - **Claude 跨模型复核加固**：若 `try_new` 或 `with_projection` 因特殊 `JoinFilter`/投影组合返回 `Err`，不中断查询规划，而是打 `debug!` 日志并优雅回退保留原 `HashJoinExec`。
 
-#### 怎么测试的
-- `cargo test -p sail-physical-optimizer sort_merge_join` + `test_optimizer_rules` + `cargo test -p sail-common config`：**全部通过**；`clippy --no-deps --tests -- -D warnings` **0 warnings**。
+#### 测试增删明细
+- **新增 5 个测试函数（覆盖 9 类边界，无删减旧测试；删除了初版无效的 `EmptyExec` 占位断言）**：
+  - `converts_large_and_exact_threshold_and_preserves_projection`：验证大于阈值、精确等于阈值（`left_bytes == threshold`）均转换且保留 `projection` schema，小于阈值保持 `HashJoinExec`；
+  - `skips_when_disabled_or_config_disallows_repartitioning`：验证 `threshold=0`、`target_partitions=1`、`repartition_joins=false` 均跳过；
+  - `skips_broadcast_absent_stats_null_aware_and_unsupported_join_types`：验证 `CollectLeft`、`Precision::Absent`、`null_aware=true`、`LeftMark` 均跳过；
+  - `handles_join_filters_and_falls_back_cleanly_if_smj_rejects`：遍历 8 种 `JoinType` + `JoinFilter`，验证均不报错且保持 schema 一致；
+  - `full_optimizer_pipeline_inserts_repartition_and_sort_and_matches_hash_join`：端到端跑完整 `get_physical_optimizers` 流水线，验证插入了 `RepartitionExec` + `SortExec`，且实际执行结果与 `HashJoinExec` 逐行一致。
 - **1 TB TPC-H SF1000 端到端实测与瓶颈优化**（2026-12-16，独立 `systemd-run --user --scope -p MemoryMax=64G -p MemorySwapMax=0` + `FairSpillPool=32 GiB` + Storage Shuffle `lz4`）：
   - 全量验证（`sort_merge_join_threshold_bytes=2 GiB`）：**`q5` 468.9 s (`rows=5`) / `q8` 537.8 s (`rows=2`) / `q9` 537.2 s (`rows=175`)**，**3/3 全部通过，0 OOM、0 超时**（注：必须开启 `SAIL_RUNTIME__MEMORY_POOL__TYPE=fair` 有界内存池，`SortExec` 才会触发落盘）。
   - 结合 **Storage Shuffle 流式读写（`aafec1e`）+ Worker 级 AQE（`1ab2eff`）+ 调优阈值（`SMJ>=10 GiB`, `AQE Bcast<=64 MiB`）** 对 `q5` 做 `/usr/bin/time -v` 前后对比：
@@ -415,38 +439,90 @@ DataFusion 56 的 `HashJoinExec(Partitioned)` 在启用 Dynamic Filter 时，内
     - 耗时：**485.1 s → 384.5 s（-20.8%，省 100.7 s）**；
     - 写盘量：**206.3 GiB → 114.0 GiB（-44.7%，省 92.3 GiB）**；读盘量：**361.6 GiB → 285.9 GiB（-20.9%）**；用户态 CPU **-36.6%**（避免对 3.4 GiB 的过滤后 `orders` 错切 SMJ 导致 60 亿行 `lineitem` 全量外排）。
 
+#### 风险与缓解
+- **风险**：依赖编译期统计估算，阈值设低会误伤可放进内存的中大 Join（放弃 HashJoin 动态过滤并引入排序开销）；且新增了用户配置项。
+  - **缓解**：默认 `0`（完全关闭），零影响现有行为；建议先留本地 `dev` 或开 Issue 与维护者讨论。
+
 ---
 
-### 11. PR 5（本地独立 PR 就绪）：Delta Lake `.files` 元数据检查表
+### 11. PR 5（本地独立 PR 就绪，建议先开 Issue 确认语法）：Delta Lake `.files` 元数据检查表
 
 - **本地独立 PR 分支 / Commit**：`pr/delta-files-rebase`（`acb1fa5`, 基于 `upstream/main` `fa5bf37`）
-- **改动文件与行数**：`crates/sail-delta-lake/src/inspection/{files,mod}.rs`、`lake_source.rs`、`spec/inspection.rs`（4 files, `+921 / -7`）
-- **验证与 Claude 复核**：已修复 `TableProvider` 非测试 build 未用导入与 `pub(crate)` 可见性收窄；`cargo clippy --no-deps -p sail-delta-lake --lib -- -D warnings` 与 `--tests` 双路 **0 warnings**，4/4 inspection 单测通过。
+- **改动文件与行数**：
+  - `crates/sail-delta-lake/src/inspection/files.rs`：**`+58`**（新增：从已对账的 `DeltaSnapshot` 生成活跃数据文件清单 `RecordBatch`）
+  - `crates/sail-delta-lake/src/inspection/mod.rs`：**`+784 / -4`**（新增 `DeltaInspectionType::Files` 分支、保留 `.detail`/`.history` 禁用 Time Travel 校验、补充本地 Delta 表多版本提交与边界测试）
+  - `crates/sail-delta-lake/src/lake_source.rs`：**`+46`**（在 `LakeRelationProvider` 注册 `.detail`、`.history`、`.files` 三个元数据关系表后缀，仅 `.files` 声明支持 Time Travel）
+  - `crates/sail-delta-lake/src/spec/inspection.rs`：**`+46 / -3`**（新增 `DeltaInspectionType::Files` 枚举项与 `files_schema()`：含 `path`、`partitionValues`、`size`、`modificationTime`、`dataChange`、`stats`、`numRecords` 等列）
+  - 合计：4 files, **`+921 / -7`**
+
+#### 跨模型复核与测试增删明细
+- **Claude 跨模型复核修复**：
+  - 将 `TableProvider` 导入移出非测试作用域（消除 `--lib` 构建 `unused_imports` 报错）；
+  - 将 `history_schema`、`detail_schema`、`DeltaInspectionType::{parse,name}` 收窄回 `pub(crate)`，不扩大公开 API。
+- **新增测试（无删减旧测试）**：
+  - `inspection_history_detail_and_files_against_local_delta_table`：搭建多版本提交本地 Delta 表，端到端验证 `.history` / `.detail` / `.files` 建表、`.files` `versionAsOf` Time Travel、`.detail`/`.history` 拒绝 Time Travel，以及 `DeltaLakeSource` 关系解析；
+  - `test_files_inspection_edge_cases`：验证空表、分区值、删除文件后 snapshot 过滤等边界。
+- **验证**：`cargo test -p sail-delta-lake inspection` **4/4 passed**；`cargo clippy --no-deps -p sail-delta-lake --lib` 与 `--tests` 双路 `-D warnings` **0 warnings**。
 
 ---
 
-### 12. PR 9（本地独立 PR 就绪）：Storage Shuffle 流式读写（Multipart 写 + Arrow `StreamDecoder` 读）
+### 12. PR 9（本地独立 PR 就绪，第一梯队推荐发）：Storage Shuffle 流式读写（Multipart 写 + Arrow `StreamDecoder` 读）
 
-- **本地独立 PR 分支 / Commit**：`pr/storage-shuffle-streaming-io`（`b6974cc`, 基于最新 `upstream/main` `62a53f7`；`dev` 上 commit `aafec1e`），完全独立于 #3323，1 file `+546 / -69`，直接呼应 `@linhr` 在 #3324 提到的标准 Arrow IPC + streaming read/write 路线图。
-- **核心改动**（`crates/sail-execution/src/stream/storage/core.rs`）：
-  - **写端**：输出纯标准 Arrow IPC 流；小文件（`< 5 MiB`）保持单次 `put()` 零额外 RPC 开销，大文件自动升级 `store.put_multipart()` 按 **5 MiB** 分块流式上传；`complete()` 失败与 `Drop` 时均自动取消在途 multipart upload 防止孤儿分片泄漏。
-  - **读端**：改为 `GetResult::into_stream()` + `arrow::ipc::reader::StreamDecoder` + 零拷贝 `Buffer::from(chunk)` 增量解码，不再一次性把 128 MiB 对象全读入内存。
-- **验证**：`cargo test -p sail-execution stream::storage` 全部通过（含 17 字节非对齐分块流式读、`CountingUpload` multipart 分片/`abort`/`Drop` 计数与截断流测试）；`cargo clippy --no-deps -p sail-execution --lib` 与 `--tests` 双路 `-D warnings` **0 warnings**；1 TB SF1000 `q5` 峰值 RSS 从 ~38 GiB 降至 **23.67 GiB（-37%）**。
+- **本地独立 PR 分支 / Commit**：`pr/storage-shuffle-streaming-io`（`b6974cc`, 基于最新 `upstream/main` `62a53f7`；`dev` 上 commit `aafec1e`）
+- **改动文件与行数**：
+  - `crates/sail-execution/src/stream/storage/core.rs`：**`+546 / -69`**（单文件独立 PR，与 #3323 解耦，直接呼应上游 **Issue #2987** 及 `@linhr` 在 #3324 提出的 streaming read/write 方向）
+
+#### 问题是什么 & Root Cause
+1. **写端**：`StorageStreamSink` 原先在内存 `Vec<u8>` 中把所有 Arrow IPC 数据攒满 `max_file_size`（默认 128 MiB）后才整块 `store.put()`；64 个输出 channel 并发写时仅写缓冲峰值就可能占掉数 GB 堆内存。
+2. **读端**：`fetch_stream` 原先对每个 `part-*.arrow` 调用 `store.get(&location).await?.bytes().await?`，一次性把整个 128 MiB 对象全读入内存再交给 `StreamReader::try_new(Cursor::new(bytes), None)` 解码。
+
+#### 具体怎么改的
+1. **写端分档流式上传（`StorageStreamSink`）**：
+   - 新增 `DEFAULT_MULTIPART_CHUNK_SIZE = 5 MiB`（对齐 S3 multipart 最小分片大小），追踪 `upload: Option<Box<dyn MultipartUpload>>` 与当前文件已上传字节 `written_file_bytes`；
+   - **小文件零额外开销**：若文件在 `commit()` 或达到 `max_file_size` 前总大小未超过 5 MiB，仍走单次 `store.put()`（1 次 RPC，与原先完全一致）；
+   - **大文件自动升级流式上传**：当 `writer.get_ref().len() >= chunk_size` 且尚未达 `max_file_size` 时，懒开启 `store.put_multipart(&path).await`，通过 `std::mem::take(writer.get_mut())` 掏空当前编码缓冲并调用 `upload.put_part(...)` 立即释放内存（Arrow `StreamWriter<Vec<u8>>` 纯顺序追加、不回退 seek，因此分段掏空输出的是完全标准的连续 Arrow IPC 流）；
+   - **孤儿分片防护（Claude 复核加固）**：`flush_file()` 中若 `put_part` 或 `upload.complete()` 失败，立即调用 `upload.abort().await`；在 `impl Drop for StorageStreamSink` 中若仍有未提交的 `upload`，通过 `tokio::runtime::Handle::try_current()` 异步 spawn `upload.abort().await`，防止任务取消导致 S3/GCS 残留未完成分片。
+2. **读端零拷贝增量解码（`StorageReadState`）**：
+   - 将原先的 `StreamReader<Cursor<Bytes>>` 替换为 `GetResult::into_stream()`（异步 `BoxStream<Result<Bytes>>`）+ Arrow 60 原生非阻塞 `StreamDecoder` + `Buffer::from(chunk)`（零拷贝包装 `Bytes`）；
+   - 每收到一个网络/磁盘 chunk 立刻循环 `decoder.decode(&mut state.pending)` 向下游吐出已完整的 `RecordBatch`，对象 EOF 时调用 `decoder.finish()` 校验无半截消息截断。
+3. **在 `dev` 上砍掉/替换的内容（`aafec1e`）**：
+   - 按 `@linhr` 在 #3324 的架构意见，从 `dev` 移除了阻碍流式读写的自定义 12 字节 `SAILSHF1` CRC32 帧头（`finalize_storage_frame` / `decode_storage_frame`），回归纯标准 Arrow IPC 流；同步移除了 3 个依赖自定义帧头的旧 CRC 测试（`corrupted_shuffle_file_triggers_checksum_mismatch`、`truncated_framed_header_triggers_checksum_error`、`legacy_unframed_ipc_file_is_readable`），替换为下方 4 个流式读写与生命周期测试（在 `upstream/main` 上本就无自定义帧头，PR 9 为纯增量改动，**未删减任何上游现有用例**）。
+
+#### 测试增删明细（PR 9 `b6974cc`）
+- **保留上游全部 3 个原有测试**：`shuffle_prefix_decodes_url_path`、`stream_prefix_includes_channel`、`missing_storage_path_is_invalid`。
+- **新增 4 个流式与容错回归测试（基于自研 `ChunkedObjectStore` + `CountingUpload` 计数桩）**：
+  - `small_file_uses_single_put_and_streams_back_for_all_compressions`：验证 `None / Lz4 / Zstd` 小文件均走 `put_calls == 1, multipart_calls == 0`，且经 19 字节分块流式读回完全一致；
+  - `multipart_streaming_write_and_chunked_streaming_read`：设置 `chunk_size=512` 触发 multipart 分片写入（断言 `multipart_calls == 1, put_calls == 0, part_calls >= 2`），并通过 **17 字节非对齐极小分块**流式读回 6 个 LZ4 压缩 batch，验证逐行一致；
+  - `abort_and_drop_clean_up_in_flight_multipart_upload`：分别验证显式 `abort()` 与直接 `drop(sink)` 均真实触发 `upload.abort()`（`abort_calls` 递增至 1 和 2）；
+  - `truncated_ipc_stream_returns_error`：截断 IPC 流中间字节，验证流式读端 `decoder.finish()` 正确返回错误。
+- **验证**：`cargo test -p sail-execution stream::storage` **7/7 passed**（`dev` 上含 FileSlice/MemoryPool/BroadcastCache 为 **10/10 passed**）；`cargo clippy --no-deps -p sail-execution --lib` 与 `--tests` 双路 `-D warnings` **0 warnings**；1 TB SF1000 `q5` 峰值 RSS 从 ~38 GiB 降至 **23.67 GiB（-37%）**。
 - **附：1 TB SF1000 `q5` 分布式 Dynamic Filter 压测结论（2026-12-17）**：在 Blocking Storage Shuffle 下，下游 Stage 12（`orders ⋈ lineitem`）无法在阻塞边界前将动态过滤器推给上游 Stage 10（`lineitem` scan），`lineitem` 写盘量仍为 114.0 GiB 且因无效 bounds 同步超时（600s）。后续需补 DAG Blocking 拓扑检查跳过无效注册，并考虑从 `orders` 侧提前生成 Semi-Join Runtime Filter。
+
+#### 风险与缓解
+- **风险 1（非 S3 兼容存储的等长分片限制）**：部分小众对象存储（如 Cloudflare R2）要求 multipart 除最后一片外其余分片严格等长；当前每批超过 5 MiB 即触发 flush，各分片大小可能略有差异。
+  - **缓解**：S3 / GCS / Azure Blob / 本地盘均无等长分片要求；若未来需兼容 R2，只需在 `flush_multipart_chunk` 中按固定 `chunk_size` 切片即可。
+- **风险 2（串行 `put_part`）**：单 channel 内分片串行上传以换取最小内存占用，极端大单分区吞吐受限于单路上传延迟。
+  - **缓解**：Shuffle 写端天然由 64 个输出 channel 并行分摊，总吞吐已充分打满。
 
 ---
 
 ### 13. AQE Worker 级广播放大核算 + SMJ Skew Join 回归测试
 
 - **Commit**：`1ab2eff`（已合入 `dev`）
-- **核心改动**：在 `AdaptiveCoalesceOptions` 增加 `broadcast_workers`（取集群 Worker 上限），`convert_to_broadcast_join` 的广播放大系数从 `n` 升级为 `min(n, broadcast_workers)`（反映 4a Broadcast Cache + 4b 共享 `PreparedHashJoinBuild` 的真实每 Worker 一次读/建成本）；补充 `sort_merge_join_skew_join_splits_skewed_partition` 与 `adaptive_broadcast_join_uses_worker_amplification_factor` 回归测试。
-- **验证**：`cargo test -p sail-execution driver::job_scheduler::adaptive` **17/17 passed**。
+- **改动文件与行数**：
+  - `crates/sail-execution/src/driver/actor/options.rs`：**`+9`**（在 `AdaptiveCoalesceOptions` 新增 `broadcast_workers: usize`，由 `DriverOptions::try_new` 按 `worker_max_count.max(worker_initial_count).max(1)` 填充）
+  - `crates/sail-execution/src/driver/job_scheduler/adaptive.rs`：**`+113 / -2`**（升级放大系数公式 + 新增 2 个单测）
+  - `crates/sail-execution/src/driver/job_scheduler/core.rs` + `bench_support.rs`：补充测试构造字段 `broadcast_workers: 0`（保持旧测试按 task 数 `n` 行为不变）
+  - 合计：4 files, **`+162 / -10`**
 
-#### 风险与缓解
-- **风险 1（剥离 `SortExec` 破坏有序聚合或下游排序依赖）**：双模型交叉验证明确指出了 `AggregateExec(Partial)` 的 `InputOrderMode::Sorted/PartiallySorted` 和终态 `SORT BY` 两个隐患。
-  - **缓解**：已在代码中加上两道硬保护（`InputOrderMode::Linear` 检查 + 无下游终态 `output_ordering().is_some()` 拒绝转换）并补齐回归单测；有下游消费者时 `coalesce_stage` 已要求消费者只能是 `Shuffle` 或 `Broadcast`。
-- **风险 2（SMJ Skew Join 路径尚缺独立单测）**：`find_skew_join_inputs` 复用 `find_partitioned_join` 后支持 SMJ 切片，但目前尚未添加专门的 SMJ Skew Join 单测。
-  - **缓解**：后续拆上游 PR 前补齐 SMJ Skew Join 与非 Inner JoinType 转换单测。
+#### 具体怎么改的
+- 在 `convert_to_broadcast_join` 中，原放大门槛是 `small_total * n <= broadcast_join_threshold_bytes`；结合 Worker 级 Broadcast Cache（第 7 节）与共享 `PreparedHashJoinBuild`（第 9 节），同 Worker 上所有 Task 只读一次、只建一次哈希表，因此改为 `amplification = if broadcast_workers > 0 { n.min(broadcast_workers) } else { n }`，按 `small_total * amplification <= threshold` 核算，同时保留 `n < partitions`（必须实际减少 probe 任务数）硬门槛。
+
+#### 测试增删明细
+- **新增 2 个测试（无删减旧测试）**：
+  - `sort_merge_join_skew_join_splits_skewed_partition`：构造双侧带 `SortExec` 的 4 分区 `SortMergeJoinExec`（右表分区 0 为 1000 字节 vs 中位数 10 字节），验证 `find_skewed_partitions` 准确识别并拆分为 4 片；
+  - `adaptive_broadcast_join_uses_worker_amplification_factor`：验证 8→4 分区合并、小表 400B、阈值 1000B 场景下，`broadcast_workers=0`（400×4=1600>1000）拒绝转换，而 `broadcast_workers=2`（400×2=800≤1000）成功转为 Broadcast Join。
+- **验证**：`cargo test -p sail-execution driver::job_scheduler::adaptive` **17/17 passed**。
 
 ---
 
