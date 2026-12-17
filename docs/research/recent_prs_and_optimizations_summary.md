@@ -26,6 +26,21 @@
 | **12** | Storage Shuffle 流式读写（Multipart + `StreamDecoder`，PR 9） | **本地独立 PR 就绪** | `pr/storage-shuffle-streaming-io` (`b6974cc`, `dev`: `aafec1e`) | 1 file, `+546 / -69` |
 | **13** | AQE Worker 级广播放大核算 + SMJ Skew 单测 | **已合入 `dev`**（依赖 `adaptive.rs`） | `1ab2eff`（17/17 单测） | 4 files, `+162 / -10` |
 
+### 上游可提交性分级（维护者视角需求体检，2026-12-17）
+
+吸取 PR #3324 被 `@linhr` 询问 concrete use case 的经验，并对照 `lakehq/sail` Open Issues，将 7 个本地独立 PR 分支按「需求真实性 & 上游接受度」分为三档，审阅与发 PR 时按梯队筛选：
+
+- **第一档（真实硬需求 / 直接命中上游 Issue 或维护者公开方向，优先发）**：
+  - **PR 9**（`pr/storage-shuffle-streaming-io`）：直接命中上游 **Issue #2987** + `@linhr` 在 #3324 亲口提出的 streaming shuffle 路线图；零新配置、纯标准 Arrow IPC、1 TB 峰值 RSS 降 ~37%。
+  - **PR 7**（`pr/storage-shuffle-broadcast-cache`）：纯内部性能优化、零新配置，直接消除同 Worker 多 Task 重复 `LIST/GET`（呼应 **Issue #3083**）。
+  - **PR 6**（`pr/shared-prepared-hash-join-build`）：硬核性能优化（TPC-DS SF100 真实触发 83 次），但改动较大（+853 行），发前建议评估是否补一个简洁开关。
+- **第二档（合理补缺 / 存在设计权衡，挑着发或先讨论）**：
+  - **PR 4**（`pr/join-reorder-smj-rebase`）：修补 Sail 已有配置 `prefer_hash_join = false` 时 `join_reorder` 失效的缺口，零新配置，说服力强。
+  - **PR 8**（`pr/select-large-sort-merge-join`）：新增用户配置项且依赖静态估算（阈值敏感），维护者可能倾向由运行时 AQE 或 DataFusion HashJoin spill 解决——**建议先留本地 `dev` 或先开 Issue 讨论**。
+- **第三档（偏超前/自设需求或易与上游撞车，暂不直接发 PR）**：
+  - **PR 3**（`pr/sail-cache-dynamic-limit-ttl-rebase`）：目前尚无明确上游 Issue 或用户 `SET` 调用方要求热更新缓存，直接发 +826 行极易被问 use case——**留作本地储备**。
+  - **PR 5**（`pr/delta-files-rebase`）：上游近期密集改动 Delta Lake（`#3334`/`#3327`/`#3328`），且同时开启 `.detail`/`.history`/`.files` 三个新表名后缀，属于产品面 Feature——**建议先开 Feature Issue 确认语法再发 PR**。
+
 ---
 
 ## 第一部分：已提交到上游 `lakehq/sail` 的 PR
