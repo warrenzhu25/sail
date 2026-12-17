@@ -23,7 +23,7 @@
 | **9** | Worker 级共享 `PreparedHashJoinBuild`（PR 6） | **本地独立 PR 就绪** | `pr/shared-prepared-hash-join-build` (`c3dbc62`) | 6 files, `+853 / -11` |
 | **10** | 超大 Partitioned Join 自动切 SMJ（PR 8） | **本地独立 PR 就绪** | `pr/select-large-sort-merge-join` (`305c1b6`, `dev`: `af6e483`) | 5 files, `+644 / -0` |
 | **11** | Delta Lake `.files` 元数据表（PR 5） | **本地独立 PR 就绪** | `pr/delta-files-rebase` (`acb1fa5`) | 4 files, `+921 / -7` |
-| **12** | Storage Shuffle 流式读写（Multipart + `StreamDecoder`） | **已合入 `dev`**（可独立拆 PR） | `aafec1e`（SF1000 峰值 RSS `-37%`） | 1 file, `+455 / -207` |
+| **12** | Storage Shuffle 流式读写（Multipart + `StreamDecoder`，PR 9） | **本地独立 PR 就绪** | `pr/storage-shuffle-streaming-io` (`b6974cc`, `dev`: `aafec1e`) | 1 file, `+546 / -69` |
 | **13** | AQE Worker 级广播放大核算 + SMJ Skew 单测 | **已合入 `dev`**（依赖 `adaptive.rs`） | `1ab2eff`（17/17 单测） | 4 files, `+162 / -10` |
 
 ---
@@ -410,13 +410,14 @@ DataFusion 56 的 `HashJoinExec(Partitioned)` 在启用 Dynamic Filter 时，内
 
 ---
 
-### 12. Storage Shuffle 流式读写（Multipart 写 + Arrow `StreamDecoder` 读）
+### 12. PR 9（本地独立 PR 就绪）：Storage Shuffle 流式读写（Multipart 写 + Arrow `StreamDecoder` 读）
 
-- **Commit**：`aafec1e`（已合入 `dev`，响应 `@linhr` 在 #3324 中提出的标准 Arrow IPC + 流式读写方向）
+- **本地独立 PR 分支 / Commit**：`pr/storage-shuffle-streaming-io`（`b6974cc`, 基于最新 `upstream/main` `62a53f7`；`dev` 上 commit `aafec1e`），完全独立于 #3323，1 file `+546 / -69`，直接呼应 `@linhr` 在 #3324 提到的标准 Arrow IPC + streaming read/write 路线图。
 - **核心改动**（`crates/sail-execution/src/stream/storage/core.rs`）：
-  - **写端**：移除自定义 `SAILSHF1` 帧头，输出纯标准 Arrow IPC 流；小文件（`< 5 MiB`）保持单次 `put()` 零额外 RPC 开销，大文件自动升级 `store.put_multipart()` 按 **5 MiB** 分块流式上传并实时归零 `MemoryReservation`；`complete()` 失败与 `Drop` 时均自动取消在途 multipart upload 防止孤儿分片泄漏。
+  - **写端**：输出纯标准 Arrow IPC 流；小文件（`< 5 MiB`）保持单次 `put()` 零额外 RPC 开销，大文件自动升级 `store.put_multipart()` 按 **5 MiB** 分块流式上传；`complete()` 失败与 `Drop` 时均自动取消在途 multipart upload 防止孤儿分片泄漏。
   - **读端**：改为 `GetResult::into_stream()` + `arrow::ipc::reader::StreamDecoder` + 零拷贝 `Buffer::from(chunk)` 增量解码，不再一次性把 128 MiB 对象全读入内存。
-- **验证**：`cargo test -p sail-execution stream::storage` **10/10 passed**（含 17 字节非对齐分块流式读、`CountingUpload` multipart 分片/abort/`Drop` 计数与截断流报错）；1 TB SF1000 `q5` 峰值 RSS 降至 **23.67 GiB**。
+- **验证**：`cargo test -p sail-execution stream::storage` 全部通过（含 17 字节非对齐分块流式读、`CountingUpload` multipart 分片/`abort`/`Drop` 计数与截断流测试）；`cargo clippy --no-deps -p sail-execution --lib` 与 `--tests` 双路 `-D warnings` **0 warnings**；1 TB SF1000 `q5` 峰值 RSS 从 ~38 GiB 降至 **23.67 GiB（-37%）**。
+- **附：1 TB SF1000 `q5` 分布式 Dynamic Filter 压测结论（2026-12-17）**：在 Blocking Storage Shuffle 下，下游 Stage 12（`orders ⋈ lineitem`）无法在阻塞边界前将动态过滤器推给上游 Stage 10（`lineitem` scan），`lineitem` 写盘量仍为 114.0 GiB 且因无效 bounds 同步超时（600s）。后续需补 DAG Blocking 拓扑检查跳过无效注册，并考虑从 `orders` 侧提前生成 Semi-Join Runtime Filter。
 
 ---
 
@@ -468,6 +469,9 @@ git diff upstream/main...pr/storage-shuffle-broadcast-cache
 
 # 待审阅/待发 PR 8 (超大 Partitioned Join 自动切 SMJ)
 git diff upstream/main...pr/select-large-sort-merge-join
+
+# 待审阅/待发 PR 9 (Storage Shuffle 流式读写: Multipart + StreamDecoder)
+git diff upstream/main...pr/storage-shuffle-streaming-io
 
 # dev 上最新优化 commit
 git show 377ca81   # Q14 Dynamic Filter 死锁修复
