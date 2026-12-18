@@ -25,6 +25,7 @@
 | **11** | Delta Lake `.files` 元数据表（PR 5） | **本地独立 PR 就绪** | `pr/delta-files-rebase` (`acb1fa5`) | 4 files, `+921 / -7` |
 | **12** | Storage Shuffle 流式读写（Multipart + `StreamDecoder`，PR 9） | **本地独立 PR 就绪** | `pr/storage-shuffle-streaming-io` (`b6974cc`, `dev`: `aafec1e`) | 1 file, `+546 / -69` |
 | **13** | AQE Worker 级广播放大核算 + SMJ Skew 单测 | **已合入 `dev`**（依赖 `adaptive.rs`） | `1ab2eff`（17/17 单测） | 4 files, `+162 / -10` |
+| **14** | 跨 Blocking Shuffle 分布式 Semi-Join Bloom Filter 剪枝 | **已合入 `dev`**（45/45 单测 + Claude 复核 + SF1000/SF100 实测） | `dev`（SF1000 `q5 -43%`/`q8 -65%`/`q9 -32%`，TPC-DS 99/99） | 19 files（含 2 个新模块） |
 
 ### 上游可提交性分级（维护者视角需求体检，2026-12-17）
 
@@ -523,6 +524,91 @@ DataFusion 56 的 `HashJoinExec(Partitioned)` 在启用 Dynamic Filter 时，内
   - `sort_merge_join_skew_join_splits_skewed_partition`：构造双侧带 `SortExec` 的 4 分区 `SortMergeJoinExec`（右表分区 0 为 1000 字节 vs 中位数 10 字节），验证 `find_skewed_partitions` 准确识别并拆分为 4 片；
   - `adaptive_broadcast_join_uses_worker_amplification_factor`：验证 8→4 分区合并、小表 400B、阈值 1000B 场景下，`broadcast_workers=0`（400×4=1600>1000）拒绝转换，而 `broadcast_workers=2`（400×2=800≤1000）成功转为 Broadcast Join。
 - **验证**：`cargo test -p sail-execution driver::job_scheduler::adaptive` **17/17 passed**。
+
+---
+
+### 14. 跨 Blocking Storage Shuffle 的分布式 Semi-Join Bloom Filter 剪枝（2026-12-18）
+
+- **状态**：已合入 `dev`（经过 Claude Opus 5.5 跨模型 Review 并修复全部 6 项有效建议 + 45/45 单元测试 + 1 TB TPC-H SF1000 与 TPC-DS SF100 99q 全量实测验证）
+- **改动文件**：新增 2 个核心模块（`bloom_filter.rs`、`plan/runtime_filter_collect.rs`）+ 更新 17 个文件（`dynamic_filter.rs`、`topology.rs`、`state.rs`、`core.rs`、`adaptive.rs`、`preparation.rs`、`task_runner/actor/*`、`physical.proto`、`proto/codec.rs`、`Cargo.toml` 等）
+
+#### 问题背景：优化前是怎么工作的？为什么会失效？
+1. **旧机制（仅适用于 Pipelined Flight Shuffle）**：
+   - DataFusion 原生的 Join Dynamic Filter 由**下游 Join Stage（Stage C）的 `HashJoinExec`** 在建完哈希表后产出 `DynamicFilterPhysicalExpr`（通常是 Join Key 的 Min/Max 范围），再由 Sail 的 `DynamicFilterCoordinator` 通过 gRPC 反向推送给上游大表扫描 Stage（Stage B）的 `ParquetSource`。
+   - 这种「下游反推上游」只在 **Pipelined Shuffle** 下有效（Stage B 和 Stage C 并发运行，边扫边收过滤器）。
+2. **在 Blocking Storage Shuffle 下的两大硬伤**：
+   - **硬伤 1（阻塞屏障死锁/失效）**：在 Storage Shuffle 模式下，Sail 会在 Scan Stage 与 Join Stage 之间插入 `OutputMode::Blocking` 的 **Merge Stage**（落盘合并分区文件）。因此 Stage C（`HashJoinExec`）**必须等 Stage A（Build 端）和 Stage B（Probe 大表扫描）全部落盘完成后才能启动**！结果是 Stage B 在 Stage C 还没启动时就把 60 亿行 `lineitem` 全量扫完并写出 **101.9 GiB** 中间文件；同时旧协调器仍注册了这些跨 Blocking 不可达的过滤器，在 SF1000 `q5` 上直接引发 **600s 超时**。
+   - **硬伤 2（Min/Max 对均匀分布 Key 剪枝率为 0%）**：在 TPC-H 中，`o_orderdate` 与 `o_orderkey` 统计独立，`s_suppkey` / `p_partkey` 过滤后也均匀散落在全值域，单纯 Min/Max 几乎跳不过任何 Parquet RowGroup；但真正匹配的键往往只占 **0.7%–20%**（如 `q8` 的 `part` 仅 0.7%、`q5` 的 `supplier('AFRICA')` 仅 20%）。
+
+#### 优化后是怎么工作的？涉及哪些组件及端到端协同流程
+核心思路类似 Spark DPP / Databricks Photon / Velox 的 **Semi-Join Reduction**：**把动态过滤器的生产端从下游 Join Stage（Stage C）前移到 Blocking Build Stage（Stage A）**，在 Build 端写 Shuffle 时顺手构建紧凑的 **Split-Block Bloom Filter**，并在调度 DAG 中加一条无环边 `Stage A → Stage B`，让 Build 端先跑完、Driver 合并并下发全局 Bloom Filter 后再启动 Probe 大表扫描，在 **Shuffle 写盘之前** 直接砍掉 80%–99% 的无效行！
+
+```text
+[Planning 阶段 - Driver]
+  JobGraph::try_new()
+    └─> plan_blocking_semi_join_filters()
+          ├─ 识别 Blocking HashJoinExec / SortMergeJoinExec（仅 Inner/Left/LeftSemi/RightSemi + NullEqualsNothing）
+          ├─ 穿透 Storage Merge Stage + 中间 Inner Join（含 Projection 列重映射）定位 Build Origin 与 Probe DataSourceExec
+          ├─ 安全防护：拒绝含 fetch/Limit 的 Probe、拒绝多消费者共享 Scan/CTE、拒绝 >60M 行超大 Build、保证 Stage DAG 无环
+          ├─ Build Stage 顶部套 RuntimeFilterCollectExec；Probe Scan 上方套 FilterExec(DynamicFilterPhysicalExpr)
+          └─ 返回额外调度边 (build_stage, probe_stage)
+    └─> JobTopology::try_new_with_dependencies()
+          └─ 做 Region 级可达性无环校验，写入 Probe Region → Build Region 依赖边
+    └─> DynamicFilterCoordinator::register_job()
+          ├─ 注册新的 RuntimeFilterCollectExec 路由
+          └─ 对旧的「Producer 阻塞依赖 Consumer」的不可达动态过滤器立即 mark_complete() 并跳过注册（根治 600s 超时）
+
+[Runtime 执行阶段 - Build Stage A → Driver → Probe Stage B]
+  1. Build Stage A 各分区在 Worker 上流式执行：
+     RuntimeFilterCollectExec 零额外 I/O 旁路观测每个 RecordBatch 的 Build Key，写入 256-bit SplitBlockBloomFilter；
+     流 EOF 时按饱和度（>85% 退化为 lit(true)）/ 空分区（lit(false)）更新 DynamicFilterPhysicalExpr 并 mark_complete()。
+  2. Happens-Before 屏障（TaskRunner preparation.rs + watch_producer_dynamic_filter）：
+     Worker 将分区 Bloom Filter 经 LZ4 压缩后通过 ReportDynamicFilterUpdate RPC 发给 Driver，
+     仅当 await_on_eof=true（RuntimeFilterCollectExec）时等待 Driver RPC ACK 完成后，才回报 TaskStatus::Succeeded。
+  3. Driver 端 O(1) 内存增量合并（DynamicFilterCoordinator::report_update）：
+     每收到一个 Build 分区报告，立刻按位 OR 并入单个 MergedBloomState（峰值内存仅 1× filter_size，而非 P×），
+     若任意时刻 fill_ratio > 0.85 或出现混合非 Bloom 谓词则立即短路降级为 noop_complete()。
+  4. Probe Stage B 启动前下推（register_consumer_target + DynamicFilterRegistry）：
+     Build Stage A 全部完成后，JobTopology 解锁 Probe Stage B；
+     Driver 按 Worker 去重推送合并后的单一 BloomFilterPhysicalExpr（每个 Worker 仅推 1 次，而非每 Task 1 次）；
+     Worker 侧 FilterExec(DynamicFilterPhysicalExpr) 在 Parquet 解码后、Repartition/ShuffleWriteExec 前直接向量化过滤无效行！
+```
+
+#### 各核心组件职责
+1. **`SplitBlockBloomFilter` & `BloomFilterPhysicalExpr`**（`crates/sail-execution/src/bloom_filter.rs`）：
+   - 采用与 Parquet/Impala 一致的 256-bit（8×`u32`）缓存行对齐分块结构 + 跨进程确定性 Hash（SplitMix64 / FNV-1a），天然支持多分区无损按位 OR 合并；
+   - 支持 `Int32/Int64/UInt32/UInt64/Date32/Date64/Utf8/LargeUtf8/Utf8View` 向量化探测，NULL 键严格返回 `false`（符合 SQL `NullEqualsNothing` 语义）；
+   - `lz4_flex` 压缩序列化 + 解压前 4 字节长度头校验（防解压炸弹）。
+2. **`RuntimeFilterCollectExec`**（`crates/sail-execution/src/plan/runtime_filter_collect.rs`）：
+   - 透传 `ExecutionPlan`，保持原 Stage 的 Schema/Partitioning/Ordering 不变；流 EOF/Error/Drop 均保证 `mark_complete()` 绝不挂死。
+3. **跨 Blocking 规划与协调**（`crates/sail-execution/src/dynamic_filter.rs`）：
+   - 多跳穿透 Storage Merge Stage 与中间 Inner Join（支持如 `q5` 的 `supplier → (orders ⋈ lineitem)`、`q8` 的 `part → (orders ⋈ lineitem)`）；
+   - 自适应 Sizing：有行数统计按 `10 bits/key` 分配；无行数统计时优先按 `build_scan_bytes / 64` 估算使小维表保持 L2/L3 缓存友好（几百 KiB），Join Stage Build 按 Probe 规模分档（`>=50 GiB` 用 16 MiB、`>=5 GiB` 用 2 MiB、其余 256 KiB）。
+4. **拓扑与 AQE 协同**（`topology.rs`、`state.rs`、`adaptive.rs`）：
+   - `JobTopology::try_new_with_dependencies` 支持 Range Shuffle 重建时保留额外依赖边，并做 Region 级环检测；
+   - `adaptive.rs` 的 `is_shuffle_merge_stage` 穿透 `RuntimeFilterCollectExec`，完整保留 AQE Coalesce / Broadcast / Skew Join。
+5. **Worker 侧 Happens-Before 与安全取消**（`task_runner/preparation.rs`、`task_runner/actor/*`）：
+   - `ProducerDynamicFilter::await_on_eof` 仅对 `RuntimeFilterCollectExec` 开启（避免命中共享 `PreparedHashJoinBuild` 的旧 `HashJoinExec` 因不调 `mark_complete()` 而挂死），且 ACK 等待纳入 `tokio::select!` 响应任务取消。
+6. **Protobuf 编解码**（`proto/sail/plan/physical.proto`、`proto/codec.rs`）：
+   - 新增 `ExtendedPhysicalExprNode::BloomFilter`（field 9）与 `ExtendedPhysicalPlanNode::RuntimeFilterCollect`（field 86）。
+
+#### 跨模型 Review（Claude Opus 5.5）发现与修复
+- 修复 6 项有效问题：Probe 端禁止下推到带 `fetch()` 限行算子下方、禁止过滤多消费者共享 Scan/CTE、`JobTopology` 增加 Region 级环检测并改为遍历 `task_to_region`、LZ4 解压前置长度校验、Driver 混合谓词防御降级、Worker ACK 等待响应 `cancel`，以及魔数常量化。
+
+#### 实测结果与回归验证
+- **单元测试**：`cargo test -p sail-execution --lib -- bloom_filter dynamic_filter topology adaptive` **45/45 passed**（新增 10 个回归与集成测试覆盖 HashJoin/SMJ、不安全 JoinType/`NullEqualsNull`、带 `fetch` Limit 防护、三表星型 Join 穿透投影、超大 Build 跳过与紧凑 Sizing、多分区按位 OR 合并/空分区/饱和短路/Worker 去重推送、不可达旧过滤器跳过、Protobuf 往返）。
+- **1 TB TPC-H SF1000 端到端实测**（4 Worker × 256 Slots，64 GiB MemoryMax，0 Swap，无 Fat LTO）：
+  - **`q5`**（`rows=5`）：**485.1 s（调优后 302.3 s；旧 DynFilter 600s 超时）→ 171.93 s**（**-64.6% / -43.1%**，反超单机 Local 214.58 s）；Shuffle 峰值落盘 **101.9 GiB → 24.8 GiB（-75.7%）**；
+  - **`q8`**（`rows=2`）：**537.8 s → 185.14–190.20 s（-64.6%，2.83×）**，反超单机 Local（209.95 s）；Shuffle 峰值落盘压至 **2.22 GiB（-97%+）**；
+  - **`q9`**（`rows=175`）：**537.2 s → 365.01 s（-32.1%，省 172.2 s）**，且在单机 Local 80 GiB OOM 失败的场景下 64 GiB 稳过；
+  - **`q7`**（`rows=4`）：**194.84 s** 稳过。
+- **TPC-DS SF100 全量 99q 回归**：**99/99 全部通过，与 Local 行数 0 偏差**（旧 `D_storage_aqe_dyn` 仅 92/99）；Sizing 修复后 5 条多 Join 慢查询总耗时从 `180.6 s → 64.5 s`（`q24` `-84.8%`、`q50` `-66.9%`、`q16` `-66.6%`、`q17` `-61.8%`）。
+
+#### 风险与缓解
+- **风险 1（串行化延迟）**：新增 `Build Stage → Probe Stage` 依赖边会推迟 Probe Scan 启动；若 Build Stage 很慢且最终 Bloom 饱和，会白等 Build 耗时（如 SF1000 `q3` 的 1.4 亿行 `orders ⋈ customer`）。
+  - **缓解**：已内置 `MAX_BLOOM_BUILD_ROWS = 60M` 编译期基数门槛与 `build_scan_bytes > probe_scan_bytes` 防护；在有表统计信息时自动跳过超大 Build。
+- **风险 2（内存占用）**：高并发下每个 Build Task 持有一个分区 Bloom Filter。
+  - **缓解**：小维表按 `build_scan_bytes / 64` 紧凑分配（数百 KiB），大表上限封顶 16–32 MiB，Driver 端 O(1) 增量合并、Worker 端全任务共享单份 `Arc<BloomFilterPhysicalExpr>`，SF1000 实测全程 0 Swap。
 
 ---
 
