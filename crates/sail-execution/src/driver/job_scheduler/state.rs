@@ -34,6 +34,7 @@ pub struct JobDescriptor {
     /// The settings of the driver session for tasks that run on workers.
     pub session: Arc<JobSession>,
     pub graph: JobGraph,
+    pub extra_stage_deps: Vec<(usize, usize)>,
     pub topology: JobTopology,
     pub stages: Vec<StageDescriptor>,
     pub regions: Vec<TaskRegionDescriptor>,
@@ -96,7 +97,7 @@ impl JobDescriptor {
         state: JobState,
         context: Arc<TaskContext>,
     ) -> ExecutionResult<Self> {
-        Self::try_new_with_options(graph, state, context, false)
+        Self::try_new_with_options(graph, state, context, false, vec![])
     }
 
     pub fn try_new_with_options(
@@ -104,6 +105,7 @@ impl JobDescriptor {
         state: JobState,
         context: Arc<TaskContext>,
         allow_join_dynamic_filter_pushdown: bool,
+        extra_stage_deps: Vec<(usize, usize)>,
     ) -> ExecutionResult<Self> {
         let stages = graph
             .stages()
@@ -116,7 +118,7 @@ impl JobDescriptor {
                 coalesced: None,
             })
             .collect();
-        let topology = JobTopology::try_new(&graph)?;
+        let topology = JobTopology::try_new_with_dependencies(&graph, &extra_stage_deps)?;
         let regions = TaskRegionDescriptor::new_regions(&topology);
         let range_shuffles = vec![RangeShuffleState::Sampling; graph.range_shuffles().len()];
         let context =
@@ -126,6 +128,7 @@ impl JobDescriptor {
             context,
             session,
             graph,
+            extra_stage_deps,
             topology,
             stages,
             regions,
@@ -167,7 +170,8 @@ impl JobDescriptor {
                 stage.tasks = TaskDescriptor::new_tasks(partitions);
             }
         }
-        self.topology = JobTopology::try_new(&self.graph)?;
+        self.topology =
+            JobTopology::try_new_with_dependencies(&self.graph, &self.extra_stage_deps)?;
         self.regions = TaskRegionDescriptor::new_regions(&self.topology);
         self.range_shuffles[shuffle] = RangeShuffleState::Resolved;
         Ok(changed)

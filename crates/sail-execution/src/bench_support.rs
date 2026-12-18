@@ -68,6 +68,7 @@ pub fn bench_aqe_coalesce_decision(
         JobState::Draining,
         Arc::new(TaskContext::default()),
         false,
+        vec![],
     )?;
     for stage in 0..=1 {
         for task in &mut job.stages[stage].tasks {
@@ -162,6 +163,7 @@ pub fn bench_aqe_broadcast_decision(
         JobState::Draining,
         Arc::new(TaskContext::default()),
         false,
+        vec![],
     )?;
 
     let join_stage = job

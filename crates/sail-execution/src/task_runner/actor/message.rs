@@ -144,6 +144,7 @@ pub enum TaskRunnerMessage {
         key: TaskKey,
         filter_id: u64,
         payload: DynamicFilterUpdatePayload,
+        ack: Option<oneshot::Sender<()>>,
     },
     PushDynamicFilterUpdate {
         job_id: JobId,

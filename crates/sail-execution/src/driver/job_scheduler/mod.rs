@@ -9,6 +9,8 @@ mod topology;
 
 #[cfg(test)]
 pub(crate) use core::tests::{event_reporter, test_driver_args};
+#[cfg(test)]
+pub(crate) use topology::JobTopology;
 use std::sync::Arc;
 
 use datafusion::arrow::datatypes::SchemaRef;

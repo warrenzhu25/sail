@@ -63,6 +63,7 @@ struct PreparedTaskPlan {
     eligible_builds: std::collections::HashMap<usize, PreparedBuildKey>,
     reads: Vec<ShuffleReadExec>,
     watcher_guards: Vec<DropGuard>,
+    watcher_handles: Vec<tokio::task::JoinHandle<()>>,
     context: Arc<TaskContext>,
 }
 
@@ -93,6 +94,7 @@ impl TaskPreparation {
                 }
                 let mut pending_reads = PendingReads(Some(prepared.reads));
                 let _watcher_guards = prepared.watcher_guards;
+                let watcher_handles = prepared.watcher_handles;
                 let plan = attach_prepared_hash_builds(
                     prepared.plan,
                     &prepared.eligible_builds,
@@ -110,6 +112,7 @@ impl TaskPreparation {
                     stream,
                     pending_reads.0.take().unwrap_or_default(),
                     _watcher_guards,
+                    watcher_handles,
                 ))
             },
         )
@@ -180,17 +183,22 @@ impl TaskPreparation {
             ));
         }
         let mut watcher_guards = Vec::with_capacity(plan_filters.producers.len());
+        let mut watcher_handles = Vec::with_capacity(plan_filters.producers.len());
         let has_producers = !plan_filters.producers.is_empty();
         for (filter_id, producer) in plan_filters.producers {
+            let await_on_eof = producer.await_on_eof;
             let watcher_cancel = CancellationToken::new();
             watcher_guards.push(watcher_cancel.clone().drop_guard());
-            self.runtime.primary().spawn(watch_producer_dynamic_filter(
+            let join_handle = self.runtime.primary().spawn(watch_producer_dynamic_filter(
                 self.handle.clone(),
                 key.clone(),
                 filter_id,
                 producer,
                 watcher_cancel,
             ));
+            if await_on_eof {
+                watcher_handles.push(join_handle);
+            }
         }
         let context = if has_producers
             && !context
@@ -222,6 +230,7 @@ impl TaskPreparation {
             eligible_builds,
             reads,
             watcher_guards,
+            watcher_handles,
             context,
         })
     }
@@ -320,10 +329,13 @@ impl TaskPreparation {
 
 /// Releases the inputs the task never executed and cancels producer dynamic filter watchers
 /// once its stream is dropped, which happens when the task succeeds, fails, or is canceled.
+/// On clean EOF, awaits producer watcher handles before yielding `None` so final dynamic filter
+/// reports reach the driver strictly before `TaskStatus::Succeeded`.
 fn release_unexecuted_on_drop(
     stream: SendableRecordBatchStream,
     reads: Vec<ShuffleReadExec>,
     watcher_guards: Vec<DropGuard>,
+    watcher_handles: Vec<tokio::task::JoinHandle<()>>,
 ) -> SendableRecordBatchStream {
     struct Guard(Vec<ShuffleReadExec>, #[allow(dead_code)] Vec<DropGuard>);
 
@@ -337,13 +349,39 @@ fn release_unexecuted_on_drop(
 
     let guard = Guard(reads, watcher_guards);
     let schema = stream.schema();
-    Box::pin(RecordBatchStreamAdapter::new(
-        schema,
-        stream.map(move |item| {
-            let _ = &guard;
-            item
-        }),
-    ))
+    if watcher_handles.is_empty() {
+        return Box::pin(RecordBatchStreamAdapter::new(
+            schema,
+            stream.map(move |item| {
+                let _ = &guard;
+                item
+            }),
+        ));
+    }
+    let output = futures::stream::unfold(
+        (stream, Some(watcher_handles), guard),
+        |(mut stream, mut handles, guard)| async move {
+            match stream.next().await {
+                Some(item) => {
+                    if item.is_err() {
+                        // On stream error, do not wait for watchers; dropping `guard` cancels them.
+                        handles = None;
+                    }
+                    Some((item, (stream, handles, guard)))
+                }
+                None => {
+                    if let Some(handles) = handles.take() {
+                        for handle in handles {
+                            let _ = handle.await;
+                        }
+                    }
+                    drop(guard);
+                    None
+                }
+            }
+        },
+    );
+    Box::pin(RecordBatchStreamAdapter::new(schema, output))
 }
 
 /// Dropping the pending stream cancels preparation cooperatively. The blocking task owns

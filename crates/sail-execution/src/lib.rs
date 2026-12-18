@@ -3,6 +3,7 @@
 #[cfg(any(test, feature = "bench-support"))]
 #[doc(hidden)]
 pub mod bench_support;
+mod bloom_filter;
 pub mod driver;
 mod dynamic_filter;
 pub mod error;

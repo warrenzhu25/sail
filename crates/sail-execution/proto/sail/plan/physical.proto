@@ -100,6 +100,7 @@ message ExtendedPhysicalPlanNode {
     StagedFileWriteCommitExecNode staged_file_write_commit = 83;
     StagedFileWriteExecNode staged_file_write = 84;
     AvroSinkExecNode avro_sink = 85;
+    RuntimeFilterCollectExecNode runtime_filter_collect = 86;
   }
 }
 
@@ -162,6 +163,7 @@ message ExtendedPhysicalExprNode {
     SchemaEvolutionDefaultExprNode schema_evolution_default = 6;
     Float16LiteralExprNode float16_literal = 7;
     HilbertKeyExprNode hilbert_key = 8;
+    BloomFilterExprNode bloom_filter = 9;
   }
 }
 
@@ -1669,4 +1671,22 @@ message IcebergImportedExecNode {
   bytes base_config = 1;
   string format = 2;
   bool schema_evolution = 3;
+}
+
+message BloomFilterExprNode {
+  uint32 num_blocks = 1;
+  bytes lz4_data = 2;
+}
+
+message RuntimeFilterSpecNode {
+  uint64 filter_id = 1;
+  bytes build_key_expr = 2;
+  bytes probe_key_expr = 3;
+  bytes probe_schema = 4;
+  uint32 num_blocks = 5;
+}
+
+message RuntimeFilterCollectExecNode {
+  bytes input = 1;
+  repeated RuntimeFilterSpecNode specs = 2;
 }

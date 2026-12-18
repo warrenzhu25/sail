@@ -148,7 +148,8 @@ impl Actor for TaskRunnerActor {
                 key,
                 filter_id,
                 payload,
-            } => self.handle_report_dynamic_filter_update(ctx, key, filter_id, payload),
+                ack,
+            } => self.handle_report_dynamic_filter_update(ctx, key, filter_id, payload, ack),
             TaskRunnerMessage::PushDynamicFilterUpdate {
                 job_id,
                 filter_id,

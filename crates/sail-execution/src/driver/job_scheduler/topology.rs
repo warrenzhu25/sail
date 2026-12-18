@@ -55,7 +55,18 @@ impl JobTopology {
     }
 
     /// Groups pipelined stages into components and builds the topology of task regions and stages.
+    #[cfg(test)]
     pub fn try_new(graph: &JobGraph) -> ExecutionResult<Self> {
+        Self::try_new_with_dependencies(graph, &[])
+    }
+
+    /// Groups pipelined stages into components and builds the topology of task regions and stages,
+    /// adding any extra `(upstream_stage, downstream_stage)` scheduling dependencies (such as
+    /// cross-blocking-shuffle runtime filter producers that must complete before their probe scans).
+    pub fn try_new_with_dependencies(
+        graph: &JobGraph,
+        extra_stage_deps: &[(usize, usize)],
+    ) -> ExecutionResult<Self> {
         let mut stages = (0..graph.stages().len())
             .map(|_| StageTopology { consumers: vec![] })
             .collect::<Vec<_>>();
@@ -231,12 +242,81 @@ impl JobTopology {
             }
         }
 
+        // Apply extra inter-stage scheduling dependencies (e.g., runtime filter build -> probe).
+        for &(upstream_stage, downstream_stage) in extra_stage_deps {
+            if graph.stages().get(upstream_stage).is_none()
+                || graph.stages().get(downstream_stage).is_none()
+            {
+                log::warn!(
+                    "ignoring invalid extra stage dependency ({upstream_stage} -> {downstream_stage})"
+                );
+                continue;
+            }
+            let upstream_regions: HashSet<usize> = task_to_region
+                .iter()
+                .filter(|(t, _)| t.stage == upstream_stage)
+                .map(|(_, &r)| r)
+                .collect();
+            let downstream_regions: Vec<usize> = regions
+                .iter()
+                .enumerate()
+                .filter(|(_, region)| region.tasks.iter().any(|t| t.stage == downstream_stage))
+                .map(|(r, _)| r)
+                .collect();
+            // Verify no extra dependency closes a cycle in the region DAG (pipelined components
+            // can merge multiple stages into a single region).
+            let would_cycle = downstream_regions.iter().any(|&d_reg| {
+                upstream_regions.iter().any(|&u_reg| {
+                    u_reg != d_reg && region_depends_on(&regions, u_reg, d_reg)
+                })
+            });
+            if would_cycle {
+                log::warn!(
+                    "skipping extra stage dependency ({upstream_stage} -> {downstream_stage}) that would create a region cycle"
+                );
+                continue;
+            }
+            for d_reg in downstream_regions {
+                for &u_reg in &upstream_regions {
+                    if u_reg != d_reg {
+                        regions[d_reg].dependencies.insert(u_reg);
+                    }
+                }
+            }
+        }
+
         Ok(Self {
             regions,
             stages,
             task_regions: task_to_region,
         })
     }
+}
+
+/// Returns `true` if `start_region` transitively depends on `target_region`.
+fn region_depends_on(
+    regions: &[TaskRegionTopology],
+    start_region: usize,
+    target_region: usize,
+) -> bool {
+    let mut visited = HashSet::new();
+    let mut stack = vec![start_region];
+    while let Some(curr) = stack.pop() {
+        if !visited.insert(curr) {
+            continue;
+        }
+        if let Some(region) = regions.get(curr) {
+            for &dep in &region.dependencies {
+                if dep == target_region {
+                    return true;
+                }
+                if !visited.contains(&dep) {
+                    stack.push(dep);
+                }
+            }
+        }
+    }
+    false
 }
 
 #[cfg(test)]

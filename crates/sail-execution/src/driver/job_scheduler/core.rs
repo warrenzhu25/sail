@@ -87,12 +87,20 @@ impl JobScheduler {
             "job {job_id} execution plan\n{}",
             DisplayableExecutionPlan::new(plan.as_ref()).indent(true)
         );
-        let graph = JobGraph::try_new(
+        let mut graph = JobGraph::try_new(
             plan,
             crate::job_graph::JobGraphOptions {
                 shuffle_backend: self.options.shuffle_backend.clone(),
             },
         )?;
+        let extra_stage_deps = if self.options.enable_distributed_dynamic_filter_pushdown {
+            crate::dynamic_filter::plan_blocking_semi_join_filters(
+                &mut graph,
+                self.options.distributed_dynamic_filter_min_scan_bytes,
+            )
+        } else {
+            vec![]
+        };
         debug!("job {job_id} job graph \n{graph}");
         let (context, abort_cleanups) = Self::register_abort_cleanups(&graph, &context)?;
 
@@ -108,6 +116,7 @@ impl JobScheduler {
             JobState::Running { output },
             context,
             self.options.enable_distributed_dynamic_filter_pushdown,
+            extra_stage_deps,
         )?;
         descriptor.abort_cleanups = abort_cleanups;
         descriptor.access_cleanups = access_cleanups;

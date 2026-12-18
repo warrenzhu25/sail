@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
+mod runtime_filter_collect;
 mod shuffle_buffer;
 mod shuffle_compact;
 mod shuffle_read;
 mod shuffle_write;
 mod stage_input;
 
+pub(crate) use runtime_filter_collect::{RuntimeFilterCollectExec, RuntimeFilterSpec};
 pub(crate) use shuffle_read::ShuffleReadExec;
 pub(crate) use shuffle_write::{ShufflePartitioning, ShuffleWriteExec};
 pub(crate) use stage_input::StageInputExec;

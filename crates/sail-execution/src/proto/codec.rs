@@ -382,6 +382,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use url::Url;
 
+use crate::bloom_filter::{BloomFilterPhysicalExpr, SplitBlockBloomFilter};
 use crate::plan::r#gen::extended_aggregate_udf::UdafKind;
 use crate::plan::r#gen::extended_physical_expr_node::ExprKind;
 use crate::plan::r#gen::extended_physical_plan_node::NodeKind;
@@ -389,11 +390,12 @@ use crate::plan::r#gen::extended_scalar_udf::UdfKind;
 use crate::plan::r#gen::extended_stream_udf::StreamUdfKind;
 use crate::plan::r#gen::extended_window_udf::UdwfKind;
 use crate::plan::r#gen::{
-    CastColumnExprNode, ExtendedAggregateUdf, ExtendedPhysicalExprNode, ExtendedPhysicalPlanNode,
-    ExtendedScalarUdf, ExtendedStreamUdf, ExtendedWindowUdf, HilbertColumnPath, HilbertKeyExprNode,
-    IcebergPartitionTransformExprNode, LambdaExprNode, LambdaVariableExprNode,
+    BloomFilterExprNode, CastColumnExprNode, ExtendedAggregateUdf, ExtendedPhysicalExprNode,
+    ExtendedPhysicalPlanNode, ExtendedScalarUdf, ExtendedStreamUdf, ExtendedWindowUdf,
+    HilbertColumnPath, HilbertKeyExprNode, IcebergPartitionTransformExprNode, LambdaExprNode,
+    LambdaVariableExprNode,
 };
-use crate::plan::{StageInputExec, r#gen};
+use crate::plan::{RuntimeFilterCollectExec, RuntimeFilterSpec, StageInputExec, r#gen};
 use crate::proto::converter::MAX_EMPTY_GROUPING_SETS;
 use crate::proto::decode::{
     try_decode_field_ref, try_decode_message, try_decode_physical_expr_with_converter,
@@ -1928,6 +1930,44 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 let input =
                     try_decode_physical_plan_with_converter(ctx, self, proto_converter, &input)?;
                 Ok(Arc::new(HivePartitionWriteExec::new(input)))
+            }
+            NodeKind::RuntimeFilterCollect(r#gen::RuntimeFilterCollectExecNode { input, specs }) => {
+                let input =
+                    try_decode_physical_plan_with_converter(ctx, self, proto_converter, &input)?;
+                let build_schema = input.schema();
+                let mut decoded_specs = Vec::with_capacity(specs.len());
+                for spec in specs {
+                    let probe_schema = Arc::new(try_decode_schema(&spec.probe_schema)?);
+                    let build_key_expr = try_decode_physical_expr_with_converter(
+                        ctx,
+                        self,
+                        proto_converter,
+                        &spec.build_key_expr,
+                        &build_schema,
+                    )?;
+                    let probe_key_expr = try_decode_physical_expr_with_converter(
+                        ctx,
+                        self,
+                        proto_converter,
+                        &spec.probe_key_expr,
+                        &probe_schema,
+                    )?;
+                    let dynamic_filter = Arc::new(
+                        datafusion::physical_expr::expressions::DynamicFilterPhysicalExpr::new(
+                            vec![Arc::clone(&probe_key_expr)],
+                            datafusion::physical_expr::expressions::lit(true),
+                        ),
+                    );
+                    decoded_specs.push(RuntimeFilterSpec {
+                        filter_id: spec.filter_id,
+                        dynamic_filter,
+                        build_key_expr,
+                        probe_key_expr,
+                        probe_schema,
+                        num_blocks: spec.num_blocks as usize,
+                    });
+                }
+                Ok(Arc::new(RuntimeFilterCollectExec::new(input, decoded_specs)))
             }
             NodeKind::StreamCollector(r#gen::StreamCollectorExecNode { input }) => {
                 let input =
@@ -4511,6 +4551,40 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 Arc::clone(write.input()),
             )?;
             NodeKind::HivePartitionWrite(r#gen::HivePartitionWriteExecNode { input })
+        } else if let Some(collect) = node.downcast_ref::<RuntimeFilterCollectExec>() {
+            let input = try_encode_physical_plan_with_converter(
+                self,
+                proto_converter,
+                Arc::clone(collect.input()),
+            )?;
+            let mut specs = Vec::with_capacity(collect.specs().len());
+            for spec in collect.specs() {
+                let build_key_expr = try_encode_physical_expr_with_converter(
+                    self,
+                    proto_converter,
+                    &spec.build_key_expr,
+                )?;
+                let probe_key_expr = try_encode_physical_expr_with_converter(
+                    self,
+                    proto_converter,
+                    &spec.probe_key_expr,
+                )?;
+                let probe_schema = try_encode_schema(&spec.probe_schema)?;
+                let num_blocks = u32::try_from(spec.num_blocks).map_err(|_| {
+                    plan_datafusion_err!(
+                        "RuntimeFilterSpec num_blocks {} does not fit in u32",
+                        spec.num_blocks
+                    )
+                })?;
+                specs.push(r#gen::RuntimeFilterSpecNode {
+                    filter_id: spec.filter_id,
+                    build_key_expr,
+                    probe_key_expr,
+                    probe_schema,
+                    num_blocks,
+                });
+            }
+            NodeKind::RuntimeFilterCollect(r#gen::RuntimeFilterCollectExecNode { input, specs })
         } else if let Some(file_delete_exec) = node.downcast_ref::<FileDeleteExec>() {
             NodeKind::FileDelete(r#gen::FileDeleteExecNode {
                 object_store_url: file_delete_exec.object_store_url().as_str().to_string(),
@@ -6132,6 +6206,22 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                     )?,
                 ))
             }
+            ExprKind::BloomFilter(node) => {
+                if inputs.len() != 1 {
+                    return plan_err!(
+                        "BloomFilterPhysicalExpr expects 1 input, got {}",
+                        inputs.len()
+                    );
+                }
+                let filter = SplitBlockBloomFilter::from_lz4_bytes(
+                    node.num_blocks as usize,
+                    &node.lz4_data,
+                )?;
+                Ok(Arc::new(BloomFilterPhysicalExpr::new(
+                    Arc::clone(&inputs[0]),
+                    Arc::new(filter),
+                )))
+            }
             other => plan_err!("Unsupported physical expr node: {other:?}"),
         }
     }
@@ -6185,6 +6275,17 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                         string_boundaries: string_boundaries.clone(),
                     })
                     .collect(),
+            })
+        } else if let Some(bloom) = node.downcast_ref::<BloomFilterPhysicalExpr>() {
+            let num_blocks = u32::try_from(bloom.filter().num_blocks()).map_err(|_| {
+                plan_datafusion_err!(
+                    "BloomFilterPhysicalExpr num_blocks {} does not fit in u32",
+                    bloom.filter().num_blocks()
+                )
+            })?;
+            ExprKind::BloomFilter(BloomFilterExprNode {
+                num_blocks,
+                lz4_data: bloom.filter().to_lz4_bytes(),
             })
         } else {
             return plan_err!("unsupported physical expr extension: {node}");

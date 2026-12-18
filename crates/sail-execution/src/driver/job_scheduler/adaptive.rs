@@ -29,7 +29,7 @@ use crate::driver::job_scheduler::state::{
 };
 use crate::id::JobId;
 use crate::job_graph::{InputMode, OutputMode};
-use crate::plan::StageInputExec;
+use crate::plan::{RuntimeFilterCollectExec, StageInputExec};
 use crate::shuffle::ShuffleBackendKind;
 use crate::task::definition::FileSlice;
 
@@ -80,9 +80,14 @@ pub(crate) fn effective_target_partition_bytes(
 /// for a shuffle consumed by a single task per partition.
 fn is_shuffle_merge_stage(job: &JobDescriptor, stage: usize) -> bool {
     let stage = &job.graph.stages()[stage];
+    let inner = stage
+        .plan
+        .downcast_ref::<RuntimeFilterCollectExec>()
+        .map(|c| c.input())
+        .unwrap_or(&stage.plan);
     matches!(stage.mode, OutputMode::Blocking)
         && matches!(stage.inputs.as_slice(), [input] if matches!(input.mode, InputMode::Shuffle))
-        && stage.plan.downcast_ref::<StageInputExec<usize>>().is_some()
+        && inner.downcast_ref::<StageInputExec<usize>>().is_some()
 }
 
 /// Returns the output size in bytes of each partition of the stage,

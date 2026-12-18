@@ -236,8 +236,12 @@ impl TaskRunnerActor {
         key: TaskKey,
         filter_id: u64,
         payload: DynamicFilterUpdatePayload,
+        ack: Option<oneshot::Sender<()>>,
     ) -> ActorAction {
         if self.tasks.is_canceled(&key) || self.tasks.is_job_closed(key.job_id) {
+            if let Some(ack) = ack {
+                let _ = ack.send(());
+            }
             return ActorAction::Continue;
         }
         match &self.placement {
@@ -251,6 +255,9 @@ impl TaskRunnerActor {
                             payload,
                         })
                         .await;
+                    if let Some(ack) = ack {
+                        let _ = ack.send(());
+                    }
                 });
             }
             TaskRunnerPlacement::Worker { driver, .. } => {
@@ -264,6 +271,9 @@ impl TaskRunnerActor {
                             "failed to report dynamic filter {filter_id} update for {}: {error}",
                             TaskKeyDisplay(&key)
                         );
+                    }
+                    if let Some(ack) = ack {
+                        let _ = ack.send(());
                     }
                 });
             }

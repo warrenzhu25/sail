@@ -69,6 +69,7 @@ indexmap = { workspace = true }
 chrono = { workspace = true }
 bytes = { workspace = true }
 crc32fast = { workspace = true }
+lz4_flex = { workspace = true }
 
 [build-dependencies]
 prost-build = { workspace = true }
