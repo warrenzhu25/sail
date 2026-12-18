@@ -52,5 +52,6 @@ pub struct TaskRunnerComponents {
     pub session_id: String,
     pub runtime: RuntimeHandle,
     pub extensions: TaskRunnerExtensions,
+    pub prepared_build_cache_budget: Option<(usize, usize)>,
     pub placement: TaskRunnerPlacement,
 }

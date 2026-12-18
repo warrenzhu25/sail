@@ -228,8 +228,7 @@ impl ServerSessionFactory {
                 enable_join_reorder: self.config.optimizer.enable_join_reorder,
                 sort_merge_join_threshold_bytes: self
                     .config
-                    .optimizer
-                    .sort_merge_join_threshold_bytes,
+                    .effective_sort_merge_join_threshold_bytes(),
                 ..Default::default()
             }))
             .with_statistics_registry(sail_statistics_registry())

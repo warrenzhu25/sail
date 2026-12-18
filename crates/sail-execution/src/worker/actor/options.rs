@@ -31,6 +31,8 @@ pub struct WorkerOptions {
     pub task_stream_creation_timeout: Duration,
     pub rpc_retry_strategy: RetryStrategy,
     pub shuffle_backend: ShuffleBackendKind,
+    /// Dynamic `(max_total_bytes, max_entry_bytes)` budget for worker-level caches.
+    pub worker_cache_budget: (usize, usize),
     pub runtime: RuntimeHandle,
     pub session: SessionContext,
     pub manager_shutdown: Option<CancellationToken>,
@@ -66,6 +68,7 @@ impl WorkerOptions {
             ),
             rpc_retry_strategy: (&config.cluster.rpc_retry_strategy).into(),
             shuffle_backend: (&config.cluster.shuffle_backend).into(),
+            worker_cache_budget: config.effective_worker_cache_budget(),
             runtime,
             session,
             manager_shutdown: None,
@@ -96,6 +99,9 @@ impl WorkerOptions {
             task_stream_creation_timeout: options.task_stream_creation_timeout,
             rpc_retry_strategy: options.rpc_retry_strategy,
             shuffle_backend: options.shuffle_backend,
+            worker_cache_budget: AppConfig::load()
+                .map(|c| c.effective_worker_cache_budget())
+                .unwrap_or((256 * 1024 * 1024, 64 * 1024 * 1024)),
             runtime: runtime.clone(),
             session,
             manager_shutdown: None,

@@ -80,12 +80,18 @@ impl Actor for DriverActor {
                 path,
                 max_file_size,
                 compression,
-            } => Some(StorageStreamManager::new(
-                path.clone(),
-                self.options.session_id.clone(),
-                *max_file_size,
-                *compression,
-            )),
+            } => {
+                let (max_total, max_entry) = self.options.worker_cache_budget;
+                Some(
+                    StorageStreamManager::new(
+                        path.clone(),
+                        self.options.session_id.clone(),
+                        *max_file_size,
+                        *compression,
+                    )
+                    .with_broadcast_cache_budget(max_total, max_entry),
+                )
+            }
             ShuffleBackendKind::Flight { .. } | ShuffleBackendKind::Celeborn { .. } => None,
         };
         let celeborn_streams = match &self.options.shuffle_backend {
@@ -136,6 +142,7 @@ impl Actor for DriverActor {
                     storage_streams,
                     celeborn_streams,
                 },
+                prepared_build_cache_budget: Some(self.options.worker_cache_budget),
                 placement: TaskRunnerPlacement::Driver { driver },
             },
         ));

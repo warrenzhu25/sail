@@ -31,8 +31,8 @@ use crate::task::definition::FileSlice;
 /// Files smaller than this threshold are written with a single `put()` RPC; larger files
 /// promote to `put_multipart()` and stream chunks incrementally to bound write memory.
 const DEFAULT_MULTIPART_CHUNK_SIZE: usize = 5 * 1024 * 1024;
-const MAX_BROADCAST_CACHE_ENTRY_BYTES: usize = 64 * 1024 * 1024;
-const MAX_BROADCAST_CACHE_TOTAL_BYTES: usize = 256 * 1024 * 1024;
+const DEFAULT_BROADCAST_CACHE_ENTRY_BYTES: usize = 64 * 1024 * 1024;
+const DEFAULT_BROADCAST_CACHE_TOTAL_BYTES: usize = 256 * 1024 * 1024;
 
 type BroadcastCacheEntry = Arc<OnceCell<Option<Arc<Vec<RecordBatch>>>>>;
 
@@ -44,12 +44,29 @@ struct BroadcastCacheState {
     total_bytes: usize,
 }
 
-#[derive(Default)]
 struct StorageBroadcastCache {
     state: Mutex<BroadcastCacheState>,
+    max_total_bytes: usize,
+    max_entry_bytes: usize,
+}
+
+impl Default for StorageBroadcastCache {
+    fn default() -> Self {
+        Self::with_budget(
+            DEFAULT_BROADCAST_CACHE_TOTAL_BYTES,
+            DEFAULT_BROADCAST_CACHE_ENTRY_BYTES,
+        )
+    }
 }
 
 impl StorageBroadcastCache {
+    fn with_budget(max_total_bytes: usize, max_entry_bytes: usize) -> Self {
+        Self {
+            state: Mutex::new(BroadcastCacheState::default()),
+            max_total_bytes: max_total_bytes.max(1),
+            max_entry_bytes: max_entry_bytes.max(1),
+        }
+    }
     fn get_or_create_cell(&self, key: &TaskStreamKey) -> BroadcastCacheEntry {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         Arc::clone(
@@ -71,7 +88,7 @@ impl StorageBroadcastCache {
             state.order.push_back(key.clone());
         }
         state.total_bytes = state.total_bytes.saturating_add(bytes);
-        while state.total_bytes > MAX_BROADCAST_CACHE_TOTAL_BYTES {
+        while state.total_bytes > self.max_total_bytes {
             let Some(oldest) = state.order.pop_front() else {
                 break;
             };
@@ -149,6 +166,18 @@ impl StorageStreamManager {
         }
     }
 
+    pub(crate) fn with_broadcast_cache_budget(
+        mut self,
+        max_total_bytes: usize,
+        max_entry_bytes: usize,
+    ) -> Self {
+        self.broadcast_cache = Arc::new(StorageBroadcastCache::with_budget(
+            max_total_bytes,
+            max_entry_bytes,
+        ));
+        self
+    }
+
     pub(crate) fn close_job(&self, job_id: JobId) {
         self.broadcast_cache.close_job(job_id);
     }
@@ -219,6 +248,7 @@ impl StorageStreamManager {
             let key_for_init = key.clone();
             let store_for_init = Arc::clone(&store);
             let prefix_for_init = prefix.clone();
+            let max_entry_bytes = cache.max_entry_bytes;
             let cached = cell
                 .get_or_try_init(|| async move {
                     // Run the fetch in a detached task so canceling a single consumer task
@@ -231,7 +261,7 @@ impl StorageStreamManager {
                         let mut total_bytes = 0usize;
                         while let Some(batch) = stream.try_next().await? {
                             total_bytes = total_bytes.saturating_add(batch.get_array_memory_size());
-                            if total_bytes > MAX_BROADCAST_CACHE_ENTRY_BYTES {
+                            if total_bytes > max_entry_bytes {
                                 return Ok::<_, TaskStreamError>((None, 0));
                             }
                             batches.push(batch);

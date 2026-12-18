@@ -965,6 +965,7 @@ mod tests {
                         storage_streams: None,
                         celeborn_streams: None,
                     },
+                    prepared_build_cache_budget: None,
                     placement: TaskRunnerPlacement::Worker {
                         worker_id: id,
                         sequence: 42,

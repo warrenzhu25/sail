@@ -110,6 +110,7 @@ pub(crate) fn test_task_runner(
             storage_streams: None,
             celeborn_streams: None,
         },
+        prepared_build_cache_budget: None,
         placement: TaskRunnerPlacement::Driver { driver },
     }))
 }

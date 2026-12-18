@@ -352,6 +352,7 @@ fn worker_components_with_driver_port(
             storage_streams: None,
             celeborn_streams: None,
         },
+        prepared_build_cache_budget: None,
         placement: TaskRunnerPlacement::Worker {
             worker_id: WorkerId::from(1),
             sequence: 42,

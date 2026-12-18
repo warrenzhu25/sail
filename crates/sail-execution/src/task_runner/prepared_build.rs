@@ -22,8 +22,8 @@ use crate::id::{JobId, WorkerId};
 use crate::plan::StageInputExec;
 use crate::task::definition::{TaskInput, TaskInputKey, TaskInputLocator};
 
-const MAX_PREPARED_BUILD_ENTRY_BYTES: usize = 64 * 1024 * 1024;
-const MAX_PREPARED_BUILD_TOTAL_BYTES: usize = 256 * 1024 * 1024;
+const DEFAULT_PREPARED_BUILD_ENTRY_BYTES: usize = 64 * 1024 * 1024;
+const DEFAULT_PREPARED_BUILD_TOTAL_BYTES: usize = 256 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum BuildLocatorIdentity {
@@ -64,12 +64,29 @@ struct PreparedBuildCacheState {
 /// the same replicated broadcast input, the first task builds once via
 /// [`HashJoinExec::prepare_build`] and all sibling tasks attach the immutable build
 /// zero-copy via `HashJoinExecBuilder::with_prepared_build`.
-#[derive(Default)]
 pub(crate) struct PreparedHashBuildCache {
     state: Mutex<PreparedBuildCacheState>,
+    max_total_bytes: usize,
+    max_entry_bytes: usize,
+}
+
+impl Default for PreparedHashBuildCache {
+    fn default() -> Self {
+        Self::with_budget(
+            DEFAULT_PREPARED_BUILD_TOTAL_BYTES,
+            DEFAULT_PREPARED_BUILD_ENTRY_BYTES,
+        )
+    }
 }
 
 impl PreparedHashBuildCache {
+    pub(crate) fn with_budget(max_total_bytes: usize, max_entry_bytes: usize) -> Self {
+        Self {
+            state: Mutex::new(PreparedBuildCacheState::default()),
+            max_total_bytes: max_total_bytes.max(1),
+            max_entry_bytes: max_entry_bytes.max(1),
+        }
+    }
     fn get_or_create_cell(&self, key: &PreparedBuildKey) -> PreparedBuildCell {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         Arc::clone(
@@ -91,7 +108,7 @@ impl PreparedHashBuildCache {
             state.order.push_back(key.clone());
         }
         state.total_bytes = state.total_bytes.saturating_add(bytes);
-        while state.total_bytes > MAX_PREPARED_BUILD_TOTAL_BYTES {
+        while state.total_bytes > self.max_total_bytes {
             let Some(oldest) = state.order.pop_front() else {
                 break;
             };
@@ -160,7 +177,7 @@ impl PreparedHashBuildCache {
                             prepared.num_rows(),
                             bytes
                         );
-                        if bytes <= MAX_PREPARED_BUILD_ENTRY_BYTES {
+                        if bytes <= self.max_entry_bytes {
                             self.record_size(key_for_init, bytes);
                             Ok(Some(prepared))
                         } else {

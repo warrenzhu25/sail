@@ -83,6 +83,88 @@ impl AppConfig {
             .extract()
             .map_err(|e| CommonError::InvalidArgument(e.to_string()))
     }
+
+    /// Returns the effective per-executor memory budget in bytes:
+    /// - If a bounded `MemoryPoolConfig` (`Fair` or `Greedy` with `max_size > 0`) is configured,
+    ///   uses `max_size` directly.
+    /// - Otherwise detects the process's available cgroup/host memory via
+    ///   [`crate::process_memory::available_memory`] (falling back to 4 GiB), dividing by the
+    ///   configured worker count when multiple worker processes share the same host
+    ///   (`LocalProcessCluster` / `LocalCluster`).
+    pub fn effective_executor_memory_bytes(&self) -> u64 {
+        const FALLBACK_EXECUTOR_MEMORY_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+        match self.runtime.memory_pool {
+            MemoryPoolConfig::Fair(FairMemoryPoolConfig { max_size })
+            | MemoryPoolConfig::Greedy(GreedyMemoryPoolConfig { max_size })
+                if max_size > 0 =>
+            {
+                max_size as u64
+            }
+            _ => {
+                let detected = crate::process_memory::available_memory()
+                    .unwrap_or(FALLBACK_EXECUTOR_MEMORY_BYTES);
+                match self.mode {
+                    ExecutionMode::LocalProcessCluster | ExecutionMode::LocalCluster => {
+                        let workers = self
+                            .cluster
+                            .worker_max_count
+                            .max(self.cluster.worker_initial_count)
+                            .max(1) as u64;
+                        (detected / workers).max(256 * 1024 * 1024)
+                    }
+                    ExecutionMode::Local | ExecutionMode::KubernetesCluster => detected,
+                }
+            }
+        }
+    }
+
+    /// Returns the aggregate cluster memory budget in bytes across all executors.
+    pub fn effective_cluster_memory_bytes(&self) -> u64 {
+        let executor_mem = self.effective_executor_memory_bytes();
+        match self.mode {
+            ExecutionMode::Local => executor_mem,
+            ExecutionMode::LocalCluster
+            | ExecutionMode::LocalProcessCluster
+            | ExecutionMode::KubernetesCluster => {
+                let workers = self
+                    .cluster
+                    .worker_max_count
+                    .max(self.cluster.worker_initial_count)
+                    .max(1) as u64;
+                executor_mem.saturating_mul(workers)
+            }
+        }
+    }
+
+    /// Returns the effective threshold (in bytes) above which large partitioned hash joins
+    /// automatically switch to spillable `SortMergeJoinExec`.
+    ///
+    /// When `optimizer.sort_merge_join_threshold_bytes > 0`, respects the explicit override;
+    /// when `0` (default), automatically derives 25% of [`Self::effective_cluster_memory_bytes`]
+    /// (with a 256 MiB floor) so users do not have to hand-tune magic thresholds.
+    pub fn effective_sort_merge_join_threshold_bytes(&self) -> u64 {
+        const MIN_AUTO_SMJ_THRESHOLD_BYTES: u64 = 256 * 1024 * 1024;
+        if self.optimizer.sort_merge_join_threshold_bytes > 0 {
+            self.optimizer.sort_merge_join_threshold_bytes
+        } else {
+            (self.effective_cluster_memory_bytes() / 4).max(MIN_AUTO_SMJ_THRESHOLD_BYTES)
+        }
+    }
+
+    /// Returns `(max_total_bytes, max_entry_bytes)` for a worker-level in-memory cache
+    /// (`StorageBroadcastCache` / `PreparedHashBuildCache`), dynamically sized to 5% of
+    /// [`Self::effective_executor_memory_bytes`] clamped to `[64 MiB, 2 GiB]` (and 25% of the
+    /// cache budget per entry, floor 16 MiB).
+    pub fn effective_worker_cache_budget(&self) -> (usize, usize) {
+        const MIN_CACHE_TOTAL_BYTES: usize = 64 * 1024 * 1024;
+        const MAX_CACHE_TOTAL_BYTES: usize = 2 * 1024 * 1024 * 1024;
+        const MIN_CACHE_ENTRY_BYTES: usize = 16 * 1024 * 1024;
+        let executor_mem = self.effective_executor_memory_bytes();
+        let raw_total = ((executor_mem as u128 * 5) / 100).min(usize::MAX as u128) as usize;
+        let max_total = raw_total.clamp(MIN_CACHE_TOTAL_BYTES, MAX_CACHE_TOTAL_BYTES);
+        let max_entry = (max_total / 4).max(MIN_CACHE_ENTRY_BYTES);
+        (max_total, max_entry)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1354,6 +1436,64 @@ mod tests {
         assert!(toml::from_str::<Wrapper<SystemTelemetrySignal>>("value = \"traces\"").is_err());
         assert!(toml::from_str::<Wrapper<SystemTelemetrySignal>>("value = \"logs\"").is_err());
         assert!(toml::from_str::<Wrapper<NonZeroU64>>("value = 0").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn auto_memory_budgets_scale_with_memory_pool_and_cluster_size()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::{ExecutionMode, FairMemoryPoolConfig, MemoryPoolConfig};
+
+        let mut config = AppConfig::load()?;
+        config.mode = ExecutionMode::LocalProcessCluster;
+        config.cluster.worker_initial_count = 4;
+        config.cluster.worker_max_count = 4;
+        config.runtime.memory_pool = MemoryPoolConfig::Fair(FairMemoryPoolConfig {
+            max_size: 8 * 1024 * 1024 * 1024, // 8 GiB per worker -> 32 GiB cluster
+        });
+        config.optimizer.sort_merge_join_threshold_bytes = 0;
+
+        assert_eq!(
+            config.effective_executor_memory_bytes(),
+            8 * 1024 * 1024 * 1024
+        );
+        assert_eq!(
+            config.effective_cluster_memory_bytes(),
+            32 * 1024 * 1024 * 1024
+        );
+        // Auto SMJ threshold = 25% of 32 GiB = 8 GiB.
+        assert_eq!(
+            config.effective_sort_merge_join_threshold_bytes(),
+            8 * 1024 * 1024 * 1024
+        );
+        // Explicit override takes precedence.
+        config.optimizer.sort_merge_join_threshold_bytes = 12 * 1024 * 1024 * 1024;
+        assert_eq!(
+            config.effective_sort_merge_join_threshold_bytes(),
+            12 * 1024 * 1024 * 1024
+        );
+
+        // Worker cache budget = 5% of 8 GiB = 409.6 MiB total, 25% per entry.
+        let (total, entry) = config.effective_worker_cache_budget();
+        let expected_total = ((8u128 * 1024 * 1024 * 1024) * 5 / 100) as usize;
+        assert_eq!(total, expected_total);
+        assert_eq!(entry, expected_total / 4);
+
+        // Tiny pool clamps to 64 MiB floor; huge pool clamps to 2 GiB cap.
+        config.runtime.memory_pool = MemoryPoolConfig::Fair(FairMemoryPoolConfig {
+            max_size: 512 * 1024 * 1024,
+        });
+        assert_eq!(
+            config.effective_worker_cache_budget(),
+            (64 * 1024 * 1024, 16 * 1024 * 1024)
+        );
+        config.runtime.memory_pool = MemoryPoolConfig::Fair(FairMemoryPoolConfig {
+            max_size: 128 * 1024 * 1024 * 1024,
+        });
+        assert_eq!(
+            config.effective_worker_cache_budget(),
+            (2 * 1024 * 1024 * 1024, 512 * 1024 * 1024)
+        );
         Ok(())
     }
 }

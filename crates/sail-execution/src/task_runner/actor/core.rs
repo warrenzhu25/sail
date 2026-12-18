@@ -20,8 +20,17 @@ impl Actor for TaskRunnerActor {
             session_id,
             runtime,
             extensions,
+            prepared_build_cache_budget,
             placement,
         } = options;
+        let prepared_builds = match prepared_build_cache_budget {
+            Some((max_total, max_entry)) => {
+                std::sync::Arc::new(crate::task_runner::prepared_build::PreparedHashBuildCache::with_budget(
+                    max_total, max_entry,
+                ))
+            }
+            None => Default::default(),
+        };
         let storage_session = match &placement {
             TaskRunnerPlacement::Driver { .. } => None,
             TaskRunnerPlacement::Worker { driver, .. } => Some(WorkerStorageState::new(
@@ -37,7 +46,7 @@ impl Actor for TaskRunnerActor {
             tasks: Default::default(),
             job_contexts: Default::default(),
             dynamic_filters: Default::default(),
-            prepared_builds: Default::default(),
+            prepared_builds,
             storage_session,
             extensions,
             placement,

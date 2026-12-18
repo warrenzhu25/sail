@@ -41,6 +41,9 @@ pub struct DriverOptions {
     pub speculation: Option<SpeculationOptions>,
     pub enable_distributed_dynamic_filter_pushdown: bool,
     pub distributed_dynamic_filter_min_scan_bytes: u64,
+    /// Dynamic `(max_total_bytes, max_entry_bytes)` budget for worker-level caches
+    /// (`StorageBroadcastCache` and `PreparedHashBuildCache`), derived from executor memory.
+    pub worker_cache_budget: (usize, usize),
     pub rpc_retry_strategy: RetryStrategy,
     pub runtime: RuntimeHandle,
 }
@@ -186,6 +189,7 @@ impl DriverOptions {
             distributed_dynamic_filter_min_scan_bytes: config
                 .optimizer
                 .distributed_dynamic_filter_min_scan_bytes,
+            worker_cache_budget: config.effective_worker_cache_budget(),
             runtime,
         })
     }
