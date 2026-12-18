@@ -1,10 +1,70 @@
-# Sail 近期 PR 与性能优化全景汇总（Kindle 阅读版）
+# Sail 近期 PR 与性能优化全景深度解析（技术博客 / Kindle 阅读版）
 
-> 本文汇总截至 2026-12-16 在 `warrenzhu25/sail`（面向 `lakehq/sail`）上已经提交的 PR、本地基于 `upstream/main`（`fa5bf37`）准备就绪待发 PR，以及 `dev` 分支上最新落地的分布式执行与 AQE 优化。每一项均经过**跨模型（Gemini 4 Neon / Gemini 4 Hydrogen / Claude Opus）逐行对照源码与 git diff 交叉验证**，详细列出**问题根因、修复方案、改动文件与行数、测试覆盖、交叉验证发现、以及潜在风险与缓解措施**。
+> 本文面向希望**不翻原始 `git diff` 就能彻底读懂每一项优化的设计动机、前置背景、核心代码改动、组件协作流程与实测收益**的读者，将截至 2026-12-18 在 `warrenzhu25/sail` 上完成的 14 项核心 PR 与分布式性能优化整理成一篇自洽的技术长文。每一项均经过**跨模型（Gemini 4 Neon / Gemini 4 Hydrogen / Claude Opus 5.5）逐行对照源码与 git diff 交叉验证**。
 >
 > 相关深度架构背景文档：
 > - `docs/research/shuffle_and_aqe_architecture_deep_dive.md`
 > - GitHub 在线阅读：`https://github.com/warrenzhu25/sail/blob/dev/docs/research/shuffle_and_aqe_architecture_deep_dive.md`
+
+---
+
+## 第零章：阅读前置——Sail 分布式执行引擎与优化器核心概念全景
+
+在深入每个 PR 的故事之前，先把贯穿全文的 **4 条主干流水线与核心术语** 讲清楚。读完这一章，后面每一节里出现的 `Slot`、`Blocking Merge Stage`、`TaskRegion`、`EnsureRequirements`、`MemoryReservation` 都会一目了然。
+
+### 0.1 一条 SQL 在 Sail 里的完整生命周期
+
+```text
+SQL / Spark Connect 请求
+  │
+  ▼
+[1. 物理优化流水线 (crates/sail-physical-optimizer/src/lib.rs)]
+  OutputRequirements(add)
+    → AggregateStatistics → EliminateConstantJoin
+    → JoinReorder                ◀── PR 4：DP 多表重排，扩展支持 SortMergeJoinExec
+    → JoinSelection              ◀── 决定小表走 Broadcast(CollectLeft) 还是 Partitioned
+    → SelectSemiJoinBuildSide    ◀── 为 Semi/Anti Join 选小端做 Build
+    → SelectLargeSortMergeJoin   ◀── PR 8：超大 Partitioned HashJoin 自动切可落盘 SMJ
+    → FilterPushdown             ◀── 把过滤条件与 HashJoin 动态过滤器下推到 ParquetScan
+    → OffsetSafeRequirements     ◀── 包装 EnsureRequirements：自动插入 RepartitionExec + SortExec
+    → OptimizeScanPartitions → CombinePartialFinalAggregate → ContextSafeProjectionPushdown ...
+  │
+  ▼
+[2. 分布式图切分 (JobGraph::try_new)]
+  把单机物理计划在 Shuffle 边界切成多个 Stage，按拓扑序排列（上游 Stage 编号 < 下游）
+  │
+  ▼
+[3. 调度拓扑构建 (JobTopology::try_new_with_dependencies)]
+  把 Pipelined（流式直连）的 Stage 合并成 TaskRegion；Blocking（落盘阻塞）边界切开不同 Region
+  │
+  ▼
+[4. Driver 调度 & AQE 运行时改写 (JobScheduler + adaptive.rs + DynamicFilterCoordinator)]
+  按 Region 依赖把 Task 分发给 Worker 的空闲 Slot；
+  Blocking Stage 完成后，AQE 根据真实 Shuffle 字节数动态合并分区 / 转 Broadcast / 拆数据倾斜
+  │
+  ▼
+[5. Worker 任务执行 (TaskRunnerActor + preparation.rs + StorageStreamManager)]
+  反序列化物理计划 → 挂接 ShuffleRead/Write & 共享哈希表/广播缓存 → 流式拉取/写出 Arrow RecordBatch
+```
+
+### 0.2 关键术语通俗词典
+
+- **Worker 与 Slot（任务槽位）**：
+  - 一个 **Worker** 是一个独立的执行进程（例如 4 个 Worker 进程组成集群）。
+  - **Slot（`worker_task_slots`）** 是单个 Worker 允许同时运行的并发 Task 上限（例如 `4 Workers × 256 Slots = 1024 总槽位`）。
+  - **为什么 Slot 很关键？** 除了控制并发度，Sail 的 AQE（自适应查询执行）默认会参考集群总槽位数计算 `adaptive_coalesce_min_partitions`（防止把分区合得太少导致集群空转）。第 6 节的 AQE 回归就是因为高 Slot 配置导致 `min_partitions` 过大、分区合并不动却强行转广播。
+- **Stage、Partition、Task 与 Channel**：
+  - **Stage**：不含 Shuffle 边界的一段物理算子树（例如一次 Parquet 扫描 + 过滤）。
+  - **Partition（分区）**：一个 Stage 并行切片的份数（如 64 分区）；每个分区对应一个实际调度运行的 **Task**。
+  - **Channel（输出通道）**：Task 写出 Shuffle 数据时按 Hash/Range 路由到的下游目标分区号（例如 64 个输出 channel）。
+- **Flight Shuffle（流式网络） vs Storage Shuffle（落盘对象存储 + Blocking Merge Stage）**：
+  - **Flight Shuffle（`OutputMode::Pipelined`）**：上游 Task 直接通过 Arrow Flight gRPC 把数据推给下游 Task，上下游**并发流水线运行**，延迟低，但一旦中途失败难以局部重试，也无法提前知道 Shuffle 总大小。
+  - **Storage Shuffle（`OutputMode::Blocking`）**：上游把 Arrow IPC 数据写入本地盘或 S3/GCS。为了避免 `M × N` 小文件爆炸，Sail 会在 Scan/ShuffleWrite Stage 与下游 Join Stage 之间自动插入一层 **`OutputMode::Blocking` 的 Merge Stage**（把同分区的多路输出合并成大小受控的 `part-*.arrow` 文件）。
+  - **Blocking Merge Stage 的双刃剑**：它把上游和下游彻底隔开——优点是等它落盘完后，Driver 拿到了每个分区的**精确字节数**，从而解锁了 AQE（第 6、8、13 节）；缺点是下游 Join 在上游大表扫完前根本无法启动，导致旧版「下游反推上游」的 Dynamic Filter 彻底失效（第 14 节专门攻克了这个问题）。
+- **TaskRegion（任务调度区域）**：
+  - `JobTopology` 把所有通过 `Pipelined` 边相连的 Stage 归为同一个 **TaskRegion**（必须同时启动才能流式互传数据），而 `Blocking` 边把上下游切进不同 Region，形成严格先后执行的 DAG。
+- **`MemoryPool` / `MemoryReservation` 与 Spill（落盘溢写）**：
+  - DataFusion 用 `MemoryPool`（如 `FairSpillPool`）为集群内所有算子记账：算子申请内存前必须先通过 `MemoryReservation::try_resize` 预留额度。额度不足时，支持 Spill 的算子（如 `SortExec`、`ExternalSorter`）会把内存数据溢写到临时磁盘目录，避免被 Linux OS OOM Killer 直接杀掉整个 Worker 进程。
 
 ---
 
@@ -59,11 +119,28 @@
 
 问题在于：这个 `Vec<u8>` 缓冲**完全没有向 DataFusion 的 `MemoryPool` 申请预留（`MemoryReservation`）**。在高并发多分区（例如 64 个输出 channel 同时写，每个缓冲数 MB）或者单批非常大时，Shuffle 写缓冲会在 `MemoryPool` 毫不知情的情况下悄悄吃掉大量堆内存，绕过内存限额与 spill 机制，最终直接触发 OS OOM Killer。
 
-#### 怎么修复的
-1. 在 `StorageStreamManager::create_stream` 中向 `context.memory_pool()` 注册一个 `MemoryConsumer::new(format!("StorageStreamSink[{}:{}]", key.partition, key.channel))`，拿到 `MemoryReservation` 并传给 `StorageStreamSink`。
-2. 在 `StorageStreamSink::write` 写入 Arrow IPC 数据后，按底层 `Vec::capacity()`（而非 `len()`，因为 Vec 扩容是倍增的，真实堆占用看 `capacity()`）调用 `reservation.try_resize(capacity)`：
-   - 如果超过 `MemoryPool` 限额，直接返回 `DataFusionError::ResourcesExhausted`，并立即清理缓冲区释放内存，避免半残状态泄露。
-3. `StorageStreamSink` 采用延迟初始化（首次 `write` 时才创建 `StreamWriter`）：正常非空 `flush_file()` 路径通过 `self.writer.take()` 写出对象并直接调用 `self.reservation.free()`；空 flush、写入/预留失败、`abort()` 和 `Drop` 则通过统一的 `clear_buffer()` 清空缓冲区并归零 `MemoryReservation`。
+#### 修复前 vs 修复后：核心代码改动精讲
+**修复前**：`StorageStreamSink` 直接把 Arrow IPC `StreamWriter<Vec<u8>>` 写进裸内存缓冲区，写满 `max_file_size`（默认 128 MiB）后一次性 `store.put()`，整个过程完全绕过 `MemoryPool`。
+
+**修复后**（核心数据流）：
+```text
+StorageStreamManager::create_stream()
+  └─ 向 context.memory_pool() 注册 MemoryConsumer("StorageStreamSink[partition:channel]")
+  └─ 拿到 MemoryReservation 注入 StorageStreamSink
+       │
+       ├─ write(batch):
+       │    1. 懒初始化 StreamWriter<Vec<u8>>（空流不占任何内存）
+       │    2. writer.write(batch) 编码到内部 Vec<u8>
+       │    3. reservation.try_resize(writer.get_ref().capacity())  ◀── 按 capacity() 而非 len() 记账
+       │       └─ 超限时立即 clear_buffer() + reservation.free() 并返回 ResourcesExhausted
+       │
+       └─ flush_file():
+            1. writer.finish() 写入 Arrow IPC EOS 尾标
+            2. bytes = writer.into_inner()
+            3. reservation.try_resize(bytes.capacity())  ◀── Copilot 复核补齐：finish() 扩容也严格记账
+            4. store.put(path, bytes) → 成功后 reservation.free()
+            (abort / Drop / 任意错误均统一走 clear_buffer() 归零预留，绝不泄漏)
+```
 
 #### 双模型交叉验证发现了什么
 使用双模型独立 Review 后，修掉了 3 个容易漏掉的细节：
@@ -143,14 +220,27 @@ Storage Shuffle 将 Arrow IPC 数据落盘/写入对象存储后，读端直接�
 #### 问题是什么 & Root Cause
 `sail-cache` 中的 4 个核心缓存（`MokaFileListingCache`、`MokaFileMetadataCache`、`MokaFileRangeCache`、`MokaFileStatisticsCache`）均基于 `moka::sync::Cache`。Moka 的 `max_capacity` 和 `time_to_live` 只能在构建时设定，无法在运行时热更新（例如用户通过 `SET` 动态调整缓存大小或 TTL 时，原先要么不生效，要么需要整机重启）。
 
-#### 怎么修复的
-1. 新增统一泛型封装 `DynamicMokaCache<K, V>`（`crates/sail-cache/src/dynamic.rs`），内部通过单个 `RwLock<CacheState<K, V>>` 原子管理当前 `limit`、`ttl` 与底层 `moka::sync::Cache`。
-2. **动态 TTL**：实现 Moka 原生 `Expiry<K, V>` trait（`TimedExpiry(Option<Duration>)`，实现 `expire_after_create` 与 `expire_after_update`，依据 `TimedEntry.inserted_at` 在重建后保留每条记录的剩余 TTL）。调用 `update_cache_ttl` 时获取写锁并执行 `rebuild_locked`，立即过滤掉在新 TTL 下已过期的条目并重建底层 Moka 缓存；同时在 `get` / `contains_key` / `len` 时在读锁下按 `inserted_at` 与 `state.ttl` 做过期检查；支持 `ttl = None`（永不过期）与 `Some(0)`（立即过期/禁用）切换。
-3. **动态 Limit（扩容/缩容）**：
-   - 更新 `limit` 时获取写锁并调用 `rebuild_locked` 按新容量重建底层 Moka cache 并迁移现有存活条目；
-   - 缩容时按**插入时间（`inserted_at` 降序，新插入优先）**筛选保留集（Moka 的 `iter()` 不暴露最后访问时间），再以 `.rev()`（先插较早条目、后插最新条目）写回新缓存，确保最新插入的条目位于 Moka LRU 尾端优先保留；
-   - `limit == 0` 时直接进入禁用状态并清空缓存。
-4. 4 个业务缓存（Listing / Metadata / Range / Statistics）全部重构为薄封装，直接委托给 `DynamicMokaCache`，彻底消除 4 份重复逻辑。
+#### 修复前 vs 修复后：核心代码改动精讲
+**修复前**：4 个缓存类（Listing / Metadata / Range / Statistics）各自持有独立的 `moka::sync::Cache`，构建时把 `max_capacity` 和 `time_to_live` 写死。若要热更新，早期初版在 4 个文件里各自复制了 ~100 行加锁与迁移代码，且 `limit`、`ttl`、`cache` 分开加锁存在竞态窗口。
+
+**修复后**：抽出单一泛型引擎 `DynamicMokaCache<K, V>`（`crates/sail-cache/src/dynamic.rs`），4 个业务缓存全部瘦身为薄封装直接委托给它：
+```text
+DynamicMokaCache<K, V>
+  └─ state: RwLock<CacheState<K, V>>          ◀── 单把读写锁原子管理三者，彻底消除多锁竞态
+       ├─ limit: u64                          (0 = 禁用缓存并清空)
+       ├─ ttl: Option<Duration>               (None = 永不过期; Some(0) = 立即过期)
+       └─ cache: moka::sync::Cache<K, TimedEntry<V>>
+            └─ TimedEntry { value: V, inserted_at: Instant, weight: u32 }
+            └─ TimedExpiry(ttl): 实现 Moka Expiry trait，重建后保留每条记录的剩余 TTL
+
+常规读/写路径（get / put / contains_key）：仅拿读锁，无重建开销；读路径同步校验 inserted_at + ttl。
+热更新路径（update_cache_limit / update_cache_ttl）：
+  拿写锁 → rebuild_locked():
+    1. 过滤掉在新 ttl 下已过期的条目
+    2. 若新 limit 变小：按 inserted_at 降序选出最新的存活集，再以 .rev()（先老后新）插回新 Moka 缓存
+       （确保最新条目留在 Moka LRU 的 MRU 端，不被优先淘汰）
+    3. 原子替换 state.cache
+```
 
 #### 双模型交叉验证发现了什么
 初版（`dev` 上原始实现）4 个文件各自复制粘贴了 ~100 行锁与迁移逻辑，且双模型审出 4 个实质问题，现已全部修复：
@@ -185,11 +275,19 @@ Sail 的基于代价的 DP Join Reorder 优化器（`crates/sail-physical-optimi
 
 当用户关闭 `prefer_hash_join`（`prefer_hash_join = false`）或计划中出现 `SortMergeJoinExec` 时，`GraphBuilder` 会把 `SortMergeJoinExec` 当成不透明的边界叶子（region boundary），导致整个多表 Join 区域完全无法重排，严重劣化多表大查询的执行计划。
 
-#### 怎么修复的
-1. **`builder.rs`**：抽出公共的 `visit_equi_join(...)`，让 `GraphBuilder` 同时支持提取 `HashJoinExec(Inner)` 和 `SortMergeJoinExec(Inner)`，且**正确传递 `SortMergeJoinExec::projection`**（保留列重排/裁剪映射）。非 Inner 的 `SortMergeJoinExec`（如 Left/Right/Full）继续作为 region boundary 保持不动。
-2. **`reconstructor.rs` & `mod.rs`**：将 `use_sort_merge_join = !config.optimizer.prefer_hash_join && config.execution.target_partitions > 1 && config.optimizer.repartition_joins` 透传给 `PlanReconstructor`。
-   - 当 `use_sort_merge_join = false` 时，重排后照常重建为 `HashJoinExec`；
-   - 当 `use_sort_merge_join = true` 时，重排后重建为 `SortMergeJoinExec`（使用 `SortOptions::default()` 与原始 `null_equality`），不违背用户配置意图。
+#### 所处优化流水线位置 & 核心代码改动精讲
+在 `crates/sail-physical-optimizer/src/lib.rs` 的物理优化流水线中：
+```text
+EliminateConstantJoin → [JoinReorder (本 PR)] → JoinSelection → SelectLargeSortMergeJoin → FilterPushdown → OffsetSafeRequirements(插 Repartition + Sort)
+```
+- **上游是谁**：逻辑计划刚翻译成物理计划，当用户关闭 `prefer_hash_join = false` 时，多表 Join 树里的算子已经是 `SortMergeJoinExec`。
+- **修复前**：`GraphBuilder` 只 `downcast_ref::<HashJoinExec>()`，遇到 `SortMergeJoinExec` 就当成不透明叶子节点直接停下，整棵多表 Join 树完全不重排。
+- **修复后（3 个文件协同）**：
+  1. **`builder.rs`**：抽出公共 `visit_equi_join(...)`，同时提取 `HashJoinExec(Inner)` 与 `SortMergeJoinExec(Inner)` 加入 DP Join Graph；关键是**透传 `join_plan.projection.as_deref()`**（还原列投影重排映射，防止上层列索引错位）；非 Inner SMJ（Left/Right/Full）保持作为安全边界不动。
+  2. **`mod.rs` & `reconstructor.rs`**：根据配置计算 `use_sort_merge_join = !prefer_hash_join && target_partitions > 1 && repartition_joins` 传给 `PlanReconstructor`。DP 算出最优连接顺序后：
+     - `use_sort_merge_join == false` → 重建为 `HashJoinExec`；
+     - `use_sort_merge_join == true` → 重建为 `SortMergeJoinExec`（尊重用户配置，不悄悄改回易 OOM 的 HashJoin）。
+- **下游怎么接力**：`PlanReconstructor` 重建出的 `SortMergeJoinExec` 暂不带 `SortExec`；流经后面的 `OffsetSafeRequirements`（包装 `EnforceDistribution` + `EnforceSorting`）时，会自动为新的 SMJ 补齐 Hash `RepartitionExec` 和双侧 `SortExec`。
 
 #### 双模型交叉验证发现了什么
 双模型一致捕获了 **2 个 Blocker 级 Bug**（非常关键！）：
@@ -231,11 +329,20 @@ DataFusion 56 的 `HashJoinExec(Partitioned)` 在启用 Dynamic Filter 时，内
 但原函数的遍历条件是：只要遇到某个节点的任意子算子分区数 != 父节点分区数，就立刻停止向下递归！
 而 `q14` 的 Stage 27 里存在 `ScalarSubqueryExec`（主输入 child 0 是 64 分区，而挂在后面的 3 个标量子查询 child 1..3 是 1 分区广播输入），导致递归在 `ScalarSubqueryExec` 处**直接中断**！其下方的 `HashJoinExec(Partitioned)` 保留了 64 分区声明，单个 Task 执行完自己的 1 个分区后，`SharedBoundsAccumulator` 永远卡在 `1/64` 死锁！同样的结构也会出现在 `CrossJoinExec`（child 0 为 1 分区广播，child 1 为 64 分区主输入）和 `NestedLoopJoinExec` 上。
 
-#### 怎么修复的
-在 `rewrite_single_partition_dynamic_filter_joins_for_partition` 中，不再一刀切地要求所有子节点分区数都等于父节点：
-- 对 `ScalarSubqueryExec`：允许沿主输入 **child 0** 继续下探改写；
-- 对 `CrossJoinExec` / `NestedLoopJoinExec`：允许沿 probe 侧 **child 1** 继续下探改写；
-- 其他算子保持原有安全检查不变。
+#### 修复前 vs 修复后：核心代码改动精讲
+在 Sail 分布式执行中，Worker 每次执行 Task 之前都会在 `crates/sail-execution/src/task_runner/preparation.rs` 调用 `rewrite_single_partition_dynamic_filter_joins_for_partition`，把当前 Stage 内的 `HashJoinExec(Partitioned)` 从声明的 64 分区改写为 1 分区（因为每个分布式 Task 只跑 1 个分区，不改的话 DataFusion 内部的 `SharedBoundsAccumulator` 会傻等 `64/64` 分区汇报，永远卡在 `1/64` 死锁）。
+
+**修复前**：递归遍历算子树时，只要某个节点的**任意子算子分区数 ≠ 父节点分区数**，就直接 `return` 终止向下递归！
+在 TPC-DS `q14` Stage 27 里，算子树长这样：
+```text
+ScalarSubqueryExec (64 分区)
+  ├── child 0 (主输入, 64 分区) ──> HashJoinExec(Partitioned, 64 分区)  ◀── 必须改写成 1 分区！
+  └── child 1..3 (标量子查询广播输入, 1 分区)                             ◀── 触发了“子分区数≠父分区数”，导致整棵子树被跳过！
+```
+**修复后**：放开对非对称多子节点算子的精准白名单下探：
+- `ScalarSubqueryExec` → 沿主输入 **child 0** 继续递归改写（不碰 1 分区标量子查询分支）；
+- `CrossJoinExec` / `NestedLoopJoinExec` → 沿 probe 主输入 **child 1** 继续递归改写（不碰 1 分区广播 build 分支）；
+- 其他算子保持原有严格分区匹配校验不变。
 
 #### 怎么测试的
 - 新增单测 `scalar_subquery_dynamic_filter_join_rewrites_to_single_partition`：**5/5 passed**；
@@ -255,17 +362,30 @@ DataFusion 56 的 `HashJoinExec(Partitioned)` 在启用 Dynamic Filter 时，内
 - **改动文件与行数**：
   - `crates/sail-execution/src/driver/job_scheduler/adaptive.rs`：**`+57 / -1`**（核心修复 ~15 行 + 回归单测 ~42 行）
 
-#### 问题是什么 & Root Cause
+#### 问题是什么 & Root Cause（Slot 配置与 AQE 的隐蔽耦合）
 在 TPC-DS SF100 的 Storage Shuffle + AQE 基准测试中，开启 AQE 后 `q15`、`q31`、`q23`、`q67`、`q68` 等 5 条查询反而比不开 AQE **慢了 46%**（总耗时从 57.12s 劣化到 83.46s）。
 
-**根本原因有两层叠加**：
-1. 在高槽位配置下（如 4 workers × 256 slots），默认 `adaptive_coalesce_min_partitions = 1024`，导致 `effective_target_partition_bytes` 被压到 `1 MiB`，`q15`/`q31` 的 probe 侧根本合并不动，依然保持 `n = 64` 个任务；
-2. 即使 probe 侧没有任何合并（`n == 64`），`convert_to_broadcast_join` 依然只判断 `small_total <= broadcast_join_threshold_bytes`（例如小表 5 MB <= 10 MB），强行把已经 Hash 分区好的 `HashJoinExec(Partitioned)` 改成 `CollectLeft` 广播 Join！结果 64 个任务每个都要去对象存储读完整小表的全部 64 个分区（`64 × 64 = 4,096` 次 LIST + >= 4,096 次 GET）并建 64 份完整 Hash 表，**零任务数减少，却带来了 64 倍读放大与建表放大**！
+**核心工作流与两层叠加根因**：
+在 Storage Shuffle 下，当 Join 两侧的上游 Blocking Merge Stage 全部落盘后，Driver 的 `adaptive.rs` 会依次执行：① **Coalesce（合并小分区）** → 把 probe 侧原本 `partitions = 64` 个小分区合并成更少的 `n` 个分区；② **Convert to Broadcast Join** → 若一侧小表很小，把 `HashJoinExec(Partitioned)` 动态改写成 `HashJoinExec(CollectLeft)` 广播 Join。
+问题出在两层叠加：
+1. **高 Slot 导致 Coalesce 失效**：在高槽位配置下（如 `4 Workers × 256 Slots = 1024 总槽位`），AQE 默认 `adaptive_coalesce_min_partitions = 1024`，为了保住分区数不被合得太少，`effective_target_partition_bytes` 被硬压到 `1 MiB`，导致 `q15`/`q31` 的 probe 侧一个分区都合并不动，依然保持 `n = 64` 个任务；
+2. **原地转广播引发 64× 读/建表放大**：即便 probe 侧根本没合并（`n == 64`），`convert_to_broadcast_join` 依然只判断 `small_total <= broadcast_join_threshold_bytes`（例如小表 5 MB <= 10 MB），强行把已经 Hash 分区好的 `Partitioned` 改成 `CollectLeft` 广播！
+   - **原来（Partitioned）**：64 个任务各自只读小表的 **1/64**（总计 64 次 GET，建 1 份总哈希表）；
+   - **错误转成广播后（CollectLeft）**：64 个任务每个都要去对象存储读完整小表的**全部 64 个分区**（`64 × 64 = 4,096` 次 LIST + >= 4,096 次 GET）并建 64 份完整哈希表——**任务数零减少，却凭空制造 64 倍读放大与建表放大**！
 
-#### 怎么修复的
-在 `convert_to_broadcast_join` 中新增两道硬性门槛：
-1. **必须实际减少 probe 任务数**：`if n == 0 || n >= partitions { return false; }`（因为两侧都已 Shuffle 落盘，若 `n == partitions`，原地做 Partitioned Join 只需读 1/64 的小表，绝不可能比广播全表慢）；
-2. **总放大体积受控**：`if small_total.saturating_mul(n as u64) > options.broadcast_join_threshold_bytes { return false; }`，防止中等大小表乘以高并发 probe 任务数发生读/建表爆炸。
+#### 修复前 vs 修复后：核心代码改动精讲
+在 `crates/sail-execution/src/driver/job_scheduler/adaptive.rs` 的 `convert_to_broadcast_join` 中加上两道硬性门槛（配合第 13 节后续进一步升级为按 Worker 数核算）：
+```rust
+// 门槛 1：两侧都已 Shuffle 落盘，若没有真正减少 probe 任务数（n >= partitions），
+// 原地做 Partitioned Join 只需读 1/partitions 的小表，绝不转广播。
+if n == 0 || n >= partitions {
+    return false;
+}
+// 门槛 2：按总放大体积核算（第 13 节升级为 n.min(broadcast_workers)），防读/建表爆炸。
+if small_total.saturating_mul(n as u64) > options.broadcast_join_threshold_bytes {
+    return false;
+}
+```
 
 #### 怎么测试的
 - 新增回归测试 `test_adaptive_broadcast_join_skips_when_not_coalesced_or_amplified`：**12/12 passed**；
@@ -295,16 +415,24 @@ DataFusion 56 的 `HashJoinExec(Partitioned)` 在启用 Dynamic Filter 时，内
 #### 问题是什么 & Root Cause
 当一个 Broadcast Join Stage 在单个 Worker 上并发运行 `T` 个 Task（例如 16 个 probe 分区跑在同一个 Worker 进程内）时，原先每个 Task 都独立调用 `StorageStreamManager::fetch_stream`，导致同一个 Worker 对同一份只读广播流重复执行 **`T` 次 `LIST` + `T` 次 `GET` + `T` 次 Arrow IPC 解码**，在 S3/GCS 对象存储上既拖慢延迟又容易撞到 API QPS 限流。
 
-#### 怎么修复的
-1. 将 `TaskInput.replicated` 标志从 `TaskStreamAccessor` 透传到 `TaskRunnerMessage::FetchStorageStream { replicated }`，直接进入 `StorageStreamManager::fetch_stream(..., replicated, ...)`。
-2. 在 `StorageStreamManager` 内新增 `StorageBroadcastCache`：
-   - 仅对 `replicated == true` 的广播流启用缓存（普通 Shuffle 流直接绕过）；
-   - **真正取消隔离的 Singleflight（2026-12-16 Claude 复核加固）**：改用 `futures::future::Shared<BoxFuture<...>>` 包装 detached `tokio::spawn` 拉取任务，并用 `Weak::ptr_eq` / `Arc::ptr_eq` 校验 entry 身份：
-     - 同一 Worker 上多个并发 Task 只会触发 **1 次 `LIST` + 1 次 `GET`**；
-     - 即使首个 consumer 被取消（如推测执行/重试），detached 任务仍继续完成，兄弟 Task 直接复用同一结果（**不再丢弃 `JoinHandle` 导致重复拉取**）；
-     - 淘汰或 `close_job` 后的陈旧任务完成/失败不会误删或误计新 entry；
-   - **有界内存保护**：单条广播流超过 `64 MiB` 时负缓存 `Ok(None)`（后续同 Worker Task 直接流式直读，直至 `close_job` 清理）；Worker 全局总缓存上限 `256 MiB`（FIFO 淘汰旧条目）；
-   - **精准生命周期清理**：挂接 `TaskRunnerMessage::CloseJob` 调用 `streams.close_job(job_id)`，在 Job 结束时立刻释放该 Job 占用的全部广播缓存。
+#### 修复前 vs 修复后：核心代码改动与 Singleflight 协同流程
+**修复前**：`TaskStreamAccessor` 打开输入流时没有把 `replicated` 标志传给 `StorageStreamManager::fetch_stream`，导致同一 Worker 上并发运行的 `T` 个广播 Task 各自独立发起 `LIST` + `GET` + Arrow IPC 解码。
+
+**修复后（跨 5 个文件的数据流与取消隔离 Singleflight）**：
+```text
+TaskInput.replicated (Driver 生成 TaskDefinition 时标记广播输入)
+  └─> TaskStreamAccessor → TaskRunnerMessage::FetchStorageStream { replicated }
+        └─> StorageStreamManager::fetch_stream(..., replicated, ...)
+              ├─ replicated == false (普通 Shuffle): 直接流式直读，零额外开销
+              └─ replicated == true  (广播流): 走 StorageBroadcastCache (按 job_id + key 缓存)
+                   ├─ 命中已完成条目: 直接返回内存中的 Arc<Vec<RecordBatch>>（0 LIST / 0 GET / 0 解码）
+                   └─ 首次未命中: 构造 detached tokio::spawn 拉取任务并用 futures::future::Shared 包装
+                        ├─ 并发兄弟 Task 全部 .await 同一个 Shared future（合并成 1 次 LIST + 1 次 GET）
+                        ├─ 即使首个 Task 被取消（如推测执行），detached 任务仍继续完成，不丢弃 JoinHandle
+                        ├─ 超过单条上限 64 MiB → 负缓存 Ok(None)，后续同 Worker Task 回退流式直读
+                        ├─ 全局上限 256 MiB → FIFO 淘汰旧条目，并用 Arc::ptr_eq 校验身份防陈旧任务误记账
+                        └─ Job 结束时 TaskRunnerMessage::CloseJob → streams.close_job(job_id) 立刻释放
+```
 
 #### 跨模型交叉验证（Claude Opus）发现了什么
 - 抓出初版 `OnceCell::get_or_try_init` 嵌套 `tokio::spawn` 的缺陷：取消首个 consumer 会丢弃 `JoinHandle` 导致兄弟 Task 重复发起 LIST/GET —— 已重构为 `Shared<BoxFuture>`；
@@ -334,15 +462,30 @@ DataFusion 56 的 `HashJoinExec(Partitioned)` 在启用 Dynamic Filter 时，内
 2. `SortMergeJoinExec` 两侧还挂着 `EnsureRequirements` 插入的 `SortExec`，白白支付 O(N log N) 的排序开销；
 3. AQE 的 Skew Join 拆分也无法作用于 `SortMergeJoinExec`。
 
-#### 怎么修复的
-1. 将 `find_partitioned_hash_join` 泛化为 `find_partitioned_join`，同时识别 `HashJoinExec(Partitioned)` 与 `SortMergeJoinExec`：
-   - 对 Join 上方的 `AggregateExec(Partial)`，**严格要求 `required_input_ordering().iter().all(Option::is_none)`**（即仅允许 `InputOrderMode::Linear`，绝不误转依赖 SMJ 排序输出的 `Sorted` / `PartiallySorted` 流式有序聚合，这是双模型交叉验证直接捕获的严重正确性隐患！）；
-   - 对 `SortMergeJoinExec` 的左右子分支，允许穿透纯排序节点 `SortExec`（**严格要求 `sort.fetch().is_none()`，绝不穿透或误删 Top-K 排序**）；
-   - 在 `convert_to_broadcast_join` 中，若为 `SortMergeJoinExec` 且处于无下游消费者的终态 Stage（`consumers.is_empty()`）且存在非空 `output_ordering()`（例如 Spark SQL `SORT BY`），拒绝剥离排序；
-   - 同时让 `find_skew_join_inputs` 复用该函数，使 `SortMergeJoinExec` 同步获得 AQE Skew Join 拆分能力（Skew 路径保留 `SortExec`，确保每个切片依然有序）。
-2. 在 `rewrite_broadcast_join_plan` 中新增 `SortMergeJoinExec` 改写分支：
-   - 通过 `strip_pure_sorts` 剥离 Join 下方左右两侧的纯 `SortExec`，直接消除双侧排序开销；
-   - 重建为 `HashJoinExec`（完整保留 `on`、`filter`、`join_type`、`projection`、`null_equality`），并根据小表位置直接设为 `CollectLeft` 或调用 `swap_inputs(PartitionMode::CollectLeft)`。
+#### 修复前 vs 修复后：核心代码改动与算子树改写示意
+**修复前**：`adaptive.rs` 的 `find_partitioned_hash_join` 只认识 `HashJoinExec(Partitioned)`，遇到 `SortMergeJoinExec` 直接放弃。
+
+**修复后**：当上游 Blocking Merge Stage 落盘后发现其中一侧真实字节数足够小，AQE 直接把整棵 SMJ 子树就地改写并剥离双侧 `SortExec`：
+```text
+[改写前：双侧 O(N log N) 排序 + 分区 SortMergeJoin]
+  AggregateExec(Partial, InputOrderMode::Linear)   ◀── 严格校验不能是 Sorted/PartiallySorted 有序聚合
+    └─ SortMergeJoinExec(on, filter, join_type, projection, null_equality)
+         ├── left:  SortExec(fetch=None) ──> StageInputExec(小表, 64 分区)
+         └── right: SortExec(fetch=None) ──> StageInputExec(大表, 64 分区)
+
+                        ▼  adaptive.rs::rewrite_broadcast_join_plan()  ▼
+
+[改写后：零排序 + 合并后广播 HashJoin]
+  AggregateExec(Partial)
+    └─ HashJoinExec(CollectLeft, 完整保留 on/filter/join_type/projection/null_equality)
+         ├── left:  StageInputExec(小表, Broadcast 全量)      ◀── strip_pure_sorts 剥离 SortExec
+         └── right: StageInputExec(大表, 合并为 n 个分区)     ◀── 若小表在右，调 swap_inputs(CollectLeft)
+```
+**4 道核心正确性护栏**：
+1. **有序聚合护栏**：若 Join 上方有 `AggregateExec(Partial)`，必须满足 `required_input_ordering().iter().all(Option::is_none)`（即 `InputOrderMode::Linear`），绝不破坏依赖 SMJ 排序输出的流式有序聚合；
+2. **Top-K 排序护栏**：`strip_pure_sorts` 只剥离 `sort.fetch().is_none()` 的纯排序，绝不误删带 `LIMIT` 的 Top-K `SortExec`；
+3. **终态排序护栏**：若处于无下游消费者的终态 Stage（`consumers.is_empty()`）且计划要求非空 `output_ordering()`（如 `SORT BY`），拒绝剥离排序；
+4. **同步解锁 SMJ Skew Join**：`find_skew_join_inputs` 复用泛化后的 `find_partitioned_join`，让倾斜的 SMJ 分区也能被拆片（Skew 路径保留 `SortExec` 确保每片依然有序）。
 
 #### 怎么测试的
 - 单元测试（`cargo test -p sail-execution driver::job_scheduler::adaptive`：**15/15 passed**）：
@@ -376,22 +519,29 @@ DataFusion 56 的 `HashJoinExec(Partitioned)` 在启用 Dynamic Filter 时，内
 #### 问题是什么 & Root Cause
 即便有了 Worker 级 Broadcast Cache（消除了重复对象存储 I/O 与 Arrow 解码），同 Worker 上并发执行 `T` 个 probe 分区任务时，DataFusion 的 `HashJoinExec(CollectLeft)` 仍会在每个 Task 内**各自把相同的广播表重新构建 `T` 份完整的内存哈希表**，既浪费 `T` 倍 CPU，又占用 `T` 倍 `MemoryPool` 内存。
 
-#### 具体怎么改的
-1. **资格判定（`collect_eligible_prepared_builds` & `is_prepared_build_eligible`）**：
-   - 在 `prepare_plan`（`rewrite_shuffle` 替换 `StageInputExec` 之前）遍历物理计划，给每个 `HashJoinExec` 分配顺序号 `join_ordinal`。
-   - 仅放行满足全部条件的节点：`JoinType::Inner`、`PartitionMode::CollectLeft`、`!null_aware`、`left` 分区数为 1、无不支持的复杂类型、且 `left` 子树只依赖 `replicated == true` 的单 key stage input（不穿透 `DataSourceExec` 等本地扫描），生成稳定缓存键 `PreparedBuildKey { job_id, stage, join_ordinal, inputs }`。
-2. **两阶段准备与 Tracing 顺序不变量（`preparation.rs`）**：
-   - DataFusion 规定一旦 `HashJoinExec` 挂载了 `PreparedHashJoinBuild`，`with_new_children()` 就会拒绝替换 `left` 子节点；而 `trace_execution_plan` 会用 `TracingExec` 包裹子节点。
-   - 因此把任务准备拆成两阶段 `preparation_stream_async`：
-     - **阶段 1（`spawn_blocking`）**：反序列化计划 → `collect_eligible_prepared_builds` → `rewrite_shuffle` → `trace_execution_plan` → 封装 `PreparedTaskPlan { plan, eligible_builds, reads: PendingReads, context }`；
-     - **阶段 2（async）**：调用 `attach_prepared_hash_builds(...)` 异步构建或复用共享哈希表并挂载到 `HashJoinExec::with_prepared_build(...)`，随后再执行 `plan.execute(partition, context)`。
-3. **Worker 级缓存与生命周期（`PreparedHashBuildCache`）**：
-   - 按 `PreparedBuildKey` 使用 `tokio::sync::OnceCell` 做 Singleflight 合并：首个 Task 调用 `join.prepare_build(input_stream, memory_pool, options).await` 构建一次哈希表，同 Worker 并发兄弟 Task 等待并直接共享 `Arc<PreparedHashJoinBuild>`；
-   - 单条上限 `64 MiB`、Worker 全局总量上限 `256 MiB`（FIFO 淘汰）；
-   - `TaskRunnerActor::handle_close_job` 调用 `self.prepared_builds.close_job(job_id)` 在 Job 结束时即刻释放 `MemoryPool` 预留。
-4. **跨模型复核（Claude Opus）发现与修复**：
-   - **修复 Shuffle Read 泄漏**：初版 `PreparedTaskPlan` 只存了裸 `Vec<ShuffleReadExec>`，若任务在 `spawn_blocking` 返回与 async 阶段启动之间被 drop，未执行的 `ShuffleReadExec` 不会调用 `release_unexecuted()`。现已将 `PendingReads` 守卫直接移入 `PreparedTaskPlan` 并在 `prepare_plan` 中构造；
-   - 在 `attach_prepared_hash_builds` 挂载前增加二次 `is_prepared_build_eligible(join)` 防御校验；移除 `upstream/main` 上不存在的 `TaskInputLocator::Storage { slices }` 字段。
+#### 修复前 vs 修复后：核心代码改动与两阶段任务准备流水线
+**为什么不能简单在 `prepare_plan` 里直接挂哈希表？**
+DataFusion 有一个隐藏顺序不变量：一旦 `HashJoinExec` 挂载了 `PreparedHashJoinBuild`，调用 `with_new_children()` 就会直接报错拒绝替换 `left` 子节点；而 Sail 的遥测追踪 `trace_execution_plan` 恰好会遍历算子树、用 `TracingExec` 包裹子节点并调用 `with_new_children()`！
+
+因此本 PR 把 Worker 侧原本同步的 `preparation_stream` 拆成**两阶段 `preparation_stream_async`**，并在 `TaskRunnerActor` 上挂载 Worker 级 `PreparedHashBuildCache`：
+```text
+[阶段 1：spawn_blocking（CPU 同步准备，在 preparation.rs::prepare_plan）]
+  1. Protobuf 反序列化物理计划
+  2. collect_eligible_prepared_builds(): 在 rewrite_shuffle 之前扫描每个 HashJoinExec，
+     按序编号 join_ordinal，仅放行同时满足全部条件的节点：
+       - Inner + CollectLeft + !null_aware + left 单分区 + left 只依赖 replicated=true 的广播输入
+     生成稳定缓存键 PreparedBuildKey { job_id, stage, join_ordinal, inputs }
+  3. rewrite_shuffle(): 把 StageInputExec 替换为 ShuffleReadExec，并封装进 PendingReads Drop 守卫
+  4. trace_execution_plan(): 在挂载 PreparedHashJoinBuild 之前先包好 TracingExec！
+
+[阶段 2：async（异步构建/复用哈希表，在 prepared_build.rs::attach_prepared_hash_builds）]
+  5. 对每个符合条件的 HashJoinExec，以 PreparedBuildKey 查 PreparedHashBuildCache：
+     - 内部用 tokio::sync::OnceCell 做 Singleflight：
+       首个到达的 Task 调 join.prepare_build(...) 建表一次；同 Worker 并发兄弟 Task 等待并直接共享 Arc<PreparedHashJoinBuild>
+     - 单条上限 64 MiB、Worker 全局总量上限 256 MiB（FIFO 淘汰）；Job 结束由 handle_close_job 立即释放 MemoryPool 预留
+  6. 调用 join.with_prepared_build(Arc::clone(&build)) 挂载后，再执行 plan.execute(partition, context)
+```
+**跨模型复核（Claude Opus）救命修复**：初版 `PreparedTaskPlan` 只存了裸 `Vec<ShuffleReadExec>`，若任务在阶段 1 返回与阶段 2 启动之间被取消，未执行的 `ShuffleReadExec` 不会调用 `release_unexecuted()` 导致流泄漏；现已将 `PendingReads` 守卫直接移入 `PreparedTaskPlan`。
 
 #### 测试增删明细
 - **新增测试（2 个核心单测，无删减旧测试）**：
@@ -419,12 +569,26 @@ DataFusion 56 的 `HashJoinExec(Partitioned)` 在启用 Dynamic Filter 时，内
 #### 问题是什么 & Root Cause
 之前只能二选一：全局 `prefer_hash_join=true`（中小查询快 2×，但 1 TB 级大表 Join 极易 OOM）或全局 `prefer_hash_join=false`（全走 SMJ，安全但中小查询慢 2×）。缺少按单个 Join 估算 build 侧字节数自动切换的机制。
 
-#### 具体怎么改的
-1. 新增 `SelectLargeSortMergeJoin` 规则，注册在 `JoinSelection` + `SelectSemiJoinBuildSide` 之后、`FilterPushdown` / `EnsureRequirements` 之前（因此 `CollectLeft` 小表广播不受影响，且转换出的 `SortMergeJoinExec` 会由后续 `EnsureRequirements` 自动补齐 Hash 重分区与 `SortExec`）。
-2. 在 `optimize()` 中通过 `StatisticsContext::new_with_registry(crate::sail_statistics_registry())` 计算每个 `HashJoinExec(Partitioned)` 左表（build 侧）的 `total_byte_size`：
-   - 跳过 `threshold == 0`、`target_partitions <= 1`、`!repartition_joins`、`CollectLeft`、`null_aware`、`LeftMark`/`RightMark`、以及 `total_byte_size == Precision::Absent`；
-   - 当 `left_bytes >= threshold` 时尝试构建 `SortMergeJoinExec::try_new(...)` 并保留原 `projection`；
-   - **Claude 跨模型复核加固**：若 `try_new` 或 `with_projection` 因特殊 `JoinFilter`/投影组合返回 `Err`，不中断查询规划，而是打 `debug!` 日志并优雅回退保留原 `HashJoinExec`。
+#### 所处物理优化流水线位置 & 核心代码改动精讲
+这条新规则为什么**必须**插在 `lib.rs` 的正中间位置？看它的上下游邻居就瞬间明白：
+```text
+[上游规则 1] JoinReorder              ── 先用 DP 排好最优多表连接顺序
+[上游规则 2] JoinSelection            ── 把小表变成 HashJoinExec(CollectLeft) 广播，大表设为 Partitioned 并把较小端放左边
+[上游规则 3] SelectSemiJoinBuildSide  ── 为 Semi/Anti Join 选定更小的 Build 端
+                │
+                ▼
+[本 PR 规则] SelectLargeSortMergeJoin ── 只看 Partitioned HashJoin：若左表估算字节 >= threshold，切换为可落盘 SortMergeJoinExec
+                │
+                ▼
+[下游规则 1] FilterPushdown           ── 已切成 SMJ 的超大 Join 不会白建无效的 HashJoin 动态过滤
+[下游规则 2] OffsetSafeRequirements   ── 包装 DataFusion 的 EnsureRequirements：自动为新 SMJ 插入 Hash RepartitionExec + 双侧 SortExec！
+```
+- **核心判断逻辑（`crates/sail-physical-optimizer/src/sort_merge_join.rs`）**：
+  1. 配置项 `optimizer.sort_merge_join_threshold_bytes`（默认 `0` 关闭，零侵入），经 `server.rs` 透传到 `PhysicalOptimizerOptions`；
+  2. 在 `optimize()` 中通过 `StatisticsContext::new_with_registry(crate::sail_statistics_registry())` 计算每个 `HashJoinExec(Partitioned)` 左表（build 侧）的 `total_byte_size`；
+  3. **6 道跳过条件**：`threshold == 0`、`target_partitions <= 1`、`!repartition_joins`、`CollectLeft`（小表广播不碰）、`null_aware` / `LeftMark` / `RightMark`（SMJ 不支持）、以及 `total_byte_size == Precision::Absent`（无统计不盲切）；
+  4. 当 `left_bytes >= threshold` 时调用 `SortMergeJoinExec::try_new(...)` 并通过 `with_projection(...)` 保留原投影列；若因特殊 `JoinFilter`/投影组合返回 `Err`（Claude 复核加固），记录 `debug!` 并优雅回退保留原 `HashJoinExec`，绝不中断规划。
+- **与第 8 节 AQE `SMJ → BHJ` 形成完整闭环**：编译期把可能 OOM 的超大 Join 保守切到可落盘的 SMJ，运行时若经过过滤发现一侧 Shuffle 实际很小，再由第 8 节的 AQE 动态切回 Broadcast HashJoin 并剥离 `SortExec`！
 
 #### 测试增删明细
 - **新增 5 个测试函数（覆盖 9 类边界，无删减旧测试；删除了初版无效的 `EmptyExec` 占位断言）**：
@@ -449,12 +613,32 @@ DataFusion 56 的 `HashJoinExec(Partitioned)` 在启用 Dynamic Filter 时，内
 ### 11. PR 5（本地独立 PR 就绪，建议先开 Issue 确认语法）：Delta Lake `.files` 元数据检查表
 
 - **本地独立 PR 分支 / Commit**：`pr/delta-files-rebase`（`acb1fa5`, 基于 `upstream/main` `fa5bf37`）
-- **改动文件与行数**：
-  - `crates/sail-delta-lake/src/inspection/files.rs`：**`+58`**（新增：从已对账的 `DeltaSnapshot` 生成活跃数据文件清单 `RecordBatch`）
-  - `crates/sail-delta-lake/src/inspection/mod.rs`：**`+784 / -4`**（新增 `DeltaInspectionType::Files` 分支、保留 `.detail`/`.history` 禁用 Time Travel 校验、补充本地 Delta 表多版本提交与边界测试）
-  - `crates/sail-delta-lake/src/lake_source.rs`：**`+46`**（在 `LakeRelationProvider` 注册 `.detail`、`.history`、`.files` 三个元数据关系表后缀，仅 `.files` 声明支持 Time Travel）
-  - `crates/sail-delta-lake/src/spec/inspection.rs`：**`+46 / -3`**（新增 `DeltaInspectionType::Files` 枚举项与 `files_schema()`：含 `path`、`partitionValues`、`size`、`modificationTime`、`dataChange`、`stats`、`numRecords` 等列）
-  - 合计：4 files, **`+921 / -7`**
+#### 背景与核心代码改动精讲（不看 diff 也能懂）
+Delta Lake 把表的每次提交记录在 `_delta_log/*.json` 事务日志里，通过重放日志得到某一版本的活跃文件快照（`DeltaSnapshot`）。用户在排查小文件、数据倾斜、分区分布或审计历史版本时，经常需要像查普通 SQL 表一样直接 `SELECT * FROM my_table.files VERSION AS OF 3` 查看活跃 Parquet 文件清单，而 Sail 此前只支持 `.detail` 与 `.history` 两种元数据后缀（且都未支持 Time Travel）。
+
+**完整调用链（4 个文件如何串联）**：
+```text
+SQL: SELECT path, size, numRecords FROM my_table.files VERSION AS OF 2
+  │
+  ▼
+1. LakeRelationProvider (crates/sail-delta-lake/src/lake_source.rs)
+   注册 .detail / .history / .files 三个元数据后缀；仅 .files 声明支持 Time Travel（VERSION/TIMESTAMP AS OF）
+  │
+  ▼
+2. DeltaInspectionType & files_schema() (crates/sail-delta-lake/src/spec/inspection.rs)
+   新增枚举分支 Files，定义输出表结构：
+   [path, partitionValues, size, modificationTime, dataChange, stats, numRecords, ...]
+  │
+  ▼
+3. inspection/mod.rs
+   路由到 DeltaInspectionType::Files 分支，加载指定版本的 DeltaSnapshot
+   （同时保留 .detail / .history 显式拒绝 Time Travel 的校验）
+  │
+  ▼
+4. inspection/files.rs (新增 +58 行)
+   遍历已对账（reconciled，已排除被 Remove 的文件）的 DeltaSnapshot 活跃 Add 列表，
+   将元数据直接组装为 Arrow RecordBatch 返回给查询引擎
+```
 
 #### 跨模型复核与测试增删明细
 - **Claude 跨模型复核修复**：
@@ -477,17 +661,30 @@ DataFusion 56 的 `HashJoinExec(Partitioned)` 在启用 Dynamic Filter 时，内
 1. **写端**：`StorageStreamSink` 原先在内存 `Vec<u8>` 中把所有 Arrow IPC 数据攒满 `max_file_size`（默认 128 MiB）后才整块 `store.put()`；64 个输出 channel 并发写时仅写缓冲峰值就可能占掉数 GB 堆内存。
 2. **读端**：`fetch_stream` 原先对每个 `part-*.arrow` 调用 `store.get(&location).await?.bytes().await?`，一次性把整个 128 MiB 对象全读入内存再交给 `StreamReader::try_new(Cursor::new(bytes), None)` 解码。
 
-#### 具体怎么改的
-1. **写端分档流式上传（`StorageStreamSink`）**：
-   - 新增 `DEFAULT_MULTIPART_CHUNK_SIZE = 5 MiB`（对齐 S3 multipart 最小分片大小），追踪 `upload: Option<Box<dyn MultipartUpload>>` 与当前文件已上传字节 `written_file_bytes`；
-   - **小文件零额外开销**：若文件在 `commit()` 或达到 `max_file_size` 前总大小未超过 5 MiB，仍走单次 `store.put()`（1 次 RPC，与原先完全一致）；
-   - **大文件自动升级流式上传**：当 `writer.get_ref().len() >= chunk_size` 且尚未达 `max_file_size` 时，懒开启 `store.put_multipart(&path).await`，通过 `std::mem::take(writer.get_mut())` 掏空当前编码缓冲并调用 `upload.put_part(...)` 立即释放内存（Arrow `StreamWriter<Vec<u8>>` 纯顺序追加、不回退 seek，因此分段掏空输出的是完全标准的连续 Arrow IPC 流）；
-   - **孤儿分片防护（Claude 复核加固）**：`flush_file()` 中若 `put_part` 或 `upload.complete()` 失败，立即调用 `upload.abort().await`；在 `impl Drop for StorageStreamSink` 中若仍有未提交的 `upload`，通过 `tokio::runtime::Handle::try_current()` 异步 spawn `upload.abort().await`，防止任务取消导致 S3/GCS 残留未完成分片。
-2. **读端零拷贝增量解码（`StorageReadState`）**：
-   - 将原先的 `StreamReader<Cursor<Bytes>>` 替换为 `GetResult::into_stream()`（异步 `BoxStream<Result<Bytes>>`）+ Arrow 60 原生非阻塞 `StreamDecoder` + `Buffer::from(chunk)`（零拷贝包装 `Bytes`）；
-   - 每收到一个网络/磁盘 chunk 立刻循环 `decoder.decode(&mut state.pending)` 向下游吐出已完整的 `RecordBatch`，对象 EOF 时调用 `decoder.finish()` 校验无半截消息截断。
-3. **在 `dev` 上砍掉/替换的内容（`aafec1e`）**：
-   - 按 `@linhr` 在 #3324 的架构意见，从 `dev` 移除了阻碍流式读写的自定义 12 字节 `SAILSHF1` CRC32 帧头（`finalize_storage_frame` / `decode_storage_frame`），回归纯标准 Arrow IPC 流；同步移除了 3 个依赖自定义帧头的旧 CRC 测试（`corrupted_shuffle_file_triggers_checksum_mismatch`、`truncated_framed_header_triggers_checksum_error`、`legacy_unframed_ipc_file_is_readable`），替换为下方 4 个流式读写与生命周期测试（在 `upstream/main` 上本就无自定义帧头，PR 9 为纯增量改动，**未删减任何上游现有用例**）。
+#### 修复前 vs 修复后：核心代码改动与零拷贝流式读写流程
+**为什么 Arrow IPC 可以「分段掏空缓冲区」做流式上传？**
+Arrow IPC `StreamWriter<Vec<u8>>` 是纯顺序追加格式（先写 Schema 消息，再依次追加每个 `RecordBatch` 消息，最后写 EOS 尾标），**永远不会回退 seek**。因此每攒满 `5 MiB` 就用 `std::mem::take(writer.get_mut())` 把已编码字节掏出来交给 S3/GCS `MultipartUpload::put_part()`，底层落盘的依然是 **100% 标准连续的 Arrow IPC 流**！
+
+```text
+[写端：StorageStreamSink (crates/sail-execution/src/stream/storage/core.rs)]
+  每个 RecordBatch 到达 write(batch):
+    ├─ 编码进内部 Vec<u8>（Arrow StreamWriter）
+    ├─ 若文件总大小未超 5 MiB（DEFAULT_MULTIPART_CHUNK_SIZE）就 commit/flush：
+    │    └─ 走单次 store.put()（1 次 RPC，小文件零额外开销！）
+    └─ 若缓冲 >= 5 MiB 且未达 max_file_size（128 MiB）：
+         ├─ 懒开启 store.put_multipart(&path)
+         ├─ std::mem::take(writer.get_mut()) 掏空缓冲 → upload.put_part(chunk) 立刻释放内存
+         └─ flush_file() 写完 EOS 后调 upload.complete()；
+            任何错误 / abort() / Drop 均自动调 upload.abort()（Drop 内经 tokio Handle spawn，杜绝 S3 孤儿分片）
+
+[读端：StorageReadState (彻底替换整文件 StreamReader<Cursor<Bytes>>)]
+  store.get(&location).into_stream()   ◀── 异步按网络/磁盘 chunk 流式读取，不再整块拉 128 MiB 进内存
+    └─> Buffer::from(chunk)（零拷贝包装 Bytes）
+    └─> Arrow 60 原生非阻塞 StreamDecoder::decode(&mut pending)
+          ├─ 每凑齐一个完整 RecordBatch 立刻 yield 给下游算子
+          └─ 对象 EOF 时调 decoder.finish()，截断文件直接报错而非静默丢数据
+```
+**在 `dev` 上同步清理的内容（`aafec1e`）**：按 `@linhr` 在 #3324 的架构反馈，移除了阻碍流式读写的自定义 12 字节 `SAILSHF1` CRC32 帧头，回归纯标准 Arrow IPC 流；同步将 3 个旧 CRC 测试替换为下方 4 个流式读写与容错生命周期测试。
 
 #### 测试增删明细（PR 9 `b6974cc`）
 - **保留上游全部 3 个原有测试**：`shuffle_prefix_decodes_url_path`、`stream_prefix_includes_channel`、`missing_storage_path_is_invalid`。
@@ -516,8 +713,26 @@ DataFusion 56 的 `HashJoinExec(Partitioned)` 在启用 Dynamic Filter 时，内
   - `crates/sail-execution/src/driver/job_scheduler/core.rs` + `bench_support.rs`：补充测试构造字段 `broadcast_workers: 0`（保持旧测试按 task 数 `n` 行为不变）
   - 合计：4 files, **`+162 / -10`**
 
-#### 具体怎么改的
-- 在 `convert_to_broadcast_join` 中，原放大门槛是 `small_total * n <= broadcast_join_threshold_bytes`；结合 Worker 级 Broadcast Cache（第 7 节）与共享 `PreparedHashJoinBuild`（第 9 节），同 Worker 上所有 Task 只读一次、只建一次哈希表，因此改为 `amplification = if broadcast_workers > 0 { n.min(broadcast_workers) } else { n }`，按 `small_total * amplification <= threshold` 核算，同时保留 `n < partitions`（必须实际减少 probe 任务数）硬门槛。
+#### 为什么需要这一步 & 核心代码改动（串联第 6、7、9 节的最后一块拼图）
+回顾前面三步的演进故事：
+- **第 6 节**为了防止 64 个 probe 任务把小表放大 64 倍，加了保守门槛 `small_total * n <= threshold`（按 Task 数 `n` 算）；
+- **第 7 节（Broadcast Cache）+ 第 9 节（共享 `PreparedHashJoinBuild`）**落地后，同一个 Worker 进程上无论跑 16 个还是 64 个 probe Task，广播表都**只从对象存储读 1 次、只在内存里建 1 份哈希表**！
+- 因此真实放大系数不再是任务数 `n`，而是集群里的 **Worker 数**！
+
+**核心代码改动**：
+1. `DriverOptions::try_new` 按 `worker_max_count.max(worker_initial_count).max(1)` 填充 `AdaptiveCoalesceOptions.broadcast_workers`；
+2. 在 `adaptive.rs::convert_to_broadcast_join` 中将放大系数升级为：
+   ```rust
+   let amplification = if options.broadcast_workers > 0 {
+       n.min(options.broadcast_workers)
+   } else {
+       n
+   };
+   if small_total.saturating_mul(amplification as u64) > options.broadcast_join_threshold_bytes {
+       return false;
+   }
+   ```
+   同时保留 `n < partitions`（必须实际减少 probe 任务数）硬门槛，既释放了更多合法的 Broadcast Join 机会，又彻底杜绝了无收益的读放大。
 
 #### 测试增删明细
 - **新增 2 个测试（无删减旧测试）**：
@@ -656,4 +871,5 @@ git show 2e97189   # AQE Broadcast Join 放大门槛修复
 git show 9206e33   # AQE SMJ -> BHJ 转换与 SortExec 消除
 git show aafec1e   # Storage Shuffle 流式读写 (Multipart + StreamDecoder)
 git show 1ab2eff   # AQE Worker 级广播放大核算 + SMJ Skew 单测
+git show ca34e67   # 跨 Blocking Shuffle 分布式 Semi-Join Bloom Filter 剪枝
 ```
