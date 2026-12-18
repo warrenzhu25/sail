@@ -85,7 +85,8 @@ SQL / Spark Connect 请求
 | **11** | Delta Lake `.files` 元数据表（PR 5） | **本地独立 PR 就绪** | `pr/delta-files-rebase` (`acb1fa5`) | 4 files, `+921 / -7` |
 | **12** | Storage Shuffle 流式读写（Multipart + `StreamDecoder`，PR 9） | **本地独立 PR 就绪** | `pr/storage-shuffle-streaming-io` (`b6974cc`, `dev`: `aafec1e`) | 1 file, `+546 / -69` |
 | **13** | AQE Worker 级广播放大核算 + SMJ Skew 单测 | **已合入 `dev`**（依赖 `adaptive.rs`） | `1ab2eff`（17/17 单测） | 4 files, `+162 / -10` |
-| **14** | 跨 Blocking Shuffle 分布式 Semi-Join Bloom Filter 剪枝 | **已合入 `dev`**（45/45 单测 + Claude 复核 + SF1000/SF100 实测） | `dev`（SF1000 `q5 -43%`/`q8 -65%`/`q9 -32%`，TPC-DS 99/99） | 19 files（含 2 个新模块） |
+| **14** | 跨 Blocking Shuffle 分布式 Semi-Join Bloom Filter 剪枝 | **已合入 `dev`**（45/45 单测 + Claude 复核 + SF1000/SF100 实测） | `ca34e67`（SF1000 `q5 -43%`/`q8 -65%`/`q9 -32%`，TPC-DS 99/99） | 19 files（含 2 个新模块） |
+| **15** | 零魔数自动内存感知：SMJ 阈值与 Worker 缓存动态预算 | **已合入 `dev`**（基于 cgroup/物理内存 + `MemoryPool` 自动推导） | `dev` | 11 files |
 
 ### 上游可提交性分级（维护者视角需求体检，2026-12-17）
 
@@ -824,6 +825,48 @@ Arrow IPC `StreamWriter<Vec<u8>>` 是纯顺序追加格式（先写 Schema 消�
   - **缓解**：已内置 `MAX_BLOOM_BUILD_ROWS = 60M` 编译期基数门槛与 `build_scan_bytes > probe_scan_bytes` 防护；在有表统计信息时自动跳过超大 Build。
 - **风险 2（内存占用）**：高并发下每个 Build Task 持有一个分区 Bloom Filter。
   - **缓解**：小维表按 `build_scan_bytes / 64` 紧凑分配（数百 KiB），大表上限封顶 16–32 MiB，Driver 端 O(1) 增量合并、Worker 端全任务共享单份 `Arc<BloomFilterPhysicalExpr>`，SF1000 实测全程 0 Swap。
+
+---
+
+### 15. 零魔数自动内存感知：SMJ 自动切换阈值与 Worker 缓存动态预算（2026-12-18）
+
+- **状态**：已合入 `dev`
+- **涉及文件**：`crates/sail-common/src/config/application.rs`、`crates/sail-session/src/session_factory/server.rs`、`crates/sail-execution/src/stream/storage/core.rs`、`crates/sail-execution/src/task_runner/prepared_build.rs`、`driver/actor/{options,core}.rs`、`worker/actor/{options,core}.rs`、`task_runner/actor/{options,core}.rs`
+
+#### 为什么做这件事？（痛点与优化前的问题）
+此前有两处关键阈值需要拍脑袋写死或让用户手工填字节数：
+1. **HashJoin vs SortMergeJoin 切换阈值（第 10 节）**：`optimizer.sort_merge_join_threshold_bytes` 默认 `0`（关闭），用户根本不知道该设 `2 GiB`、`8 GiB` 还是 `20 GiB`——设小了中小查询变慢 2×，设大了大查询照样 OOM；
+2. **Worker 级广播缓存 & 共享哈希表缓存上限（第 7、9 节）**：`StorageBroadcastCache` 和 `PreparedHashBuildCache` 分别硬编码 `64 MiB` 单条 / `256 MiB` 总量，在 512 MiB 小容器里可能偏大，在 32–64 GiB 大内存 Worker 上又浪费了大量可用缓存空间。
+
+#### 核心代码改动与自动推导公式（不看 diff 也能懂）
+复用 Sail 已有的 `sail_common::process_memory::available_memory()`（自动读取 Linux **cgroup v2 `memory.max`** / **cgroup v1 `memory.limit_in_bytes`** 与宿主机物理内存 `sysconf` 的最小值），在 `AppConfig` 上新增 4 个纯函数方法，全链路零手工配置自动生效：
+
+```text
+AppConfig::effective_executor_memory_bytes()
+  ├─ 若配置了有界 MemoryPool (Fair / Greedy, max_size > 0) → 直接取 max_size
+  └─ 否则取 available_memory()（兜底 4 GiB）
+       └─ LocalProcessCluster / LocalCluster 多 Worker 共享宿主机 → 除以 worker_count（防 N 倍超卖）
+
+AppConfig::effective_cluster_memory_bytes()
+  ├─ Local 模式 → executor_mem
+  └─ 分布式模式 → executor_mem × workers
+
+1. 自动 HashJoin → SMJ 切换阈值 (ServerSessionFactory → SelectLargeSortMergeJoin):
+   effective_sort_merge_join_threshold_bytes():
+     ├─ 用户显式配置 > 0 → 优先尊重用户覆盖
+     └─ 默认 0（自动）   → max(cluster_mem × 25%, 256 MiB)
+        例：4 × 8 GiB 集群 → 自动得 8 GiB；80 GiB 单机 → 自动得 20 GiB；SF100 小查询完全不受影响
+
+2. 自动 Worker 级缓存预算 (DriverOptions / WorkerOptions → StorageBroadcastCache & PreparedHashBuildCache):
+   effective_worker_cache_budget():
+     ├─ max_total_bytes = clamp(executor_mem × 5%, 64 MiB, 2 GiB)   ◀── 两缓存合计占 Executor 内存 10%
+     └─ max_entry_bytes = max(max_total_bytes / 4, 16 MiB)          ◀── 单条不超过缓存总量的 25%
+        例：512 MiB 容器 → 64/16 MiB；8 GiB Worker → 409/102 MiB；64 GiB Worker → 封顶 2 GiB / 512 MiB
+```
+
+#### 测试覆盖
+- `sail-common`: `auto_memory_budgets_scale_with_memory_pool_and_cluster_size` 验证 4×8 GiB 集群自动推导 8 GiB SMJ 阈值、用户显式覆盖优先、512 MiB 下限夹紧与 128 GiB 上限封顶；
+- `sail-execution`: `stream::storage` 与 `prepared_build` 全部单测通过，且 `sail-session` 全量编译检查通过。
 
 ---
 
