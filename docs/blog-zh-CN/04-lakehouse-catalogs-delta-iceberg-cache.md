@@ -1,6 +1,6 @@
 # 04 统一 Lakehouse 生态：全算子化 Delta/Iceberg、七种 Catalog 与四层 Moka 缓存
 
-一个分布式查询引擎在单机跑分上快十倍并不难，真正决定它能否走进企业核心生产环境的，是 **Lakehouse（湖仓一体）生态底座**：能不能直接读写公司数据湖里的 Delta Lake 和 Apache Iceberg 表？能不能无缝接入 AWS Glue、Hive Metastore、Databricks Unity Catalog 和 Microsoft OneLake？以及，当一张表在 S3 上躺着 1 万个 Parquet 文件时，引擎会不会把好不容易省下来的计算时间全挥霍在对象存储的网络往返延迟上？
+一个分布式查询引擎在单机跑分上快十倍并不难，真正决定它能否走进企业核心生产环境的，是 **Lakehouse（湖仓一体）生态底座**：能不能直接读写公司数据湖里的 Delta Lake 和 Apache Iceberg 表？能不能无缝接入 AWS Glue（亚马逊云托管元数据目录）、Hive Metastore（Apache Hive 元数据服务，简称 HMS）、Databricks Unity Catalog（统一湖仓治理目录）和 Microsoft OneLake（微软 Fabric 统一数据湖）？以及，当一张表在 S3 上躺着 1 万个 Parquet 文件时，引擎会不会把好不容易省下来的计算时间全挥霍在对象存储的网络往返延迟上？
 
 LakeSail 在这一层投入了极高的工程密度：用 100% 纯 Rust 从零构建了 **全算子化分布式 Delta/Iceberg 引擎 + 统一七种 Catalog 抽象 + 分布式临时凭证托管（Vended Credentials）+ 四层 `Moka` 对象存储缓存**，彻底告别了传统 Spark 令人抓狂的“JAR 包依赖地狱”。
 
@@ -12,24 +12,24 @@ LakeSail 在这一层投入了极高的工程密度：用 100% 纯 Rust 从零�
 
 早期数据湖确实是这么干的，但很快会撞上三堵墙：
 - **并发写入损坏**：任务 A 正在往 `s3://bucket/orders/` 写 100 个文件，写到第 50 个时任务 B 开始读，读到一半脏数据；如果任务 A 第 60 个文件失败，目录里会留下一堆垃圾半成品。
-- **更新与删除成本极高**：业务要按 GDPR 法规删掉 1 个用户的 3 条记录，难道要把包含这 3 条记录的 500 MB Parquet 文件整份重写一遍吗？
+- **更新与删除成本极高**：业务要按 GDPR（欧盟《通用数据保护条例》，赋予用户数据删除权）法规删掉 1 个用户的 3 条记录，难道要把包含这 3 条记录的 500 MB Parquet 文件整份重写一遍吗？
 - **Schema 演进与时间旅行缺失**：加一列、改列名、或者想回滚到昨晚 12 点的数据版本，裸目录束手无策。
 
 **Delta Lake** 和 **Apache Iceberg** 本质上都是 **贴在不可变 Parquet 文件堆外面的事务账本**：
 - **Delta Lake** 通过 `_delta_log/` 目录下的 20 位补零顺序编号 JSON 日志（`00000000000000000000.json`、`00000000000000000001.json`）和周期性 Parquet Checkpoint 文件，记录每次提交新增（`Add`）和逻辑删除（`Remove`）了哪些文件；结合 **Deletion Vector**（行级位图删除向量），更新/删除只需写一个极小的位图文件而无需重写原 Parquet。
 - **Apache Iceberg** 则维护一棵清晰的四层不可变元数据树：`metadata.json（内含 snapshots）→ Manifest List（清单列表）→ Manifest（文件清单与列级统计）→ Data Files / Delete Files（位置删除与等值删除文件）`。
 
-两者的共同点是让廉价的对象存储瞬间拥有了数据库的 **ACID 事务、乐观并发控制（OCC）、时间旅行（Time Travel）和行级变更** 能力。
+两者的共同点是让廉价的对象存储瞬间拥有了数据库的 **ACID（原子性、一致性、隔离性、持久性）事务、乐观并发控制（OCC）、时间旅行（Time Travel）和行级变更** 能力。
 
 ### 2. Catalog（元数据目录）与存储凭证分发
 
 全公司可能有几万张表分布在几十个云存储桶里。当用户写 `SELECT * FROM prod.sales.orders` 时，**Catalog** 负责回答三个问题：这张表在哪（Location）、当前最新合法快照版本是谁（原子提交指针）、以及当前用户有没有权限读。
 
-现代云原生 Catalog（如 Databricks Unity Catalog、Apache Iceberg REST Catalog）更进一步引入了 **Vended Credentials（临时存储凭证分发）**：计算集群不再需要在所有 Worker 环境变量里写死一把权限过大的永久 AWS Access Key，而是由 Catalog 在鉴权通过后，按表动态下发短时效、仅限该表路径前缀的临时凭证（如 AWS STS Token 或 Azure SAS Token）。
+现代云原生 Catalog（如 Databricks Unity Catalog、Apache Iceberg REST [基于 HTTP 的标准接口协议] Catalog）更进一步引入了 **Vended Credentials（临时存储凭证分发）**：计算集群不再需要在所有 Worker 环境变量里写死一把权限过大的永久 AWS Access Key，而是由 Catalog 在鉴权通过后，按表动态下发短时效、仅限该表路径前缀的临时凭证（如 AWS STS [安全令牌服务] Token 或 Azure SAS [共享访问签名] Token）。
 
 ### 3. 对象存储延迟账本：为什么缓存决定生死？
 
-云对象存储（S3 / GCS / R2）吞吐极高、价格极低，但单次请求的 **网络往返延迟（RTT）高达 20~80 毫秒**。我们来算一笔极其现实的账：
+云对象存储（S3 / GCS / Cloudflare R2 [免出口流费对象存储]）吞吐极高、价格极低，但单次请求的 **网络往返延迟（RTT）高达 20~80 毫秒**。我们来算一笔极其现实的账：
 
 假设一张**裸 Parquet 目录**表有 **5,000 个 Parquet 文件**（Delta 和 Iceberg 通过事务日志/Manifest 清单本身就免去了数据目录 `LIST`）：
 - 每次查询如果没有缓存，先做目录列举（`LIST`，每次最多返回 1,000 个对象）需要 **5 次** 串行请求（约 250 ms）；
@@ -40,16 +40,16 @@ LakeSail 在这一层投入了极高的工程密度：用 100% 纯 Rust 从零�
 
 ## 二、现有方案痛点 vs LakeSail 纯 Rust 湖仓栈
 
-在传统 Spark 及混合加速器（Comet / Auron）体系里，接入 Lakehouse 往往意味着运维人员最头疼的 **“JAR Hell（依赖地狱）”**：Delta Connector、Iceberg Runtime、AWS Glue SDK、Hadoop S3A、Guava、Jackson 的版本号只要有一个对不上，作业启动直接 `NoSuchMethodError` 或 `ClassNotFoundException`。
+在传统 Spark 及混合加速器（Comet / Auron）体系里，接入 Lakehouse 往往意味着运维人员最头疼的 **“JAR Hell（依赖地狱）”**：Delta Connector、Iceberg Runtime、AWS Glue SDK（软件开发工具包）、Hadoop S3A、Guava、Jackson 的版本号只要有一个对不上，作业启动直接 `NoSuchMethodError` 或 `ClassNotFoundException`。
 
 | 对比维度 | 原生 Spark / 混合加速器 | LakeSail（Sail 纯 Rust 湖仓栈） |
 | :--- | :--- | :--- |
 | Delta / Iceberg 读写 | 依赖各自的外部 Java JAR 插件 | 原生全算子化实现（`sail-delta-lake`、`sail-iceberg`） |
 | 多 Catalog 接入 | 需分别打包 Glue / HMS / Unity 插件 | 统一 `sail-catalog` 抽象，开箱内置 **7 大 Catalog** |
-| 对象存储底座 | Hadoop FileSystem（S3A / ABFS / GCS） | 纯 Rust `object_store`，原生异步 I/O 运行时隔离 |
+| 对象存储底座 | Hadoop FileSystem（S3A / ABFS [微软云存储协议] / GCS） | 纯 Rust `object_store`，原生异步 I/O 运行时隔离 |
 | 临时凭证托管 | 各插件实现割裂，配置繁琐 | 引擎级 `VendedObjectStores` + 前缀路由 + Worker 动态拉取 |
 | 跨云与 AI 数据源 | 偏传统对象存储与 HDFS | 覆盖 S3、GCS、Azure、R2、HDFS、HTTP 及 Hugging Face |
-| 缓存体系 | 依赖外置 Alluxio 或商业版特性 | 内置四维 `Moka` 缓存 + Delta/Iceberg 元数据快照缓存 |
+| 缓存体系 | 依赖外置 Alluxio（分布式数据缓存层）或商业版特性 | 内置四维 `Moka` 缓存 + Delta/Iceberg 元数据快照缓存 |
 
 ---
 
@@ -73,10 +73,10 @@ LakeSail 在这一层投入了极高的工程密度：用 100% 纯 Rust 从零�
 | Crate | 核心实现 | 适用场景与底层协议 |
 | :--- | :--- | :--- |
 | `sail-catalog-memory` | `MemoryCatalogProvider` | 会话隔离的内存目录（`is_session_local = true`），本地开发与测试默认配置 |
-| `sail-catalog-system` | `SystemCatalogProvider` | 只读 `system.*` 系统表，底层由 `sail-system-store`（内存或 `fjall` LSM 磁盘）支撑，可 SQL 查会话/作业/指标 |
+| `sail-catalog-system` | `SystemCatalogProvider` | 只读 `system.*` 系统表，底层由 `sail-system-store`（内存或 `fjall` LSM [日志结构合并树] 磁盘）支撑，可 SQL 查会话/作业/指标 |
 | `sail-catalog-glue` | `GlueCatalogProvider` | 对接 AWS Glue Data Catalog（基于纯 Rust `aws-sdk-glue`） |
 | `sail-catalog-hms` | `HmsCatalogProvider` | 对接传统 Apache Hive Metastore（基于纯 Rust `sail-thrift` + `sail-common-hms`） |
-| `sail-catalog-iceberg` | `IcebergRestCatalogProvider` | 对接标准 Iceberg REST Catalog（支持 OAuth2、Scan Planning、Vended Credentials） |
+| `sail-catalog-iceberg` | `IcebergRestCatalogProvider` | 对接标准 Iceberg REST Catalog（支持 OAuth2 [开放授权认证协议]、Scan Planning、Vended Credentials） |
 | `sail-catalog-unity` | `UnityCatalogProvider` | 对接 Databricks Unity Catalog（支持 Delta 托管提交与 Vended Credentials） |
 | `sail-catalog-onelake` | `OneLakeCatalogProvider` | 对接 Microsoft Fabric OneLake Catalog |
 
@@ -118,14 +118,14 @@ Sail 在湖仓引擎设计上有一个非常惊艳的架构突破：**它没有�
 通过 `DeltaPhysicalPlanner`（覆盖 `plan_delete`、`plan_delete_mor`、`plan_update`、`plan_merge`、`plan_merge_mor`），Sail 原生补齐了 Delta Lake 协议的众多现代核心特性：
 - **COW 与 MOR 双模式行级变更**：支持传统的 Copy-on-Write（重写受影响文件）以及现代 **Merge-on-Read**（通过 `DeletionVectorRowsWriterExec` 仅写轻量级 Roaring Bitmap 删除向量，大幅降低小比例更新/删除时的写放大）；
 - **元数据秒答聚合**：`DeltaMetadataAggregateRewriter` 识别 `SELECT COUNT(*) FROM delta_table` 这类纯聚合查询，编排 `DeltaMetadataStatsExec` 从活跃 `Add` 动作的 `numRecords` 统计中计算精确行数（并扣除 Deletion Vector 删除基数；若任一活跃文件缺失 `numRecords` 统计则自动回退扫描 Parquet，绝不返回错误估算）；
-- **全套湖仓运维与增量能力**：原生支持 **Change Data Feed**（CDF 增量变更流）、**Liquid Clustering**、表克隆、`OPTIMIZE` 小文件合并（`DeltaOptimizeRewriteExec`）以及 `VACUUM` 过期文件清理（`DeltaMaintenanceExec`）；
-- **跨查询快照缓存（`DeltaSnapshotCache`）**：默认全局开启（`execution.delta_snapshot_cache.type = "global"`，TTL 1800 秒，最多缓存 256 个快照）。关键细节在于**绝不返回脏数据**——每次复用缓存快照前，都会先向 Catalog 托管提交或 `_delta_log` 校验最新版本号，若表已更新则只做增量重放。
+- **全套湖仓运维与增量能力**：原生支持 **Change Data Feed**（CDF 增量变更流）、**Liquid Clustering**（自适应动态聚簇布局，免手工静态分区）、表克隆、`OPTIMIZE` 小文件合并（`DeltaOptimizeRewriteExec`）以及 `VACUUM` 过期文件清理（`DeltaMaintenanceExec`）；
+- **跨查询快照缓存（`DeltaSnapshotCache`）**：默认全局开启（`execution.delta_snapshot_cache.type = "global"`，TTL [缓存存活过期时间] 1800 秒，最多缓存 256 个快照）。关键细节在于**绝不返回脏数据**——每次复用缓存快照前，都会先向 Catalog 托管提交或 `_delta_log` 校验最新版本号，若表已更新则只做增量重放。
 
 ### 3. `sail-iceberg` 原生分布式架构
 
 `sail-iceberg` 采用了与 Delta 对称的纯 Rust 全算子化设计：
 - **完整规范层**：支持 Iceberg Schema、Partition Spec 与全部主流分区变换（`identity`、`bucket`、`truncate`、`year`、`month`、`day`、`hour`、`void`）、Sort Order、Snapshot 以及 View Metadata；
-- **三段式分布式读路径**：`IcebergDiscoveryExec`（解析表元数据与 Manifest List）→ `IcebergManifestScanExec`（分布式并行扫描 Manifest Avro 并基于分区和列统计做文件裁剪）→ `IcebergScanByDataFilesExec`（按数据文件并行读取，并自动合并 **Positional Delete** 位置删除与 **Equality Delete** 等值删除文件）；
+- **三段式分布式读路径**：`IcebergDiscoveryExec`（解析表元数据与 Manifest List）→ `IcebergManifestScanExec`（分布式并行扫描 Manifest Avro [Apache 行式二进制序列化格式] 并基于分区和列统计做文件裁剪）→ `IcebergScanByDataFilesExec`（按数据文件并行读取，并自动合并 **Positional Delete** 位置删除与 **Equality Delete** 等值删除文件）；
 - **事务、血缘与 WAP 写入**：内置 `Transaction`、`IcebergWriter`、Schema Evolution（安全加减改列）、Row Lineage（Iceberg v3 行级血缘特性）以及数据工程极受欢迎的 **WAP**（Write-Audit-Publish，先写入审计分支验证数据质量，校验通过后再原子发布到主分支）；
 - **不可变元数据缓存（`IcebergMetadataCache`）**：默认全局开启（`execution.iceberg_metadata_cache.type = "global"`，TTL 1800 秒，上限 1024 条）。由于 Iceberg 的 Metadata JSON、Manifest List 和 Manifest Avro 一经写入即**永久不可变**，缓存命中率极高且天然无脏读风险。
 
@@ -174,7 +174,7 @@ Sail 用一套极其优雅的机制打通了单机与分布式集群的临时凭
 | **1. 目录列举缓存** | `MokaFileListingCache`；`execution.file_listing_cache.*` | 默认 `none`；TTL 1800s，上限 10,000 条 | 避免重复 `LIST` 目录；通过 `ListingCacheGuard` 在 Sail 内部写表/DDL 后自动失效对应前缀（默认关闭以防外部并发写入不可见） |
 | **2. 文件元数据缓存** | `MokaFileMetadataCache`；`parquet.file_metadata_cache.*` | 默认 `global`；TTL 1800s，容量默认不限（`size_limit = 0`） | 缓存 Parquet Footer 与 Page Index；**警告：百万文件级大表长期查询若保持 `size_limit = 0` 可能引发内存持续增长甚至 OOM，生产环境应显式设置字节上限（如 2~4 GiB）** |
 | **3. 列统计信息缓存** | `MokaFileStatisticsCache`；`parquet.file_statistics_cache.*` | 默认 `global`；TTL 1800s，上限 10,000 条 | 缓存文件级列 Min/Max/Null 统计，加速重复规划阶段的 `JoinReorder` 代价估算与文件剪枝 |
-| **4. 热点字节区间缓存** | `MokaFileRangeCache`；`parquet.file_range_cache.*` | 默认 `global`；TTL 1800s，总上限 256 MiB，单条上限 16 MiB | 缓存高频 Parquet 列数据块；结合 Moka 自身抗扫描的 W-TinyLFU 准入策略与单条 16 MiB 上限，防止一次性大扫描冲刷热维度表 |
+| **4. 热点字节区间缓存** | `MokaFileRangeCache`；`parquet.file_range_cache.*` | 默认 `global`；TTL 1800s，总上限 256 MiB，单条上限 16 MiB | 缓存高频 Parquet 列数据块；结合 Moka 自身抗扫描的 W-TinyLFU（兼顾频率与时间局部性的现代缓存准入算法）策略与单条 16 MiB 上限，防止一次性大扫描冲刷热维度表 |
 
 > **集群模式缓存提示**：以上四层 `Moka` 缓存均为**进程级内存缓存**（即每个 Worker 各自持有独立的 256 MiB 字节区间缓存）。在多 Worker 集群中，若未做缓存亲和性调度，重复扫描同一大表时命中率会随 Worker 数量增加而有所稀释。
 
@@ -186,10 +186,10 @@ Sail 用一套极其优雅的机制打通了单机与分布式集群的临时凭
 
 这套纯 Rust Lakehouse 栈开箱即用、零依赖冲突，但在企业落地时有两个边界必须提前评估：
 
-1. **老旧私有表格式与 Java SerDe**：如果你的遗留数仓重度依赖 Apache Hudi、老版本 Hive ACID 事务表，或者历史积累的自定义 Java `InputFormat` / `SerDe` JAR 包，纯 Rust 引擎目前无法直接加载这些 JVM 插件，建议先将核心表迁移到标准 Delta Lake、Apache Iceberg 或 Parquet。
+1. **老旧私有表格式与 Java SerDe**：如果你的遗留数仓重度依赖 Apache Hudi（主打近实时更新的开源湖仓表格式）、老版本 Hive ACID 事务表，或者历史积累的自定义 Java `InputFormat` / `SerDe` JAR 包，纯 Rust 引擎目前无法直接加载这些 JVM 插件，建议先将核心表迁移到标准 Delta Lake、Apache Iceberg 或 Parquet。
 2. **多引擎并发写入时的缓存一致性**：
-   - 对于 **Delta Lake / Iceberg 表**，由于底层数据文件不可变且每次查询都会重新校验最新快照版本号，即使外部 Spark/Flink 集群同时在后台写入，也能保证强一致，可以放心保持快照缓存和元数据缓存开启；
-   - 对于 **裸 Parquet/CSV 目录**，元数据/统计/字节区间缓存依赖对象 ETag/mtime 变化自动失效，而发现新文件或原地覆写前提是 **`execution.file_listing_cache` 保持默认关闭（`none`）**；若为追求极致列目录加速手动开启了它，务必根据外部写入频率设置较短 `ttl`（如 60 秒），接受 TTL 内的最终一致性。
+   - 对于 **Delta Lake / Iceberg 表**，由于底层数据文件不可变且每次查询都会重新校验最新快照版本号，即使外部 Spark/Flink（开源流批一体实时计算引擎）集群同时在后台写入，也能保证强一致，可以放心保持快照缓存和元数据缓存开启；
+   - 对于 **裸 Parquet/CSV 目录**，元数据/统计/字节区间缓存依赖对象 ETag（文件内容哈希标签）/mtime（最后修改时间）变化自动失效，而发现新文件或原地覆写前提是 **`execution.file_listing_cache` 保持默认关闭（`none`）**；若为追求极致列目录加速手动开启了它，务必根据外部写入频率设置较短 `ttl`（如 60 秒），接受 TTL 内的最终一致性。
 
 ---
 

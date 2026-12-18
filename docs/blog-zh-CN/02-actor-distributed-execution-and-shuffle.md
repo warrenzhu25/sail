@@ -1,6 +1,6 @@
 # 02 Actor 分布式调度与三引擎 Shuffle：从单机 DataFusion 到 K8s 弹性集群
 
-Apache DataFusion 天生是一台极其强悍的 **单机多核向量化引擎**，但它自己并不知道怎么把一条 PB 级查询拆成几十个分布式阶段、派发给 Kubernetes 上的上百个 Pod 并行执行，更不知道如何在节点之间高速交换数以百 GB 计的中间数据。
+Apache DataFusion 天生是一台极其强悍的 **单机多核向量化引擎**，但它自己并不知道怎么把一条 PB（拍字节，1 PB = 1024 TB）级查询拆成几十个分布式阶段、派发给 Kubernetes 上的上百个 Pod 并行执行，更不知道如何在节点之间高速交换数以百 GB 计的中间数据。
 
 LakeSail 最硬核的系统工程创新，就藏在 `sail-common` 的轻量级 Actor 框架、`sail-execution` 的分布式调度内核，以及 `sail-celeborn` 的纯 Rust 远程 Shuffle 客户端里：**在不魔改 DataFusion 核心的前提下，用不到 700 行的 Actor 框架驾驭分布式状态机，用 `JobGraph` + `TaskRegion` 统一流水线与阻塞调度，用 Arrow Flight / 对象存储 / Celeborn 三套可插拔 Shuffle 后端通吃从交互式低延迟到云原生超大规模的所有战场**。
 
@@ -10,7 +10,7 @@ LakeSail 最硬核的系统工程创新，就藏在 `sail-common` 的轻量级 A
 
 ### 1. Actor 模型：为什么分布式调度器最怕“共享内存 + 互斥锁”？
 
-写一个分布式调度器，同时要应付几十种异步事件：新查询提交、上百个 Worker 周期心跳、某个 Task 失败重试、Kubernetes Pod 拉起超时、下游拉流取消、用户发来停机信号……如果用传统多线程共享状态加 `Mutex` / `RwLock`，很快就会掉进两个深渊：
+写一个分布式调度器，同时要应付几十种异步事件：新查询提交、上百个 Worker 周期心跳、某个 Task（单个数据分区的最小执行任务）失败重试、Kubernetes Pod 拉起超时、下游拉流取消、用户发来停机信号……如果用传统多线程共享状态加 `Mutex`（互斥锁，同一时刻仅允许单线程访问） / `RwLock`，很快就会掉进两个深渊：
 - **死锁地狱**：协程 A 拿着 WorkerPool 锁去查 JobScheduler，协程 B 拿着 JobScheduler 锁去通知 WorkerPool，系统瞬间卡死。
 - **状态撕裂**：一个回调刚改完任务状态为成功，另一个超时定时器又把它标成失败，并发竞态极难复现。
 
@@ -22,18 +22,18 @@ LakeSail 最硬核的系统工程创新，就藏在 `sail-common` 的轻量级 A
 ### 2. Pipelined（流水线）Shuffle vs Blocking（阻塞）Shuffle
 
 当分布式查询遇到 `GROUP BY`、`JOIN` 或 `ORDER BY` 需要按 Key 跨节点重新洗牌（Shuffle）时，上下游两个阶段（Stage）之间有两种衔接模式：
-- **Blocking（阻塞式）Shuffle**：上游 Stage 必须把全部数据算完、按目标分区落盘（本地 SSD、对象存储或远程 Shuffle 服务）；等上游所有 Task 全部成功后，下游 Stage 才启动拉取数据。优点是容错粒度细、上下游不同时占计算槽位、天然可收集全局统计信息；缺点是存在磁盘/存储物化延迟。
+- **Blocking（阻塞式）Shuffle**：上游 Stage 必须把全部数据算完、按目标分区落盘（本地 SSD [固态硬盘]、对象存储或远程 Shuffle 服务）；等上游所有 Task 全部成功后，下游 Stage 才启动拉取数据。优点是容错粒度细、上下游不同时占计算槽位、天然可收集全局统计信息；缺点是存在磁盘/存储物化延迟。
 - **Pipelined（流水线）Shuffle**：上下游 Stage **同时启动**，上游每攒够一小批列式数据（RecordBatch），立刻通过内存队列与网络流推给下游实时消费，全程零落盘。优点是延迟极低、吞吐拉满；缺点是上下游绑定占槽，且中途任一节点故障通常需要重跑整条流水线。
 
 ### 3. Arrow Flight：为什么比行式序列化 RPC 快？
 
-传统分布式引擎传输中间数据时，往往要经历“内存对象 → 行式序列化成字节 → 网络发送 → 反序列化重建内存对象”的沉重 CPU 税。**Apache Arrow Flight** 本身也是基于 gRPC 与 HTTP/2 的高性能列式流传输协议：发送方直接将内存中连续排列的 **Arrow 列式批次**（RecordBatch）按 Arrow IPC 帧发送，彻底省去行式对象编解码；无压缩时接收方在读出网络帧后可近零拷贝解码进入 SIMD 算子，而在 Sail 默认开启 `zstd` 压缩时，仅需一次高效列式解压拷贝即可参与计算。
+传统分布式引擎传输中间数据时，往往要经历“内存对象 → 行式序列化成字节 → 网络发送 → 反序列化重建内存对象”的沉重 CPU 税。**Apache Arrow Flight** 本身也是基于 gRPC 与 HTTP/2（支持单连接多路复用的第二代超文本传输协议）的高性能列式流传输协议：发送方直接将内存中连续排列的 **Arrow 列式批次**（RecordBatch）按 Arrow IPC 帧发送，彻底省去行式对象编解码；无压缩时接收方在读出网络帧后可近零拷贝解码进入 SIMD 算子，而在 Sail 默认开启 `zstd` 压缩时，仅需一次高效列式解压拷贝即可参与计算。
 
 ### 4. Celeborn 远程 Shuffle 服务（RSS）：云原生 Spot 节点的救星
 
 在 Kubernetes 云原生集群里，为了省钱（云厂商 Spot 价格通常比按需实例低 60%~90%），计算 Worker 经常跑在随时可能被云厂商回收的 **抢占式实例**（Spot / Preemptible Instance）上，而且容器本地盘很小。如果 Shuffle 文件写在 Worker 本地盘上，一旦某个 Worker 被回收或缩容，它上面存着的几十 GB 上游 Shuffle 数据瞬间蒸发，导致下游全军覆没、被迫从头重算。
 
-**Apache Celeborn**（Remote Shuffle Service，RSS）把 Shuffle 存储从计算节点彻底剥离：上游 Worker 把分片数据以 **Push 模式** 异步推送到独立的 Celeborn 存储集群（按 Reduce 分区聚合写入，可选开启双副本容错，默认关闭；读取时按需排序），下游直接从 Celeborn 拉取。计算 Worker 由此变成 **100% 无状态沙箱**，缩容或被抢占再也不会引发雪崩重算。
+**Apache Celeborn**（Remote Shuffle Service，RSS）把 Shuffle 存储从计算节点彻底剥离：上游 Worker 把分片数据以 **Push 模式** 异步推送到独立的 Celeborn 存储集群（按 Reduce [下游汇聚阶段] 分区聚合写入，可选开启双副本容错，默认关闭；读取时按需排序），下游直接从 Celeborn 拉取。计算 Worker 由此变成 **100% 无状态沙箱**，缩容或被抢占再也不会引发雪崩重算。
 
 ---
 
@@ -46,7 +46,7 @@ Sail 没有引入沉重的第三方 Actor 框架，而是在 `sail-common/src/ac
 1. **有界背压邮箱（`BoundedMailbox`）与防循环死锁**：`Actor<Q = BoundedMailbox>` 默认使用容量仅为 `ACTOR_CHANNEL_SIZE = 8` 的有界通道（必要时可选 `UnboundedMailbox`）。容量小是有意为之——一旦某个 Actor 消费不过来，上游发送方会立刻感知到异步背压，避免消息在内存里无限堆积。为防止两个有界邮箱 Actor 互相 `send().await` 引发循环死锁，Sail 严格要求不在 `receive()` 内部同步等待对方回复，而是将跨 Actor 异步发送和远程 RPC 全部放进 `ctx.spawn(...)` 后台任务中执行。
 2. **极简三段生命周期**：每个 Actor 只需实现三个异步方法：`start(&mut self, ctx)`（初始化资源）、`receive(&mut self, ctx, msg) -> ActorAction`（处理消息并返回 `Continue` 或 `Stop`）、`stop(self, ctx)`（优雅清理）。
 3. **结构化并发与级联取消（`ActorContext`）**：每个 Actor 内部持有后台任务集合 `tasks: JoinSet<()>` 和子系统 `children: ActorSystem`。规则极其严苛：**绝不在 `receive()` 里直接做阻塞 I/O 或长耗时 RPC**，而是通过 `ctx.spawn(fut)` 丢给后台任务，完成后再发一条回调消息给自己。当父 Actor 停止或 Drop 时，所有派生的后台任务和子 Actor 会自动级联取消并干净回收，彻底杜绝孤儿协程泄漏。
-4. **全链路自动追踪（`SpanAssociation`）**：所有发往邮箱的消息都被 `MessageEnvelope<M>` 包裹，要求消息实现 `SpanAssociation`，跨异步通道自动透传 `fastrace::SpanContext`。一条 SQL 从客户端 gRPC 进入 `SessionManagerActor`，流经 `DriverActor`、`WorkerActor` 到 `TaskRunnerActor`，在 OpenTelemetry 链路追踪图里会自动串联成一棵完整的父子 Span 树。
+4. **全链路自动追踪（`SpanAssociation`）**：所有发往邮箱的消息都被 `MessageEnvelope<M>` 包裹，要求消息实现 `SpanAssociation`，跨异步通道自动透传 `fastrace::SpanContext`。一条 SQL 从客户端 gRPC 进入 `SessionManagerActor`，流经 `DriverActor`、`WorkerActor` 到 `TaskRunnerActor`，在 OpenTelemetry 链路追踪图里会自动串联成一棵完整的父子 Span（单个操作的时间跨度单元）树。
 
 ### 2. 三套隔离的 Tokio 运行时
 
@@ -55,7 +55,7 @@ Sail 没有引入沉重的第三方 Actor 框架，而是在 `sail-common/src/ac
 Sail 通过 `RuntimeHandle` 强制隔离了三类调度域：
 - **`primary`（控制面运行时）**：专跑 Actor 事件循环、心跳探测、取消指令和流查询控制命令，保证哪怕计算 CPU 打到 100%，控制面依然毫秒级响应；
 - **`compute`（计算面运行时）**：专跑 DataFusion 物理算子、Hash/Sort/Aggregate 向量化计算与流式数据拉取；
-- **`io`（存储 I/O 运行时）**：配合 `RuntimeAwareObjectStore` 专跑 S3/GCS/Azure/HDFS 等远程对象存储网络读写。
+- **`io`（存储 I/O 运行时）**：配合 `RuntimeAwareObjectStore` 专跑 S3/GCS/Azure/HDFS（Hadoop 分布式文件系统）等远程对象存储网络读写。
 
 整个分布式集群由此组织成一棵层次分明的 Actor 树：
 
@@ -78,7 +78,7 @@ Sail 通过 `RuntimeHandle` 强制隔离了三类调度域：
 
 ## 三、从单机 `ExecutionPlan` 到分布式 `JobGraph` 与 `TaskRegion`
 
-这是整个分布式执行引擎最核心的算法层：如何把第 01 篇产出的单机 DataFusion 物理计划树，全自动切分成可在集群并行执行的 DAG？
+这是整个分布式执行引擎最核心的算法层：如何把第 01 篇产出的单机 DataFusion 物理计划树，全自动切分成可在集群并行执行的 DAG（有向无环图，表达计算阶段间的依赖关系）？
 
 ### 1. Stage 切分与 Shuffle 算子注入
 
@@ -96,7 +96,7 @@ Sail 通过 `RuntimeHandle` 强制隔离了三类调度域：
 在分布式 `ORDER BY` 或 `repartitionByRange` 中，数据必须按值域范围有序分配给各个分区（比如分区 0 放 `0~100`，分区 1 放 `101~200`）。问题在于：**编译期根本不知道数据的值域分布，万一数据严重偏斜怎么办**？
 
 Sail 在 `JobGraph` 里原生设计了 **`RangeShuffle`** 运行时动态改写机制：
-1. **水塘采样阶段**：上游 Stage 执行 `RangePartitionSampleExec`，对每个分区按水塘采样抽取代表性样本；
+1. **水塘采样阶段**：上游 Stage 执行 `RangePartitionSampleExec`，对每个分区按水塘采样（Reservoir Sampling，流式均匀抽取固定大小样本的经典算法）抽取代表性样本；
 2. **Driver 算切分点**：所有样本汇聚到 Driver 本地的一个 `split_points` Stage，排序并计算出等频分位点（`split_points`）以及合理的最终分区数；
 3. **动态重塑下游拓扑**：Driver 拿到 `split_points` 后，调用 **`JobGraph::resize_range_shuffle(shuffle, partitions)`**，在运行时动态改写 Writer Stage 及所有下游 Stage 的分区数与 Channel 拓扑，随后才解锁下游 Stage 进入调度队列。
 
@@ -108,7 +108,7 @@ Sail 在 `JobGraph` 里原生设计了 **`RangeShuffle`** 运行时动态改写�
 
 Sail 的 `JobTopology`（`driver/job_scheduler/topology.rs`）用 **`TaskRegionTopology`** 优雅根治了这个问题，算法分三步：
 
-1. **构建流水线无向连通分量**：遍历所有 Stage 依赖边。凡是上游输出模式为 `OutputMode::Pipelined` **且** 不跨越 `RangeShuffle` 切分点屏障（`!reads_after_range_split_points`）的边，都视为流水线强耦合边，通过 BFS 找出所有连通分量（Component）。遇到 Blocking 边或 `RangeShuffle` 屏障时，自然断开成不同的上游/下游分量。
+1. **构建流水线无向连通分量**：遍历所有 Stage 依赖边。凡是上游输出模式为 `OutputMode::Pipelined` **且** 不跨越 `RangeShuffle` 切分点屏障（`!reads_after_range_split_points`）的边，都视为流水线强耦合边，通过 BFS（广度优先搜索）找出所有连通分量（Component）。遇到 Blocking 边或 `RangeShuffle` 屏障时，自然断开成不同的上游/下游分量。
 2. **判断分量内是否全为 `Forward`（一对一前向）连接**：
    - **情况 A（全为 Forward 一对一）**：如果分量内所有 Stage 分区数相同且分区 `p` 只消费上游分区 `p`（例如连续的窄依赖流水线），则按分区切片，把分量拆成 `P` 个彼此独立的 `TaskRegion`（每个 Region 仅包含同一分区 `p` 的各 Stage 任务）。这样哪怕集群只剩 **`S` 个空闲槽位**（`S` 为分量内 Stage 数），就能先跑完一个分区的全链路！
    - **情况 B（包含 All-to-All Shuffle 宽依赖）**：例如 Hash 重分区或 Broadcast 连接，所有分区互相依赖，因此把该连通分量内所有 Stage 的所有分区打包成 **唯一一个原子 `TaskRegion`**。
@@ -146,7 +146,7 @@ Sail 的 `JobTopology`（`driver/job_scheduler/topology.rs`）用 **`TaskRegionT
 2. **`TaskAssigner`**：将就绪的 Task 匹配到空闲的 Worker Slot（默认每个 Worker 提供 `cluster.worker_task_slots = 8` 个槽位），同时处理任务失败重试（默认最多 `cluster.task_max_attempts = 3` 次）、超时检测（`cluster.task_launch_timeout_secs = 120` 秒）与故障节点规避。
 3. **`WorkerPool` 与 `WorkerManager`**：统一管理 Worker 的注册、周期心跳（默认每 10 秒一次、120 秒超时失联）和优雅下线。底层通过 `WorkerManager` Trait 抹平了本地与云原生的差异：
    - **`LocalWorkerManager`**（`local-cluster` 模式）：在当前进程内直接用 Tokio 异步任务拉起多个 `WorkerActor`，走真实 RPC 和 Shuffle 协议，零运维即可在笔记本上复现并验证全套分布式行为；
-   - **`KubernetesWorkerManager`**（`kubernetes-cluster` 模式）：直接通过 Rust 的 `kube` + `k8s-openapi` 客户端调用 Kubernetes API，按配置的镜像（`kubernetes.image`）、ServiceAccount 与自定义 `PodTemplateSpec`（`kubernetes.worker_pod_template`）动态创建和清理 Worker Pod，并在同一命名空间内绑定 Driver Pod 的 `ownerReferences`——当 Driver Pod 对象被删除时，Kubernetes 垃圾回收器会自动清理关联的 Worker Pod。
+   - **`KubernetesWorkerManager`**（`kubernetes-cluster` 模式）：直接通过 Rust 的 `kube` + `k8s-openapi` 客户端调用 Kubernetes API，按配置的镜像（`kubernetes.image`）、ServiceAccount（K8s 供 Pod 访问集群 API 的服务账号）与自定义 `PodTemplateSpec`（`kubernetes.worker_pod_template`）动态创建和清理 Worker Pod，并在同一命名空间内绑定 Driver Pod 的 `ownerReferences`（K8s 资源属主引用，父删子随）——当 Driver Pod 对象被删除时，Kubernetes 垃圾回收器会自动清理关联的 Worker Pod。
 4. **`WorkerScaler`**：实时观测待调度 Task 积压量与活跃槽位利用率，在 `cluster.worker_initial_count`（默认 4）与 `cluster.worker_max_count`（默认 `0` 表示不设上限）之间按需触发扩容；当 Worker 连续空闲超过 `cluster.worker_max_idle_time_secs`（默认 60 秒）时自动缩容销毁，大幅削减云上闲置算力账单。需注意：虽然 Rust 进程自身启动仅需毫秒级，但在 K8s 上扩容仍需承担正常的 Pod 调度与镜像拉取耗时（通常数秒到数十秒，建议镜像预热）。此外，生产跨节点通信与临时凭证传输可开启 `cluster.enable_tls = true` 保护控制面与 Shuffle 链路。
 
 ### 2. `WorkerActor` 与 `TaskRunnerActor` 执行闭环
@@ -180,14 +180,14 @@ Sail 的 `JobTopology`（`driver/job_scheduler/topology.rs`）用 **`TaskRegionT
 
 Flight 模式是 Sail 在内存充裕批处理场景下实现零落盘低延迟的核心。其内部链路包含 **三层精巧保护**（需注意 Flight 后端本身**不支持磁盘溢写**，所有中间流均驻留内存）：
 
-- **定位票据 `TaskStreamTicket`**：上游 Task 产出的数据先经 `ShuffleBuffer` 和 `ShuffleCompact` 合并成合适大小的列式批次（避免把成千上万个只有几行的碎批次直接发上网络），写入本机 `LocalStreamManager`。下游 `TaskStreamFlightClient` 携带编码了 `(job_id, stage, partition, attempt, channel, release)` 的 `TaskStreamTicket` 向源 Worker 的 `TaskStreamFlightServer` 发起标准 Arrow Flight `DoGet` 请求，以流式拉取（默认启用 `zstd` 压缩，也可选 `lz4` 或 `none`）。当 `release = true` 且只有一个消费者时，数据被消费后立即释放内存。
+- **定位票据 `TaskStreamTicket`**：上游 Task 产出的数据先经 `ShuffleBuffer` 和 `ShuffleCompact` 合并成合适大小的列式批次（避免把成千上万个只有几行的碎批次直接发上网络），写入本机 `LocalStreamManager`。下游 `TaskStreamFlightClient` 携带编码了 `(job_id, stage, partition, attempt, channel, release)` 的 `TaskStreamTicket` 向源 Worker 的 `TaskStreamFlightServer` 发起标准 Arrow Flight `DoGet` 请求，以流式拉取（默认启用 `zstd` 压缩，也可选 `lz4` [极速轻量压缩算法] 或 `none`）。当 `release = true` 且只有一个消费者时，数据被消费后立即释放内存。
 - **精细化内存背压与死锁逃生阀**：如果上游产得比下游快，内存里的未消费数据会越积越多。Sail 通过三个核心参数实施尽力而为的（best-effort）内存防线：
-  - `cluster.task_stream_memory_limit`（默认 `0`）：设为 `0` 时自动取当前容器内存上限（Linux cgroup limit）或物理机内存的 **1/3** 作为本 Worker 所有任务流的内存红线；
+  - `cluster.task_stream_memory_limit`（默认 `0`）：设为 `0` 时自动取当前容器内存上限（Linux cgroup [内核级容器资源配额隔离机制] limit）或物理机内存的 **1/3** 作为本 Worker 所有任务流的内存红线；
   - `cluster.shuffle_write_buffer_size`（默认 **32 MiB** = `33554432` 字节）：即便总内存触达红线，每个 Task 依然被允许保有 32 MiB 的保底输出额度，防止所有任务因互相卡死而彻底停摆；超过后上游挂起等待下游消费。
   - **死锁逃生阀**：若某个 Task 在内存红线处苦等超过 `cluster.task_stream_stall_timeout_secs`（默认 **300 秒**）仍无消费者取走数据（同时它还有下游读不到数据），说明发生了极端依赖死锁，该 Task 会打一条警告日志并**解除该任务的内存上限**强行推进——这意味着背压防 OOM 是尽力而为的，遇到超大阻塞边或极端死锁时仍存在触发 OOM 的风险。
-- **HTTP/2 窗口防队头阻塞**：在同一个 HTTP/2 TCP 连接上复用多条 Flight 流时，如果共享连接接收窗口太小，几条暂时没被下游读取的流就能把连接窗口吃光，导致同连接上其他活跃流全部饿死！因此 Sail 默认把 `cluster.shuffle_backend.flight.initial_connection_window_size` 直接拉满到 HTTP/2 协议允许的最大值 **`2147483647`（约 2 GiB）**，并支持通过 `flight.connection_count` 为每对 Worker 之间建立多条并行 HTTP/2 连接做轮询分发。需注意接收侧已到达但尚未被下游消费的在途网络缓冲不受 `task_stream_memory_limit` 约束，因此也应纳入 Worker 内存余量考量。
+- **HTTP/2 窗口防队头阻塞**：在同一个 HTTP/2 TCP（传输控制协议）连接上复用多条 Flight 流时，如果共享连接接收窗口太小，几条暂时没被下游读取的流就能把连接窗口吃光，导致同连接上其他活跃流全部饿死（即队头阻塞）！因此 Sail 默认把 `cluster.shuffle_backend.flight.initial_connection_window_size` 直接拉满到 HTTP/2 协议允许的最大值 **`2147483647`（约 2 GiB）**，并支持通过 `flight.connection_count` 为每对 Worker 之间建立多条并行 HTTP/2 连接做轮询分发。需注意接收侧已到达但尚未被下游消费的在途网络缓冲不受 `task_stream_memory_limit` 约束，因此也应纳入 Worker 内存余量考量。
 
-> **注意区分 Sail 里的两个 Flight**：`sail-flight` 中的 `SailFlightSqlService` 是面向外部 BI/JDBC/ADBC 客户端的 **SQL 前端接入服务**；而 `sail-execution` 中的 `TaskStreamFlightServer` 是集群内部 Worker 之间高速倒腾中间数据的 **Shuffle 传输通道**。
+> **注意区分 Sail 里的两个 Flight**：`sail-flight` 中的 `SailFlightSqlService` 是面向外部 BI/JDBC/ADBC（Arrow Database Connectivity，基于 Arrow 的数据库连接标准）客户端的 **SQL 前端接入服务**；而 `sail-execution` 中的 `TaskStreamFlightServer` 是集群内部 Worker 之间高速倒腾中间数据的 **Shuffle 传输通道**。
 
 ### 2. Storage 模式（无外部依赖的云原生兜底）
 
@@ -198,12 +198,12 @@ Flight 模式是 Sail 在内存充裕批处理场景下实现零落盘低延迟�
 
 ### 3. Celeborn 模式（超大规模生产首选）：纯 Rust 原生客户端
 
-对于中间 Shuffle 达到数百 GB 甚至数十 TB 的重型数仓作业，Arrow Flight 点对点全互联会产生 `M × N` 条并发逻辑流（例如 200 个 Map 分区 × 200 个 Reduce 分区 = 40,000 条 Shuffle 流），即便复用连接，内存缓冲与小包调度压力依然巨大。
+对于中间 Shuffle 达到数百 GB 甚至数十 TB 的重型数仓作业，Arrow Flight 点对点全互联会产生 `M × N` 条并发逻辑流（例如 200 个 Map [上游生产] 分区 × 200 个 Reduce 分区 = 40,000 条 Shuffle 流），即便复用连接，内存缓冲与小包调度压力依然巨大。
 
 Sail 在 `sail-celeborn` 中用 **100% 纯 Rust** 原生实现了 Apache Celeborn 通信协议（彻底无需 JVM 客户端）：
 - **主从协同架构**：`DriverActor` 内部挂载 `LifecycleManagerActor`，集中与 Celeborn Master（支持配置多个 `master_endpoints` 实现 Master HA）通信，负责申请 Shuffle Slot、维护应用心跳（默认 10 秒）以及处理分区切分协调；各 `WorkerActor` 上只挂载轻量的 `RemoteLifecycleManager`（通过 Driver gRPC 转发控制请求）和 `ShuffleClientActor`（直连 Celeborn Worker 进行高吞吐 `PushData` 和 `FetchChunk`）。
 - **默认 LZ4 压缩与分区自动切分**：Push 批次默认采用高吞吐 `lz4` 压缩（也可选 `zstd(level)`）。当单个 Shuffle 分区写入量超过 `partition_split_threshold`（默认 **1 GiB**）时，Celeborn Worker 会触发分区切分，避免单文件过大或磁盘热点；支持两种切分策略：
-  - `soft`（默认）：允许当前跨越阈值的批次先写入旧分区，下一批再切到新 Epoch，延迟更低；
+  - `soft`（默认）：允许当前跨越阈值的批次先写入旧分区，下一批再切到新 Epoch（分区切分后的逻辑代际编号），延迟更低；
   - `hard`：立刻拒绝当前批次并重试写入新 Epoch，严格控制单分片体积上限。
 
 ### 三套 Shuffle 后端选型决策表
@@ -212,7 +212,7 @@ Sail 在 `sail-celeborn` 中用 **100% 纯 Rust** 原生实现了 Apache Celebor
 | :--- | :--- | :--- | :--- |
 | 调度模式 | Pipelined 流水线为主 | Blocking 阻塞 | Blocking 阻塞 |
 | Shuffle 数据落点 | Worker 内存队列 | S3 / GCS / HDFS 文件 | 独立 Celeborn 集群 |
-| 延迟与吞吐 | 极致低延迟（零落盘） | 中等（受对象存储 RTT 限制） | 高吞吐、低尾延迟 |
+| 延迟与吞吐 | 极致低延迟（零落盘） | 中等（受对象存储 RTT [网络往返延迟] 限制） | 高吞吐、低尾延迟 |
 | 最佳 Shuffle 规模 | MB 级 ~ 数十 GB 级 | 数十 GB ~ 数百 GB（无 RSS 时） | 数百 GB ~ 数十 TB 级 |
 | 抗 Spot 节点抢占能力 | 弱（节点挂则重跑 Region） | 强（已完成 Stage 不丢） | 强（Worker 无状态；开启副本后极强） |
 | 额外运维成本 | 零 | 零（复用现有对象存储） | 需运维 Celeborn 集群 |

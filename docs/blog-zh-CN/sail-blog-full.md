@@ -20,22 +20,22 @@
 
 ## LakeSail（Sail）原理与架构设计：告别 JVM 与 JNI，纯 Rust 重写分布式 Spark 的终极路线
 
-> 本书是一部面向软件工程师、数据平台架构师与基础设施开发者的 **独立完整技术专著**（以 LakeSail `0.8.0` 架构为基准，基于 Rust 2024 Edition、Apache DataFusion `56.0.0`、Apache Arrow `60.2.0`、PyO3 `0.29.0`）。
+> 本书是一部面向软件工程师、数据平台架构师与基础设施开发者的 **独立完整技术专著**（以 LakeSail `0.8.0` 架构为基准，基于 Rust 2024 Edition、Apache DataFusion `56.0.0` [Rust 开源单机查询引擎]、Apache Arrow `60.2.0` [跨语言列式内存数据格式标准]、PyO3 `0.29.0` [Rust 与 Python 双向原生绑定库]）。
 >
-> **零门槛独立成书**：你不需要事先懂 Rust、Spark Connect gRPC 协议、解析器组合子、Actor 并发模型、Arrow Flight、Apache Celeborn 或 DataFusion 源码——只凭阅读本书（或导出的 Kindle EPUB），无需翻阅源代码仓库，即可系统掌握 LakeSail 从前端编译、分布式调度、三引擎 Shuffle、零拷贝 Python UDF、全算子化湖仓存储，到容错边界与生产部署调优的全部底层细节。
+> **零门槛独立成书**：你不需要事先懂 Rust、Spark Connect（Spark 客户端-服务端分离协议）与 gRPC（基于 HTTP/2 的高性能远程调用框架）、解析器组合子（用小函数拼接语法树的解析技术）、Actor 并发模型（靠异步消息而非共享内存协作的并发模型）、Arrow Flight（基于 Arrow 列式格式的高速网络传输协议）、Apache Celeborn（开源远程数据洗牌服务）或 DataFusion 源码——只凭阅读本书（或导出的 Kindle EPUB），无需翻阅源代码仓库，即可系统掌握 LakeSail 从前端编译、分布式调度、三引擎 Shuffle（分布式计算中按 Key 跨节点重新洗牌分发数据的阶段）、零拷贝 Python UDF（用户自定义函数）、全算子化湖仓存储，到容错边界与生产部署调优的全部底层细节。
 
 ---
 
 ## 这本书能帮你彻底搞懂什么？
 
-如果你在日常工作里写过 PySpark、维护过 Spark 集群，或者正在评估新一代云原生大数据引擎，这本书将用第一性原理、定量内存/延迟账本和内部结构拆解，正面回答以下核心问题：
+如果你在日常工作里写过 PySpark（Apache Spark 的 Python 接口）、维护过 Spark 集群，或者正在评估新一代云原生大数据引擎，这本书将用第一性原理、定量内存/延迟账本和内部结构拆解，正面回答以下核心问题：
 
-- **路线之争**：既然已有 Comet、Auron、Gluten 这类 JVM + JNI 混合加速器，为什么 LakeSail 坚持 100% 纯 Rust 重写？告别 JVM 和 JNI 后，TPC-H 100GB 提速 10 倍、内存降 64%、Shuffle 零落盘的物理账本究竟怎么算出来的？
-- **零修改兼容**：用户一行 PySpark 代码都不改，只改 `remote("sc://...")` 连接串，Sail 如何通过 `SparkConnectServer`、`ExecutorBuffer` 环形缓冲、`SessionManagerActor`、自研 `chumsky` 解析器、统一中间表示 `spec::Plan`、Spark `TypeCoercion` 和 30 余条物理优化规则（含自研 DP `JoinReorder`）精准对齐 Spark 语义？
-- **分布式调度与三引擎 Shuffle**：Apache DataFusion 本身只是单机引擎，Sail 如何用不到 700 行的有界邮箱 Actor 框架、`JobGraph` + `TaskRegion` 成组调度、运行时动态 `RangeShuffle`，以及 Arrow Flight / 对象存储 / 纯 Rust Celeborn 三套 Shuffle 后端，实现单机到 K8s 弹性集群的自由伸缩？
-- **终结 PySpark UDF 噩梦**：传统 PySpark 每 640 MB 数据因往返多次内核/用户态拷贝与编解码，会产生约 8 倍（超 5 GB）的跨进程序列化流量（详见第 03 篇），Sail 如何用进程内 PyO3 + Arrow C Data Interface 零拷贝、`PySparkUdfPayload` 跨版本反序列化与 `PyMapStream`（专用 OS 线程 + `py.detach` 释放 GIL）彻底破局？
-- **纯 Rust 湖仓与四层缓存**：全算子化分布式 Delta Lake（Deletion Vector / MOR / OCC）与 Apache Iceberg、七种内置 Catalog 实现、分布式 Vended Credentials 路由以及四层 `Moka` 缓存如何将 S3 元数据延迟压到亚秒级？
-- **理性选型与生产落地**：坦诚剖析 Sail 在运行时 AQE、数据倾斜、容错粒度与有状态流计算上的真实短板；给出三大生产拓扑、Driver/Worker 内存规划公式、25 个核对自源码的 `SAIL_*` 调优参数、五大排障剧本与 Top 10 架构面试级 FAQ。
+- **路线之争**：既然已有 Comet、Auron、Gluten 这类 JVM（Java 虚拟机）+ JNI（Java 本地接口，JVM 调用 C/C++/Rust 代码的桥梁）混合加速器，为什么 LakeSail 坚持 100% 纯 Rust 重写？告别 JVM 和 JNI 后，TPC-H（业界标准分析型 SQL 性能基准测试）100GB 提速 10 倍、内存降 64%、Shuffle 零落盘的物理账本究竟怎么算出来的？
+- **零修改兼容**：用户一行 PySpark 代码都不改，只改 `remote("sc://...")` 连接串，Sail 如何通过 `SparkConnectServer`、`ExecutorBuffer` 环形缓冲、`SessionManagerActor`、自研 `chumsky` 解析器、统一中间表示（IR）`spec::Plan`、Spark `TypeCoercion`（隐式类型转换）和 30 余条物理优化规则（含自研 DP [动态规划] `JoinReorder`）精准对齐 Spark 语义？
+- **分布式调度与三引擎 Shuffle**：Apache DataFusion 本身只是单机引擎，Sail 如何用不到 700 行的有界邮箱 Actor 框架、`JobGraph` + `TaskRegion` 成组调度、运行时动态 `RangeShuffle`，以及 Arrow Flight / 对象存储 / 纯 Rust Celeborn 三套 Shuffle 后端，实现单机到 K8s（Kubernetes 容器编排平台）弹性集群的自由伸缩？
+- **终结 PySpark UDF 噩梦**：传统 PySpark 每 640 MB 数据因往返多次内核/用户态拷贝与编解码，会产生约 8 倍（超 5 GB）的跨进程序列化流量（详见第 03 篇），Sail 如何用进程内 PyO3 + Arrow C Data Interface（跨语言零拷贝内存交换标准接口）、`PySparkUdfPayload` 跨版本反序列化与 `PyMapStream`（专用 OS [操作系统] 线程 + `py.detach` 释放 GIL [Python 全局解释器锁]）彻底破局？
+- **纯 Rust 湖仓与四层缓存**：全算子化分布式 Delta Lake（开源湖仓表格式，支持 Deletion Vector [标记删行而不重写文件的位图]、MOR [Merge-on-Read，读时合并]、OCC [乐观并发控制]）与 Apache Iceberg（另一主流开源湖仓表格式）、七种内置 Catalog（元数据目录服务）实现、分布式 Vended Credentials（由 Catalog 按表动态签发的短期云存储凭证）路由以及四层 `Moka`（Rust 高性能内存缓存库）缓存如何将 S3（云对象存储，如 Amazon S3）元数据延迟压到亚秒级？
+- **理性选型与生产落地**：坦诚剖析 Sail 在运行时 AQE（自适应查询执行）、数据倾斜、容错粒度与有状态流计算上的真实短板；给出三大生产拓扑、Driver（主控调度节点）/Worker（计算执行节点）内存规划公式、25 个核对自源码的 `SAIL_*` 调优参数、五大排障剧本与 Top 10 架构面试级 FAQ（常见问题解答）。
 
 ---
 
@@ -43,20 +43,20 @@
 
 | 章节 | 文件 | 核心主题 | 你将彻底掌握的核心内容 |
 | :--- | :--- | :--- | :--- |
-| 第 00 篇 | [00-why-lakesail.md](00-why-lakesail.md) | 为什么需要 LakeSail | JVM 内存税、JNI 回退悬崖、三大路线全景对比、40 个 Crate 分层、`RUN_PYTHON` 与 `mimalloc` 设计、TPC-H 定量账本 |
-| 第 01 篇 | [01-spark-connect-and-sql-planning.md](01-spark-connect-and-sql-planning.md) | Spark Connect 与统一编译前端 | `ExecutorBuffer` 断线重连、`SessionManagerActor`、`chumsky` Spark SQL 解析、`spec::Plan`、`NamedPlan` 重名列隔离、共享 CTE、DP `JoinReorder` 与 `WindowTopN` |
+| 第 00 篇 | [00-why-lakesail.md](00-why-lakesail.md) | 为什么需要 LakeSail | JVM 内存税、JNI 回退悬崖、三大路线全景对比、40 个 Crate（Rust 代码包）分层、`RUN_PYTHON` 与 `mimalloc`（高性能内存分配器）设计、TPC-H 定量账本 |
+| 第 01 篇 | [01-spark-connect-and-sql-planning.md](01-spark-connect-and-sql-planning.md) | Spark Connect 与统一编译前端 | `ExecutorBuffer` 断线重连、`SessionManagerActor`、`chumsky` Spark SQL 解析、`spec::Plan`、`NamedPlan` 重名列隔离、共享 CTE（公共表表达式，即 `WITH` 子句）、DP `JoinReorder` 与 `WindowTopN` |
 | 第 02 篇 | [02-actor-distributed-execution-and-shuffle.md](02-actor-distributed-execution-and-shuffle.md) | Actor 分布式调度与三引擎 Shuffle | 轻量 Actor 与三运行时隔离、`JobGraph` 切分、动态 `RangeShuffle`、`TaskRegion` 防死锁算法、K8s 弹性 Worker、Flight / Storage / 纯 Rust Celeborn 深度拆解 |
-| 第 03 篇 | [03-python-udf-and-zero-copy-arrow.md](03-python-udf-and-zero-copy-arrow.md) | 零拷贝进程内 Python UDF | 跨进程序列化带宽账、Arrow C Data Interface、`PySparkUdfPayload` 跨版本兼容、`PyMapStream` 与 `py.detach` 破解 Tokio/GIL 死锁、K8s 多 Pod 绕过 GIL 并发 |
-| 第 04 篇 | [04-lakehouse-catalogs-delta-iceberg-cache.md](04-lakehouse-catalogs-delta-iceberg-cache.md) | 统一 Lakehouse 生态与四层缓存 | 七种 Catalog 抽象、全算子化分布式 Delta Lake 与 Iceberg、分布式 Vended Credentials 前缀路由、四层 `Moka` 缓存防污染机制与一致边界 |
-| 第 05 篇 | [05-fault-tolerance-gaps-and-roadmap.md](05-fault-tolerance-gaps-and-roadmap.md) | 容错现状、短板与五大演进方向 | 客观拆解运行时 AQE、自动 Skew Join、Pipelined 故障半径、Driver HA、有状态流与极限 Spill 现状，给出五大高红利二次开发蓝图 |
-| 第 06 篇 | [06-production-tuning-pitfalls-and-faq.md](06-production-tuning-pitfalls-and-faq.md) | 生产部署、调优矩阵、排障与 FAQ | 三大拓扑与 Driver/Worker 内存预算公式、25 个 `SAIL_*` 核心调优参数、OTLP/`system.*` 观测、五大高频故障排障剧本与 Top 10 深度 FAQ |
+| 第 03 篇 | [03-python-udf-and-zero-copy-arrow.md](03-python-udf-and-zero-copy-arrow.md) | 零拷贝进程内 Python UDF | 跨进程序列化带宽账、Arrow C Data Interface、`PySparkUdfPayload` 跨版本兼容、`PyMapStream` 与 `py.detach` 破解 Tokio（Rust 异步运行时）/GIL 死锁、K8s 多 Pod（K8s 最小容器调度单元）绕过 GIL 并发 |
+| 第 04 篇 | [04-lakehouse-catalogs-delta-iceberg-cache.md](04-lakehouse-catalogs-delta-iceberg-cache.md) | 统一 Lakehouse（湖仓一体）生态与四层缓存 | 七种 Catalog 抽象、全算子化分布式 Delta Lake 与 Iceberg、分布式 Vended Credentials 前缀路由、四层 `Moka` 缓存防污染机制与一致边界 |
+| 第 05 篇 | [05-fault-tolerance-gaps-and-roadmap.md](05-fault-tolerance-gaps-and-roadmap.md) | 容错现状、短板与五大演进方向 | 客观拆解运行时 AQE、自动 Skew Join（数据倾斜连接）、Pipelined（流水线式边产边传）故障半径、Driver HA（高可用）、有状态流与极限 Spill（内存不足溢写磁盘）现状，给出五大高红利二次开发蓝图 |
+| 第 06 篇 | [06-production-tuning-pitfalls-and-faq.md](06-production-tuning-pitfalls-and-faq.md) | 生产部署、调优矩阵、排障与 FAQ | 三大拓扑与 Driver/Worker 内存预算公式、25 个 `SAIL_*` 核心调优参数、OTLP（OpenTelemetry 遥测协议）/`system.*` 观测、五大高频故障排障剧本与 Top 10 深度 FAQ |
 | 术语表 | [glossary.md](glossary.md) | 全书核心术语速查表 | 按 6 大架构分层整理的 32 个核心名词（中英文 + 通俗解释 + 工程示例 + 章节索引） |
 
 ---
 
 ## 全链路架构全景图（先建立直觉）
 
-贯穿全书的核心主线，是一条 PySpark / Spark SQL / BI 查询如何 **彻底绕开 JVM 与 JNI**，在纯 Rust 分布式集群中高速流转并安全读写多云湖仓的完整旅程：
+贯穿全书的核心主线，是一条 PySpark / Spark SQL / BI（商业智能报表）查询如何 **彻底绕开 JVM 与 JNI**，在纯 Rust 分布式集群中高速流转并安全读写多云湖仓的完整旅程：
 
 ```text
   PySpark / Spark SQL / BI 工具（用户代码零修改）
@@ -86,6 +86,8 @@
                        v  [第 05~06 篇] 容错边界、OTLP 观测与调优
 ```
 
+> **图注（首次出现术语速览）**：`Flight SQL` 是基于 Arrow Flight 的标准 SQL 查询协议；`Stage` 指相邻两次 Shuffle 之间的连续计算阶段；`RSS`（Remote Shuffle Service）即远程 Shuffle 服务；`UDTF`（User-Defined Table Function）是“一行转多行”的用户自定义表值函数；`GCS` 为 Google Cloud Storage（谷歌云对象存储）；`HF` 为 Hugging Face 数据集托管平台。
+
 翻开 [第 00 篇：为什么需要 LakeSail](00-why-lakesail.md)，开始你的纯 Rust 分布式 Spark 引擎架构之旅。
 
 
@@ -95,7 +97,7 @@
 
 ## 00 为什么需要 LakeSail：干掉 JVM 与 JNI，纯 Rust 重写分布式 Spark 的终极路线
 
-如果你在公司里维护过 Apache Spark 集群，大概率见过这样一幅令人头疼的画面：为了跑一段几十行 PySpark 代码，你得先拉起一个沉重的 JVM Driver、启动一堆各占十几 GB 堆内存的 JVM Executor，再为每个 Executor 挂载一堆 Python Worker 子进程；作业真正跑起来之后，相当一部分 CPU 时间花在垃圾回收（GC）和跨进程序列化上，还有大量云主机费用消耗在等待 JVM 冷启动和预留防 OOM 的冗余内存上。
+如果你在公司里维护过 Apache Spark 集群，大概率见过这样一幅令人头疼的画面：为了跑一段几十行 PySpark 代码，你得先拉起一个沉重的 JVM Driver、启动一堆各占十几 GB 堆内存的 JVM Executor（Spark 集群中实际执行计算任务的工作节点），再为每个 Executor 挂载一堆 Python Worker 子进程；作业真正跑起来之后，相当一部分 CPU 时间花在垃圾回收（GC）和跨进程序列化上，还有大量云主机费用消耗在等待 JVM 冷启动和预留防 OOM（Out of Memory，内存溢出）的冗余内存上。
 
 过去几年，大数据社区先后推出了 Apache DataFusion Comet、Auron、Apache Gluten 等原生加速器插件来给 Spark 续命。它们把热点算子从 JVM 挪到了 Rust 或 C++ 中，确实带来了显著提速。但 LakeSail（开源项目名 `sail`）提出了一个更彻底的架构问题：**既然底层计算已经换成 Rust 和 Apache Arrow 了，为什么还要把沉重的 JVM 外壳留在那里**？
 
@@ -109,17 +111,17 @@
 
 ### 1. 传统 Spark 为什么被死死锁在 JVM 上？
 
-Apache Spark 诞生于 2009 年，用 Scala 编写并运行在 JVM（Java 虚拟机）上。在经典的紧耦合架构中，即便你只写 Python（PySpark），你的脚本在本地启动时也必须先拉起一个完整的 JVM 进程，通过 **Py4J** 进程间网关把每一行 Python 方法调用（如 `df.filter(...)`）逐次翻译成 Java 对象的反射调用；然后由这个本地 JVM Driver 通过 Netty RPC 去调度远端成百上千个 JVM Executor。
+Apache Spark 诞生于 2009 年，用 Scala 编写并运行在 JVM（Java 虚拟机）上。在经典的紧耦合架构中，即便你只写 Python（PySpark），你的脚本在本地启动时也必须先拉起一个完整的 JVM 进程，通过 **Py4J**（Python 与 JVM 之间的进程通信网关）把每一行 Python 方法调用（如 `df.filter(...)`）逐次翻译成 Java 对象的反射调用；然后由这个本地 JVM Driver 通过 Netty RPC（基于 Java 网络库 Netty 的远程过程调用）去调度远端成百上千个 JVM Executor。
 
-这种设计带来了一个历史性的耦合：**客户端 API、查询规划器（Catalyst）、分布式调度器（DAGScheduler）、计算引擎（Tungsten）、生态插件（Hive/Iceberg/Delta JAR）全部绑定在同一个 JVM 运行时里**。只要你想复用 Spark 的编程接口，就绕不开 JVM 进程。
+这种设计带来了一个历史性的耦合：**客户端 API、查询规划器（Catalyst）、分布式调度器（DAGScheduler，有向无环图调度器）、计算引擎（Tungsten）、生态插件（Hive/Iceberg/Delta JAR [Java 归档代码包]）全部绑定在同一个 JVM 运行时里**。只要你想复用 Spark 的编程接口，就绕不开 JVM 进程。
 
 ### 2. Spark Connect 带来的架构拐点
 
-从 Apache Spark 3.4 开始，社区正式推出了 **Spark Connect** 客户端-服务端解耦架构。你可以把它类比成数据库世界里早已普及的 JDBC/PostgreSQL 协议：
+从 Apache Spark 3.4 开始，社区正式推出了 **Spark Connect** 客户端-服务端解耦架构。你可以把它类比成数据库世界里早已普及的 JDBC（Java 数据库连接标准协议）/PostgreSQL 协议：
 
 - **客户端极度轻量化**：PySpark 客户端不再需要在本地启动 JVM（Spark 3.4/3.5 使用 `pyspark[connect]` 连接模式即可跳过本地 JVM；Spark 4.0 起官方进一步推出纯 Python 的 `pyspark-client` 精简包）。
-- **意图声明化与延迟传输**：当你链式调用 `df.filter("amount > 100").groupBy("uid").count()` 时，客户端并没有立刻执行任何计算，只是在内存里把这些操作拼成一棵标准的 **Protobuf 逻辑计划树**（`Plan`），然后通过 **gRPC** 一次性发给远端服务器。
-- **结果列式流式回传**：远端服务器执行完毕后，把结果封装成 **Apache Arrow IPC** 列式字节流，通过 gRPC 流式发回给客户端。
+- **意图声明化与延迟传输**：当你链式调用 `df.filter("amount > 100").groupBy("uid").count()` 时，客户端并没有立刻执行任何计算，只是在内存里把这些操作拼成一棵标准的 **Protobuf**（Protocol Buffers，Google 开源的高效二进制序列化格式）逻辑计划树（`Plan`），然后通过 **gRPC** 一次性发给远端服务器。
+- **结果列式流式回传**：远端服务器执行完毕后，把结果封装成 **Apache Arrow IPC**（Inter-Process Communication，进程间通信列式字节流格式），通过 gRPC 流式发回给客户端。
 
 这一架构解耦撕开了一道历史性的口子：**既然客户端只认 Spark Connect 的 gRPC/Protobuf 协议和 Arrow 返回格式，那么服务端底层根本不需要是 JVM**！任何语言、任何执行内核，只要完整听懂 Spark Connect 协议并严格对齐 Spark SQL 语义，就能在用户业务代码几乎零修改的前提下，彻底接管 PySpark 与 Spark SQL 工作负载。
 
@@ -128,9 +130,9 @@ Apache Spark 诞生于 2009 年，用 Scala 编写并运行在 JVM（Java 虚拟
 为什么同样的 SQL，纯 Rust + Arrow 引擎往往比 JVM 引擎省内存得多、跑得快得多？这不是语言玄学，而是计算机体系结构层面的硬账本：
 
 1. **对象头与指针膨胀**：在 64 位 JVM 中，哪怕一个只有 4 字节的 `Integer` 对象，加上对象头（12~16 字节）和对齐填充，实际也要占 16~24 字节。虽然 Spark Tungsten 引入了紧凑二进制行格式 `UnsafeRow`（默认存于堆内 `byte[]`，开启 `spark.memory.offHeap.enabled=true` 时才置于堆外）缓解了行存储开销，但查询计划节点、元数据、字符串解析、聚合中间容器及大量生态插件仍运行在 JVM 堆上。
-2. **GC 安全垫（Headroom）与多层内存扣减**：以一台 64 GB 内存的云主机运行 Spark Executor 为例，按 Spark 默认配置扣除 `memoryOverhead`（默认 10% 且不低于 384 MB；在 K8s 上运行 PySpark 等非 JVM 负载时因子常调至 0.4）后，JVM 堆约 50~57 GB；堆内还要先扣除 300 MB 固定预留内存，再按 `spark.memory.fraction = 0.6` 切分，真正划给 Execution + Storage 计算池的通常只有 **30~35 GB**，其余留作用户对象与防 Full GC 的安全垫。
-3. **行式循环 vs SIMD 向量化**：传统 JVM 算子多采用火山模型（Volcano Model）或全阶段代码生成（Whole-Stage Codegen），本质仍是**逐行**处理，容易破坏 CPU L1/L2 缓存局部性。而 Apache Arrow 将同一列数据在物理内存中**连续紧密排列**（Columnar），Rust 编译器与 DataFusion 可以利用 CPU 的 **SIMD 指令**（例如 x86 的 AVX2/AVX-512 一条指令可同时处理 8 个或 16 个 32 位整数，ARM NEON 128-bit 可同时处理 4 个 32 位整数），大幅拉开吞吐量差距。
-4. **进程冷启动与 JIT 预热**：在相同容器调度与镜像拉取耗时（通常数秒到数十秒，JVM 与 Rust Pod 均需承担）之外，进程本身的启动差距十分显著：JVM Executor 拉起、加载数百 MB 胖 JAR 包并完成 JIT 热点编译预热往往需要数秒到数十秒；而静态编译的纯 Rust 进程启动仅需几十到几百毫秒，空闲基础内存仅数十 MB。
+2. **GC 安全垫（Headroom）与多层内存扣减**：以一台 64 GB 内存的云主机运行 Spark Executor 为例，按 Spark 默认配置扣除 `memoryOverhead`（默认 10% 且不低于 384 MB；在 K8s 上运行 PySpark 等非 JVM 负载时因子常调至 0.4）后，JVM 堆约 50~57 GB；堆内还要先扣除 300 MB 固定预留内存，再按 `spark.memory.fraction = 0.6` 切分，真正划给 Execution + Storage 计算池的通常只有 **30~35 GB**，其余留作用户对象与防 Full GC（触发全局计算停顿的完整垃圾回收）的安全垫。
+3. **行式循环 vs SIMD 向量化**：传统 JVM 算子多采用火山模型（Volcano Model，经典的逐行拉取迭代器模型）或全阶段代码生成（Whole-Stage Codegen），本质仍是**逐行**处理，容易破坏 CPU L1/L2 高速缓存局部性。而 Apache Arrow 将同一列数据在物理内存中**连续紧密排列**（Columnar），Rust 编译器与 DataFusion 可以利用 CPU 的 **SIMD 指令**（Single Instruction, Multiple Data，单指令多数据并行指令集；例如 x86 的 AVX2/AVX-512 一条指令可同时处理 8 个或 16 个 32 位整数，ARM NEON 128-bit 可同时处理 4 个 32 位整数），大幅拉开吞吐量差距。
+4. **进程冷启动与 JIT 预热**：在相同容器调度与镜像拉取耗时（通常数秒到数十秒，JVM 与 Rust Pod 均需承担）之外，进程本身的启动差距十分显著：JVM Executor 拉起、加载数百 MB 胖 JAR 包并完成 JIT（Just-In-Time，即时编译，运行时将热点字节码编成机器码）预热往往需要数秒到数十秒；而静态编译的纯 Rust 进程启动仅需几十到几百毫秒，空闲基础内存仅数十 MB。
 
 ### 4. JNI 跨语言桥接的隐藏成本
 
@@ -138,7 +140,7 @@ Apache Spark 诞生于 2009 年，用 Scala 编写并运行在 JVM（Java 虚拟
 
 但 JNI 并不是免费的午餐：
 - 每次跨越 Java 与 Native 边界都要保存/恢复调用帧并处理 GC 安全点（Safepoint）；
-- 即使借助 Arrow C Data Interface 避免了部分数据拷贝，系统里依然同时存在 **两套独立的内存管理器**（JVM Heap/TaskMemoryManager + Native jemalloc/mimalloc），两者彼此看不见对方的真实内存峰值，极易导致容器总内存超标被 Linux OOM Killer 强杀；
+- 即使借助 Arrow C Data Interface 避免了部分数据拷贝，系统里依然同时存在 **两套独立的内存管理器**（JVM Heap/TaskMemoryManager + Native jemalloc [C/C++ 常用高性能内存分配器]/mimalloc），两者彼此看不见对方的真实内存峰值，极易导致容器总内存超标被 Linux OOM Killer（内存耗尽时内核强杀高内存进程的机制）强杀；
 - 更致命的是 **回退悬崖**（Fallback Cliff）：一旦一条复杂查询里包含某个原生插件尚未支持的表达式、UDF 或数据源，数据就必须跨越 JNI 边界退回 JVM 执行，经历 **列式 → 行式 → 列式** 的反复格式转换，最终耗时甚至可能比不装插件的原生 Spark 还要慢。
 
 ---
@@ -159,14 +161,14 @@ Apache Spark 诞生于 2009 年，用 Scala 编写并运行在 JVM（Java 虚拟
 | 迁移成本 | 零 | 极低（加 JAR 包与 Spark 配置） | 极低（改一行 `remote("sc://...")`） |
 | 成熟度与生态 | 极高（AQE/流/Hive UDF 全覆盖） | 高（直接复用 Spark 调度与容错） | 快速演进（批处理与湖仓强，部分特性补齐中） |
 
-> 注：混合加速器中，Auron（前身为 Blaze）与 Comet 均基于 Rust DataFusion，Gluten 则支持 C++ Velox 与 ClickHouse 两种原生后端。
+> 注：混合加速器中，Auron（前身为 Blaze）与 Comet 均基于 Rust DataFusion，Gluten 则支持 C++ Velox（Meta 开源的向量化执行库）与 ClickHouse（开源高性能列式分析数据库）两种原生后端。
 
 ### 为什么还要区分 LakeSail 与 DuckDB / Polars？
 
 很多工程师会问：如果只是为了告别 JVM，为什么不直接用 DuckDB 或 Polars？
 
 核心区别在两个维度：**生态协议兼容性** 与 **分布式水平扩展能力**。
-- DuckDB 和 Polars 都是极其优秀的**单机**向量化引擎，但它们不理解 Spark Connect 协议，也不原生兼容数百个 Spark SQL 函数与语法特性及 PySpark DataFrame API。把公司存量几千个 PySpark ETL 脚本全部重写成 Polars 或 DuckDB SQL，迁移成本几乎不可接受。
+- DuckDB 和 Polars 都是极其优秀的**单机**向量化引擎，但它们不理解 Spark Connect 协议，也不原生兼容数百个 Spark SQL 函数与语法特性及 PySpark DataFrame API。把公司存量几千个 PySpark ETL（数据抽取、转换与加载）脚本全部重写成 Polars 或 DuckDB SQL，迁移成本几乎不可接受。
 - 更关键的是，当单表规模达到数 TB、中间 Shuffle 达到数百 GB 甚至数 TB 时，单机内存和磁盘都会撞墙。LakeSail 从第一天起就内置了 **单机多线程 → 本地伪集群 → Kubernetes 分布式弹性集群** 的无缝伸缩能力，并通过纯 Rust 原生实现了 Arrow Flight 与 Apache Celeborn 远程 Shuffle。
 
 ---
@@ -210,7 +212,7 @@ LakeSail（以 `0.8.0` 架构为基准，基于 Rust 2024 Edition、Apache DataF
 
 整个 LakeSail 代码库通过根目录 `Cargo.toml` 纳管了整整 **40 个职责单一的 Rust Crate**，绝不是一锅大杂烩，而是按照清晰的分层架构逐级解耦：
 
-- **入口与协议层**（4 个）：`sail-cli`（主二进制，内嵌 CPython 与 `mimalloc`）、`sail-spark-connect`（Spark Connect gRPC 服务端）、`sail-flight`（Arrow Flight SQL 服务端）、`sail-python`（面向 `pip install pysail` 的 Python 扩展包）。
+- **入口与协议层**（4 个）：`sail-cli`（主二进制，内嵌 CPython [官方 C 语言版 Python 解释器] 与 `mimalloc`）、`sail-spark-connect`（Spark Connect gRPC 服务端）、`sail-flight`（Arrow Flight SQL 服务端）、`sail-python`（面向 `pip install pysail` 的 Python 扩展包）。
 - **会话与编排层**（1 个）：`sail-session`（`SessionManagerActor`、`ServerSessionFactory`、`ExtensionQueryPlanner`）。
 - **SQL 与计划前端**（4 个）：`sail-sql-parser`、`sail-sql-macro`、`sail-sql-analyzer`、`sail-plan`。
 - **逻辑与物理内核**（5 个）：`sail-logical-plan`、`sail-logical-optimizer`、`sail-physical-plan`、`sail-physical-optimizer`、`sail-function`。
@@ -218,9 +220,9 @@ LakeSail（以 `0.8.0` 架构为基准，基于 Rust 2024 Edition、Apache DataF
 - **湖仓与数据源层**（3 个）：`sail-data-source`、`sail-delta-lake`、`sail-iceberg`。
 - **多 Catalog 层**（8 个）：`sail-catalog` 统一抽象，外加 `memory`、`system`、`glue`、`hms`、`iceberg`、`unity`、`onelake` 七大实现。
 - **存储、缓存与 UDF**（3 个）：`sail-object-store`、`sail-cache`、`sail-python-udf`。
-- **公共与基础设施**（10 个）：`sail-common`（轻量 Actor 框架、`spec` IR、`AppConfig`）、`sail-common-datafusion`、`sail-common-spark`、`sail-common-hms`、`sail-telemetry`（OpenTelemetry + `fastrace`）、`sail-system-store`（内存与 `fjall` 磁盘后端）、`sail-thrift`、`sail-mimalloc`、`sail-build-scripts`、`sail-gold-test`。
+- **公共与基础设施**（10 个）：`sail-common`（轻量 Actor 框架、`spec` IR、`AppConfig`）、`sail-common-datafusion`、`sail-common-spark`、`sail-common-hms`、`sail-telemetry`（OpenTelemetry [开源云原生可观测性标准] + `fastrace`）、`sail-system-store`（内存与 `fjall` [Rust 嵌入式键值存储引擎] 磁盘后端）、`sail-thrift`、`sail-mimalloc`、`sail-build-scripts`、`sail-gold-test`。
 
-在工程纪律上，LakeSail 在根目录 `[workspace.lints.clippy]` 将 `unwrap_used`、`expect_used`、`panic`、`dbg_macro`、`todo` 全部设为 `deny`。这虽不能杜绝数组越界或第三方依赖（如 DataFusion / PyO3）内部的潜在 panic，但大幅减少了业务代码中的意外崩溃；同时 Tokio 运行时会捕获异步任务内的 panic（返回 `JoinError`）并转为 Spark 错误上报，避免单条异常查询轻易拖垮服务。
+在工程纪律上，LakeSail 在根目录 `[workspace.lints.clippy]`（Clippy 为 Rust 官方静态检查工具）将 `unwrap_used`、`expect_used`、`panic`（Rust 运行时不可恢复的线程崩溃）、`dbg_macro`、`todo` 全部设为 `deny`。这虽不能杜绝数组越界或第三方依赖（如 DataFusion / PyO3）内部的潜在 panic，但大幅减少了业务代码中的意外崩溃；同时 Tokio 运行时会捕获异步任务内的 panic（返回 `JoinError`）并转为 Spark 错误上报，避免单条异常查询轻易拖垮服务。
 
 ### 2. 三个决定命运的架构权衡
 
@@ -229,9 +231,9 @@ LakeSail 在立项之初做出了三个极富魄力的工程取舍：
 1. **为什么押注 Spark Connect，而不是做 Spark 插件？**
    做插件可以立刻白嫖 Spark 十五年打磨的调度器、AQE 和血缘容错，但也永远被锁死在 JVM 的启动延迟、双内存池和 JNI 回退悬崖里。押注 Spark Connect 意味着必须亲手重写 SQL 解析器、优化器、调度器、Shuffle、Catalog 和数百个 Spark 函数，前期爬坡极陡；但一旦越过门槛，就彻底摆脱了 JVM 历史包袱，换来了 **单机秒启、内存减半、云原生 K8s 秒级弹性** 的代际红利。
 2. **为什么站在 Apache DataFusion 的肩膀上，而不是从零造执行算子？**
-   现代向量化查询引擎最耗费人力的部分，是 Parquet 编解码、SIMD 表达式求值、HashJoin/HashAggregate/Sort 算子以及完善的 Arrow 内存格式生态。Apache DataFusion 是 Rust 生态最成熟的模块化查询引擎内核，且天然提供 `AnalyzerRule`、`OptimizerRule`、`PhysicalOptimizerRule`、`ExtensionPlanner`、`ObjectStoreRegistry` 等全套扩展点。Sail 将 80% 的研发精力聚焦在 **Spark 语义对齐、分布式 Actor 调度、湖仓全算子化引擎、进程内零拷贝 Python UDF** 这些高壁垒差异化能力上，实现了极高的研发杠杆。
+   现代向量化查询引擎最耗费人力的部分，是 Parquet（大数据主流列式磁盘文件格式）编解码、SIMD 表达式求值、HashJoin/HashAggregate/Sort 算子以及完善的 Arrow 内存格式生态。Apache DataFusion 是 Rust 生态最成熟的模块化查询引擎内核，且天然提供 `AnalyzerRule`、`OptimizerRule`、`PhysicalOptimizerRule`、`ExtensionPlanner`、`ObjectStoreRegistry` 等全套扩展点。Sail 将 80% 的研发精力聚焦在 **Spark 语义对齐、分布式 Actor 调度、湖仓全算子化引擎、进程内零拷贝 Python UDF** 这些高壁垒差异化能力上，实现了极高的研发杠杆。
 3. **为什么坚持同一套 Rust 代码覆盖单机到集群？**
-   无论是数据科学家在笔记本上通过 `pip install pysail`（`sail-python` 编译的 Python 扩展模块 `cdylib`）跑 `local` 模式，还是平台团队在 Kubernetes 上用独立 `sail` CLI 二进制部署成百上千个 Pod 跑 `kubernetes-cluster` 模式，底层复用的都是**完全相同的 Rust Crate 与执行语义**。甚至 `local-cluster` 模式还能在单进程内用多线程模拟完整的 Driver-Worker RPC 集群，让本地调试分布式 Bug 像调试单元测试一样简单。
+   无论是数据科学家在笔记本上通过 `pip install pysail`（`sail-python` 编译的 Python 扩展模块 `cdylib` [供外部语言加载的动态链接库]）跑 `local` 模式，还是平台团队在 Kubernetes 上用独立 `sail` CLI（命令行工具）二进制部署成百上千个 Pod 跑 `kubernetes-cluster` 模式，底层复用的都是**完全相同的 Rust Crate 与执行语义**。甚至 `local-cluster` 模式还能在单进程内用多线程模拟完整的 Driver-Worker RPC 集群，让本地调试分布式 Bug 像调试单元测试一样简单。
 
 ### 3. 一个极巧的工程细节：独立二进制内嵌 Python 后的 `RUN_PYTHON` 戏法
 
@@ -242,7 +244,7 @@ Sail 在 `sail-cli` 入口用了一个四两拨千斤的设计：
 2. 如果未设置（或不为 `true`，即首次正常启动），先将当前进程环境变量 `RUN_PYTHON` 设为 `true`，再初始化内嵌的 CPython 解释器，然后进入正常的 `sail spark server` / `flight server` / `worker` 路由；
 3. 此后，任何由内嵌 Python 代码通过 `sys.executable` 派生出来的子进程，都会自动继承 `RUN_PYTHON=true`；子进程再次进入 `sail` 入口时，就会直接调用 `Py_Main()`，无缝伪装成一台标准的 Python 解释器。
 
-同时，进程入口直接声明 `#[global_allocator] static GLOBAL: sail_mimalloc::MiMalloc`，用微软的 **mimalloc v3** 替换掉系统默认的 glibc `malloc`。在高频多线程并发分配/释放 Arrow `RecordBatch` 缓冲区的场景下，mimalloc 极低的锁竞争与优秀的跨线程释放性能，避免了 glibc 常见的内存碎片膨胀（RSS 居高不下不归还操作系统）问题。
+同时，进程入口直接声明 `#[global_allocator] static GLOBAL: sail_mimalloc::MiMalloc`，用微软的 **mimalloc v3** 替换掉系统默认的 glibc（Linux 标准 C 运行库）`malloc`。在高频多线程并发分配/释放 Arrow `RecordBatch` 缓冲区的场景下，mimalloc 极低的锁竞争与优秀的跨线程释放性能，避免了 glibc 常见的内存碎片膨胀（操作系统常驻内存 RSS [Resident Set Size] 居高不下不归还操作系统）问题。
 
 ---
 
@@ -267,7 +269,7 @@ Sail 在 `sail-cli` 入口用了一个四两拨千斤的设计：
 2. **内存充裕带来零落盘**：单机模式下内存直通多线程、集群模式下默认走 **Pipelined + Arrow Flight** 内存流，免去了传统 Spark 的阻塞式本地 Shuffle 写盘与序列化。
 3. **SIMD 向量化与低延迟规划**：DataFusion 向量化算子打满 CPU 吞吐，且纯 Rust 查询编译仅需毫秒级，消除了短查询的规划与调度尾延迟。
 
-实际生产中的收益幅度高度依赖工作负载特征（I/O 密集型扫描收益较小，CPU/Shuffle/Python UDF 密集型收益最大），建议在正式迁移前结合自身业务 SQL 做对照压测。
+实际生产中的收益幅度高度依赖工作负载特征（I/O [磁盘或网络读写] 密集型扫描收益较小，CPU/Shuffle/Python UDF 密集型收益最大），建议在正式迁移前结合自身业务 SQL 做对照压测。
 
 ### 2. 理性评估适用边界
 
@@ -279,9 +281,9 @@ Sail 在 `sail-cli` 入口用了一个四两拨千斤的设计：
   - 部署在 **Kubernetes** 上、希望通过秒级弹性扩缩和低内存密度大幅削减云账单的现代化数据平台；
   - 希望用同一份代码覆盖本地笔记本开发（`pysail`）与线上集群生产的团队。
 - **当前暂不适合直接整库替换的场景**：
-  - 重度依赖存量 **Scala/Java 自定义 UDF**、老旧 **RDD 算子** 或私有 **Hive SerDe / InputFormat JAR** 的历史作业（因为没有 JVM，无法直接加载 JAR 插件）；
+  - 重度依赖存量 **Scala/Java 自定义 UDF**、老旧 **RDD（弹性分布式数据集）算子** 或私有 **Hive SerDe（自定义序列化/反序列化插件）/ InputFormat JAR** 的历史作业（因为没有 JVM，无法直接加载 JAR 插件）；
   - 极度依赖成熟 **运行时 AQE 自动倾斜拆分** 的超大规模复杂 ETL（Sail 目前偏静态统计优化，运行时 AQE 仍在演进中，详见第 05 篇）；
-  - 依赖复杂 **有状态 Structured Streaming**（如长周期事件时间 Watermark、RocksDB 巨型状态聚合与精确一次检查点恢复）的核心实时链路。
+  - 依赖复杂 **有状态 Structured Streaming（Spark 结构化流计算引擎）**（如长周期事件时间 Watermark [容忍乱序迟到数据的水位线]、RocksDB [嵌入式键值存储] 巨型状态聚合与精确一次检查点恢复）的核心实时链路。
 
 ---
 
@@ -312,22 +314,22 @@ Sail 在 `sail-cli` 入口用了一个四两拨千斤的设计：
 ### 1. 逻辑计划（LogicalPlan）与物理计划（ExecutionPlan）
 
 执行一条查询很像给施工队下达建筑任务：
-- **逻辑计划** 表达的是 **目标是什么**（What）：例如“扫描订单表和用户表，过滤掉金额小于 100 的订单，按 `user_id` 关联，最后按地区分组求和”。它只关心关系代数的等价语义，不关心底层用 Hash Join 还是 Sort-Merge Join，也不关心数据怎么分片。
-- **物理计划** 表达的是 **具体怎么干**（How）：例如“用 Parquet Page Index 只读需要的列并裁剪行组 → 小表走广播收集 → 大表走 HashJoin 探查 → 本地部分聚合（Partial HashAggregate）→ 按地区哈希重分区 → 全局最终聚合（Final HashAggregate）”。
+- **逻辑计划** 表达的是 **目标是什么**（What）：例如“扫描订单表和用户表，过滤掉金额小于 100 的订单，按 `user_id` 关联，最后按地区分组求和”。它只关心关系代数的等价语义，不关心底层用 Hash Join（哈希连接，把小表建成内存哈希表供大表探查）还是 Sort-Merge Join（排序归并连接，两表先按连接键排序再双指针归并），也不关心数据怎么分片。
+- **物理计划** 表达的是 **具体怎么干**（How）：例如“用 Parquet Page Index（Parquet 文件内的页级最小/最大值索引）只读需要的列并裁剪行组 → 小表走广播收集 → 大表走 HashJoin 探查 → 本地部分聚合（Partial HashAggregate）→ 按地区哈希重分区 → 全局最终聚合（Final HashAggregate）”。
 
 查询优化器分为两段：**逻辑优化器** 做与物理实现无关的等价代数改写（如谓词下推、子查询去关联、隐式类型对齐）；**物理优化器** 则结合表统计信息、分区分布、排序属性和代价模型，决定具体的执行算子与数据重分布策略。
 
 ### 2. 解析器组合子（Parser Combinators） vs ANTLR
 
-传统数据库和 Spark 官方普遍使用 **ANTLR** 这类语法生成器：先写一份 `.g4` 文本语法文件，再用外部工具生成数万行庞大的 Java 解析器代码。它的缺点是生成代码晦涩难懂、与宿主语言类型系统割裂，且很难在 Rust 工程里优雅维护。
+传统数据库和 Spark 官方普遍使用 **ANTLR**（Another Tool for Language Recognition，经典语法解析器代码生成器）：先写一份 `.g4` 文本语法文件，再用外部工具生成数万行庞大的 Java 解析器代码。它的缺点是生成代码晦涩难懂、与宿主语言类型系统割裂，且很难在 Rust 工程里优雅维护。
 
 **解析器组合子**（Parser Combinators，如 Rust 的 `chumsky`）采用完全不同的思路：每个微小语法规则（比如“识别一个关键字”、“识别一个括号表达式”）都是一个普通且强类型的 Rust 函数；复杂语法规则通过 `.then()`、`.or()`、`.repeated()` 等高阶函数像搭乐高一样直接组合出来。配合 **Pratt Parsing**（运算符优先级解析算法），它可以极其自然地处理乘除高于加减、左结合与右结合等复杂表达式优先级，并且全程享受 Rust 编译期类型检查。
 
 ### 3. 为什么标准 SQL 引擎直接跑 Spark SQL 会处处报错？
 
 Apache DataFusion 自带了基于 `sqlparser-rs` 的解析器和标准 PostgreSQL 风格的类型系统，但如果直接把线上 Spark SQL 喂给它，十条里往往有八条会报错或算错，原因在于 Spark 十余年积累的深厚方言鸿沟：
-- **词法与语法差异**：反引号标识符、前缀原始字符串 `r'...'` 与十六进制字面量 `X'...'`、嵌套多行注释 `/* 外层 /* 内层 */ 结束 */`、`LATERAL VIEW EXPLODE`、`DISTRIBUTE BY`、`CLUSTER BY`、`PIVOT / UNPIVOT`、优化提示 `/*+ BROADCAST(t) */`，以及 Delta/Iceberg 专属 DDL/DML。
-- **隐式类型转换（Type Coercion）与 ANSI 模式差异**：在传统非 ANSI 模式（`spark.sql.ansi.enabled = false`）下，字符串 `"123"` 与数值比较/运算会自动隐式转换，非法字符串转数字或浮点数除以 `0` 返回 `NULL` 而非抛错；而从 Spark 4.0 起默认开启 ANSI 模式（`spark.sql.ansi.enabled = true`），除以 `0` 会抛出 `DIVIDE_BY_ZERO`，非法字符串转换也会直接报错。Sail 通过会话级 `spark.sql.ansi.enabled` 控制双模式分支，并严格对齐 Spark 中 `NaN`、`-0.0` 与 `+0.0` 的排序与哈希等价规则（`NaN = NaN` 为真且排在所有数值之后，`-0.0` 与 `+0.0` 哈希等价）。
+- **词法与语法差异**：反引号标识符、前缀原始字符串 `r'...'` 与十六进制字面量 `X'...'`、嵌套多行注释 `/* 外层 /* 内层 */ 结束 */`、`LATERAL VIEW EXPLODE`、`DISTRIBUTE BY`、`CLUSTER BY`、`PIVOT / UNPIVOT`、优化提示 `/*+ BROADCAST(t) */`，以及 Delta/Iceberg 专属 DDL（数据定义语言，如建表/删表）/DML（数据操作语言，如插删改合并）。
+- **隐式类型转换（Type Coercion）与 ANSI 模式差异**：在传统非 ANSI（美国国家标准学会，SQL 中指严格遵循标准报错语义的模式）模式（`spark.sql.ansi.enabled = false`）下，字符串 `"123"` 与数值比较/运算会自动隐式转换，非法字符串转数字或浮点数除以 `0` 返回 `NULL` 而非抛错；而从 Spark 4.0 起默认开启 ANSI 模式（`spark.sql.ansi.enabled = true`），除以 `0` 会抛出 `DIVIDE_BY_ZERO`，非法字符串转换也会直接报错。Sail 通过会话级 `spark.sql.ansi.enabled` 控制双模式分支，并严格对齐 Spark 中 `NaN`（Not a Number，浮点数“非数值”标记）、`-0.0` 与 `+0.0` 的排序与哈希等价规则（`NaN = NaN` 为真且排在所有数值之后，`-0.0` 与 `+0.0` 哈希等价）。
 - **大小写策略、重名列与规范化列名**：Spark 默认按大小写不敏感解析列名（`spark.sql.caseSensitive = false`），但输出时保留原始大小写；同时允许 `SELECT a, a FROM t` 输出同名列，并对未命名表达式（如 `SELECT a+1`）按 Spark 规范化打印规则生成输出列名 `(a + 1)`。
 
 ### 4. Spark Connect gRPC 与断线重连语义
@@ -340,9 +342,9 @@ Apache DataFusion 自带了基于 `sqlparser-rs` 的解析器和标准 PostgreSQ
 
 ### 1. `SparkConnectServer` 与可重连环形缓冲 `ExecutorBuffer`
 
-当 PySpark 客户端执行 `df.collect()` 时，gRPC 请求抵达 `sail-spark-connect` 中的 `SparkConnectServer`（基于 `tonic` 实现，默认开启 Gzip/Zstd 压缩）。其核心 RPC 分发如下：
+当 PySpark 客户端执行 `df.collect()` 时，gRPC 请求抵达 `sail-spark-connect` 中的 `SparkConnectServer`（基于 Rust 异步 gRPC 框架 `tonic` 实现，默认开启 Gzip/Zstd [高效开源压缩算法] 压缩）。其核心 RPC 分发如下：
 
-- **`execute_plan`**：先通过 `resolve_session` 校验 36 字符 UUID 格式的 `session_id` 和 `client_observed_server_side_session_id`，向会话管理器获取对应 `SessionContext`。然后按 `Plan.op_type` 分流：
+- **`execute_plan`**：先通过 `resolve_session` 校验 36 字符 UUID（通用唯一识别码）格式的 `session_id` 和 `client_observed_server_side_session_id`，向会话管理器获取对应 `SessionContext`。然后按 `Plan.op_type` 分流：
   - `OpType::Root(relation)`：执行关系查询，把结果分批转为 Arrow IPC 格式的 `ArrowBatch` 流式发回。
   - `OpType::Command(cmd)`：执行命令，涵盖 `SqlCommand`、`WriteOperation` / `WriteOperationV2`、`CreateDataframeView`、`RegisterFunction`、`MergeIntoTableCommand`、`CheckpointCommand` 以及流查询控制命令。
   - **控制面隔离优化**：`is_control_command` 会识别流式控制命令（如查询状态、停止流作业），将其直接调度到 **主运行时**（`primary` Tokio Runtime）执行，确保即便计算线程池（`compute` Runtime）被重查询打满，控制指令依然毫秒级响应。
@@ -366,15 +368,17 @@ Apache DataFusion 自带了基于 `sqlparser-rs` 的解析器和标准 PostgreSQ
            mpsc::channel -> ExecutePlanResponseStream -> gRPC
 ```
 
-这个容量为 **128** 个批次的 `ExecutorBuffer` 非常克制：既足以覆盖常见网络闪断期间的在途批次重放，又通过有界队列自然施加了背压——如果客户端消费太慢且不发 `ReleaseUntil`，上游执行任务会暂停等待，防止服务端内存无限膨胀（按默认 8192 行/批估算，窄表约占数十 MB，宽表则可能达数百 MB，因此客户端应及时消费或释放）。同时默认每 **15 秒**（`spark.execution_heartbeat_interval_secs`）发送一次空响应心跳，防止云上负载均衡器（ALB/NLB/Ingress）因长时间空闲掐断 gRPC 长连接。
+> **图注（首次出现术语速览）**：`Utf8View` 是 Arrow 的视图字符串列类型（通过短串内联减少拷贝）；`VecDeque` 为 Rust 标准库双端队列；`mpsc`（Multi-Producer Single-Consumer）指多生产者单消费者异步通道。
 
-当执行发生错误时，Sail 会将内部错误转换为标准 gRPC 状态码与错误详情元数据，客户端通过 Spark Connect 的 `FetchErrorDetails` RPC 还原为 PySpark 原生的 `AnalysisException` 或 `SparkRuntimeException`。此外需注意：**Spark Connect 客户端传来的 `user_id` 本身不带内置身份认证**，多租户生产环境需在外层网关或配合 `cluster.enable_tls` / 鉴权代理做好访问控制；会话隔离覆盖临时视图、会话配置与独立 Driver，但同进程内多个会话仍共享进程级内存与 CPU 池。
+这个容量为 **128** 个批次的 `ExecutorBuffer` 非常克制：既足以覆盖常见网络闪断期间的在途批次重放，又通过有界队列自然施加了背压（下游消费变慢时反向限流上游，防止内存撑爆）——如果客户端消费太慢且不发 `ReleaseUntil`，上游执行任务会暂停等待，防止服务端内存无限膨胀（按默认 8192 行/批估算，窄表约占数十 MB，宽表则可能达数百 MB，因此客户端应及时消费或释放）。同时默认每 **15 秒**（`spark.execution_heartbeat_interval_secs`）发送一次空响应心跳，防止云上负载均衡器（ALB/NLB [应用/网络层负载均衡] / Ingress [K8s 入口网关]）因长时间空闲掐断 gRPC 长连接。
+
+当执行发生错误时，Sail 会将内部错误转换为标准 gRPC 状态码与错误详情元数据，客户端通过 Spark Connect 的 `FetchErrorDetails` RPC 还原为 PySpark 原生的 `AnalysisException` 或 `SparkRuntimeException`。此外需注意：**Spark Connect 客户端传来的 `user_id` 本身不带内置身份认证**，多租户生产环境需在外层网关或配合 `cluster.enable_tls`（TLS 为传输层安全加密协议）/ 鉴权代理做好访问控制；会话隔离覆盖临时视图、会话配置与独立 Driver，但同进程内多个会话仍共享进程级内存与 CPU 池。
 
 > **客户端版本与 API 兼容边界**：Sail 兼容 PySpark 3.5 及 4.x（含 4.0/4.1+）的 Spark Connect 协议；但受 Spark Connect 协议本身设计限制，依赖本地 JVM 共享内存的旧式 API（如 `df.rdd`、`sparkContext`、`_jvm`）在设计上不支持，所谓“零修改迁移”适用于标准 DataFrame 与 Spark SQL 作业。
 
 ### 2. `SessionManagerActor`：用 Actor 取代全局大锁
 
-如果服务端同时服务几百个 Notebook 或 BI 并发会话，用一把全局 `RwLock<HashMap>` 来管理会话创建、空闲过期、故障清理和优雅停机，极易在异步环境下写出死锁或竞态 Bug。
+如果服务端同时服务几百个 Notebook 或 BI 并发会话，用一把全局 `RwLock<HashMap>`（读写锁，允许多读但写独占）来管理会话创建、空闲过期、故障清理和优雅停机，极易在异步环境下写出死锁或竞态 Bug。
 
 Sail 在 `sail-session` 中将所有会话状态收口到了 **`SessionManagerActor`**。它通过异步邮箱串行处理 7 类核心消息（`SessionManagerMessage`），构成了无全局共享锁的生命周期状态机：
 
@@ -392,10 +396,10 @@ Sail 在 `sail-session` 中将所有会话状态收口到了 **`SessionManagerAc
 
 拿到会话请求后，Sail 并不是简单调一句 `SessionContext::new()`，而是通过 **`ServerSessionFactory`** 对 DataFusion 做了“换芯级”定制：
 
-1. **清空默认配置**：关闭 DataFusion 自带的默认 Catalog、Schema 和 `information_schema`，且不注册默认函数集——唯一例外是手动补注了一个 `first_value_udaf()`，因为 DataFusion 内部的 `replace_distinct_aggregate` 优化规则隐式依赖该函数存在。
+1. **清空默认配置**：关闭 DataFusion 自带的默认 Catalog、Schema（表结构模式）和 `information_schema`，且不注册默认函数集——唯一例外是手动补注了一个 `first_value_udaf()`（UDAF 即用户自定义聚合函数），因为 DataFusion 内部的 `replace_distinct_aggregate` 优化规则隐式依赖该函数存在。
 2. **通过 `SessionConfig::with_extension` 挂载 10 余项 Sail 扩展**：包括 `DataSourceRegistry`、`CatalogManager`、`JobService`（屏蔽本地与集群执行差异）、`ActivityTracker`、`RemoteCheckpointRegistry`、`SharedCteConfig`、`ShuffleWriteConfig`、`ParquetWriteConfig`、`SystemTableService`、`DeltaTableCache`、`VendedObjectStores` 以及四类对象存储缓存。
 3. **接管四条核心编译管线**：完整替换为 Sail 的 `default_analyzer_rules()`、`default_optimizer_rules()`、`get_physical_optimizers()`、`sail_statistics_registry()` 以及 `ExtensionQueryPlanner`。
-4. **协议钩子 `ServerSessionMutator`**：通过 Trait 回调，Spark Connect 侧注入 `SparkSession` 扩展（保存 `spark.*` 配置、Executor 表与流查询表），Arrow Flight SQL 侧注入 `FlightSession`。两套协议由此共享了绝大部分后端编译与执行代码路径。
+4. **协议钩子 `ServerSessionMutator`**：通过 Trait（Rust 的接口特征抽象）回调，Spark Connect 侧注入 `SparkSession` 扩展（保存 `spark.*` 配置、Executor 表与流查询表），Arrow Flight SQL 侧注入 `FlightSession`。两套协议由此共享了绝大部分后端编译与执行代码路径。
 
 ---
 
@@ -438,12 +442,14 @@ Sail 的前端架构用一道漂亮的“漏斗”将三条入口彻底统一：
               [ rename_physical_plan ] -> 最终 ExecutionPlan
 ```
 
+> **图注（首次出现术语速览）**：`AST`（Abstract Syntax Tree）即抽象语法树，是 SQL 文本解析后的结构化树；`Lambda` 指高阶函数中的匿名内联表达式（如 `x -> x + 1`）。
+
 ### 1. 自研 `sail-sql-parser` 的四个精妙工程技巧
 
 为了彻底攻克 Spark SQL 方言，Sail 基于 `chumsky` 和过程宏 `sail-sql-macro` 打造了无损语法树体系，其中四个设计细节极具参考价值：
 
-1. **Unicode 标识符与嵌套多行注释**：词法分析器在 `lexer.rs` 中原生允许 Unicode 字母数字与下划线标识符，并通过 `phf` 编译期完美哈希表瞬间完成关键字查表；针对 Spark 允许的嵌套多行注释 `/* 外层 /* 内层 */ 结束 */`，直接利用 `chumsky::prelude::recursive` 递归匹配，同时完整保留每个 Token 的原始源码切片与 `TokenSpan` 位置信息，报错时能精准指向出错行和列。
-2. **用弱引用打破递归解析器的内存泄漏环**：在 SQL 文法中，`Query`（查询）、`Expr`（表达式，可含标量子查询）与 `TableWithJoins`（表连接，可含派生表子查询）三者互相递归引用。如果天真地用 `Rc` / `Arc` 互指，解析器在 Drop 时会产生引用计数循环泄漏。Sail 特意指定根节点作为唯一强所有权持有者，利用 `chumsky::recursive::recursive` 返回的弱引用连接子规则，确保解析器销毁时零内存泄漏。
+1. **Unicode 标识符与嵌套多行注释**：词法分析器在 `lexer.rs` 中原生允许 Unicode 字母数字与下划线标识符，并通过 `phf`（编译期生成的无冲突完美哈希表）瞬间完成关键字查表；针对 Spark 允许的嵌套多行注释 `/* 外层 /* 内层 */ 结束 */`，直接利用 `chumsky::prelude::recursive` 递归匹配，同时完整保留每个 Token（词法单元）的原始源码切片与 `TokenSpan` 位置信息，报错时能精准指向出错行和列。
+2. **用弱引用打破递归解析器的内存泄漏环**：在 SQL 文法中，`Query`（查询）、`Expr`（表达式，可含标量子查询）与 `TableWithJoins`（表连接，可含派生表子查询）三者互相递归引用。如果天真地用 `Rc` / `Arc`（Rust 的单线程/多线程引用计数智能指针）互指，解析器在 Drop 时会产生引用计数循环泄漏。Sail 特意指定根节点作为唯一强所有权持有者，利用 `chumsky::recursive::recursive` 返回的弱引用连接子规则，确保解析器销毁时零内存泄漏。
 3. **过程宏派生 `TreeParser` 与 `TreeText`**：借助 `sail-sql-macro`，AST 结构体只需标上 `#[derive(TreeParser)]`，即可自动生成组合子解析代码和无损还原原始 SQL 文本的 `TreeText` 实现。无损还原能力对 `CREATE VIEW` 保存原始视图定义 SQL 至关重要；而针对 `SELECT a + 1` 的默认列命名，Sail 则另行遵循 Spark 规范化表达式打印格式（输出 `(a + 1)`）。
 4. **专治 Spark 复杂字面量**：在 `sail-sql-analyzer` 中，专门拆分出 `literal/interval.rs`（处理诸如 `INTERVAL '1-2' YEAR TO MONTH`、`INTERVAL 3 DAYS 4 HOURS` 等繁复区间语法）和 `literal/datetime.rs`，再与 `statement.rs`、`query.rs`、`expression.rs`、`data_type.rs` 一起将 AST 翻译为 `spec::Plan`。
 
@@ -463,7 +469,7 @@ Sail 的前端架构用一道漂亮的“漏斗”将三条入口彻底统一：
 
 DataFusion 的 `DFSchema` 强制要求同一层投影中的列名必须唯一，否则直接报 Schema 错误。但 Spark 允许 `SELECT a, a FROM t`，也允许保留原始大小写。
 
-Sail 在 `PlanResolverState` 中采用了类似数据库内部 **Field ID** 的两阶段策略：
+Sail 在 `PlanResolverState` 中采用了类似数据库内部 **Field ID**（列字段内部唯一编号）的两阶段策略：
 1. **内部唯一命名与大小写解析**：在翻译为 `LogicalPlan` 的全过程中，Sail 按当前会话的 `spark.sql.caseSensitive`（默认 `false` 不敏感）完成列绑定，同时为每一个输出列分配全局唯一的内部隐藏标识符（Field ID 风格），彻底消除 DataFusion 对重名列和大小写折叠的报错风险；用户期望看到的原始大小写与重名列列表则记录在 **`NamedPlan { plan: LogicalPlan, fields: Option<Vec<String>> }`** 中。
 2. **顶层精准还原**：等逻辑优化、物理规划和物理优化全部结束后，在最顶层调用 `rename_physical_plan(plan, &fields)`，把物理计划的输出 Schema 一次性还原为用户期望的精确列名（包括重名列和原始大小写）。
 3. **单语句快照锁定（`LakeSnapshotPins`）**：如果同一条 SQL 里两次自连接同一张 Delta/Iceberg 表（`SELECT * FROM orders a JOIN orders b ON ...`），在并发写入场景下两次查表可能读到不同版本导致结果逻辑错乱。`PlanResolverState` 维护了 `TableSourceKey` 与 `LakeSnapshotPins`，确保单条语句内多次引用同一张表或临时视图时，严格锁定同一个一致快照版本。
@@ -484,7 +490,7 @@ Sail 在 `PlanResolverState` 中采用了类似数据库内部 **Field ID** 的�
    - 在 `sail-session/src/optimizer.rs` 中追加 `ResolveInputFileMetadata`，解析 `input_file_name()` 等虚拟文件元信息列。
 2. **Optimizer 阶段（`default_optimizer_rules`）**：
    - 前置 `DecorrelateLateralProjection`：优先将只在投影中引用外层列的简单 `LATERAL` 子查询直接改写为高效的 `CrossJoin + Projection`，仅把复杂情形留给通用去关联规则；
-   - 串联 `NormalizeScalarSubqueryKeys`、`RestorePredicateSubqueryCastKeys`（防止浮点/Decimal 关联键因隐式 Cast 导致关联失效）、`EliminateSorts`、`PruneSeededRandomColumns`、`RewriteBinaryGrouping` 等十余条规则；
+   - 串联 `NormalizeScalarSubqueryKeys`、`RestorePredicateSubqueryCastKeys`（防止浮点/Decimal [高精度定点数] 关联键因隐式 Cast [类型转换] 导致关联失效）、`EliminateSorts`、`PruneSeededRandomColumns`、`RewriteBinaryGrouping` 等十余条规则；
    - 刻意剔除 DataFusion 默认的 `push_down_leaf_projections`，避免破坏部分 Spark 列裁剪的边界语义。
 
 ---
@@ -536,14 +542,14 @@ Sail 的 `ExtensionQueryPlanner` 内置了极其谨慎的 **共享 CTE（Shared 
 1. **代价驱动动态规划多表重排（`JoinReorder`）**：
    多表 Join（≥ 3 张表）的顺序决定了中间结果是 10 MB 还是 100 GB。Sail 在 `join_reorder/` 下完整实现了一套教科书级的 DP 连接重排器（由 `optimizer.enable_join_reorder` 控制，默认 `true`）：
    - `graph.rs` / `builder.rs` 从物理计划树提取连续 Join 构建连接超图；为控制动态规划指数级搜索时间，默认将单次重排的关系数上限设为 **`max_relations = 12`**，超出时将多余子树视为叶子边界；
-   - `cardinality_estimator.rs` 与 `cost_model.rs` 结合 `sail_statistics_registry()` 采集的统计信息（来自 Parquet Footer、Delta/Iceberg 清单统计等；缺失统计时回退保守估算）计算不同连接树的中间基数与代价；
+   - `cardinality_estimator.rs` 与 `cost_model.rs` 结合 `sail_statistics_registry()` 采集的统计信息（来自 Parquet Footer [文件末尾元数据区]、Delta/Iceberg 清单统计等；缺失统计时回退保守估算）计算不同连接树的中间基数与代价；
    - `enumerator.rs` / `join_set.rs` 用位图集合 `JoinSet` 枚举最优连接顺序；随后交由 `JoinSelection` 与 `optimizer.enable_join_swap` 决定单次 Join 的小表 Build 侧与广播模式；
    - `reconstructor.rs` 将最优 DP 计划重建为物理计划树，并严格遵守 `SharedCteRestrictions` 避免破坏共享 CTE 边界。
 2. **窗口 Top-N 优化（`WindowTopN`）**：
    针对业务报表里高频出现的“按分组取前 K 名”（`row_number() OVER (PARTITION BY k ORDER BY v DESC) AS rn ... WHERE rn <= 10`），常规执行需要对输入做全量排序（复杂度 `O(N log N)`，内存占用 `O(N)`）。`WindowTopN` 识别出 `Filter(rn <= k)` 后，改为为 **每个窗口分组（`PARTITION BY` 键）维护一个大小为 `K` 的堆**，时间复杂度降至 `O(N log K)`，内存占用降至 **`O(G × K)`**（`G` 为不同分组键的基数；若为 `RANK`/`DENSE_RANK` 且存在大量并列值，实际保留行数可能略大于 `K`）。需注意：**当 `G` 极大或 `K` 极大时，内存仍可能很高，且该 Top-K 算子不支持磁盘溢写**，必要时可通过 `optimizer.enable_window_topn = false` 关闭。
 3. **分布式与分区安全防线**：
    - `KeepPartitionSensitiveInputs`：保护 `SparkPartitionIdExec`、`MonotonicIdExec`、`SeededRandomExec` 等依赖输入分区编号的算子，禁止上游优化器擅自合并或重排分区；
-   - `RewriteExplicitRepartition`：在分区敏感算子锁定边界后，再将用户显式指定的 `ExplicitRepartitionExec` 展开为标准 Round-Robin 或 Hash `RepartitionExec`；
+   - `RewriteExplicitRepartition`：在分区敏感算子锁定边界后，再将用户显式指定的 `ExplicitRepartitionExec` 展开为标准 Round-Robin（轮询均匀分发）或 Hash `RepartitionExec`；
    - `RewriteCollectLeftHashJoin`：规范化广播 Hash Join 的左表形态，确保后续分布式 `JobGraph` 能准确识别并生成 Broadcast Shuffle；
    - `EnforceBarrierPartitioning`：确保 `BarrierExec` 两侧的分区要求与分布式阶段切分一致。
 4. **上下文安全投影下推（`ContextSafeProjectionPushdown`）**：
@@ -555,9 +561,9 @@ Spark 拥有超过 400 个内置标量、聚合、窗口和生成器函数。Sai
 1. **第一层（直接复用 DataFusion）**：语义与 Spark 完全一致的基础数学、字符串、日期函数，直接由 `sail-plan/src/function/` 路由到 `datafusion-functions`；
 2. **第二层（复用上游 `datafusion-spark`）**：借助 Apache DataFusion 社区共建的 `datafusion-spark` Crate 承接通用 Spark 兼容函数；
 3. **第三层（`sail-function` 深度自研补齐）**：对语义有微妙差异或上游缺失的重量级函数，全部用 Rust + Arrow 向量化自研实现：
-   - **草图与位图聚合**：基于 `datasketches` 与 `roaring` 实现 `hll_sketch`、`theta_sketch`、`count_min_sketch` 以及 `bitmap_construct_agg` / `bitmap_and_agg` / `bitmap_or_agg`；
+   - **草图与位图聚合**：基于 `datasketches`（低内存近似去重/频次统计草图库）与 `roaring`（高效压缩位图库）实现 `hll_sketch`、`theta_sketch`、`count_min_sketch` 以及 `bitmap_construct_agg` / `bitmap_and_agg` / `bitmap_or_agg`；
    - **高阶统计与分位数**：`percentile`、`approx_percentile`、`percentile_disc`、`kurtosis`、`skewness`、`regr_*` 线性回归族、`mode`、`histogram_numeric`、`max_min_by`、`try_avg`、`grouping_id`、`vector_avg`；
-   - **Spark 4.0 Variant 半结构化类型**：借助 `parquet-variant` 支持 `schema_of_variant_agg` 等 Variant 运算；
+   - **Spark 4.0 Variant 半结构化类型**：借助 `parquet-variant`（可紧凑存储嵌套 JSON 等无固定 Schema 数据的二进制格式）支持 `schema_of_variant_agg` 等 Variant 运算；
    - **Spark 浮点与排序精确语义**：`spark_order_key` 与 `normalize_float_keys` 专门处理 `NaN` 排在末尾且相等、`-0.0` 与 `+0.0` 归并的细节，保证排序与哈希分组结果和原生 Spark 逐位一致。
 
 ---
@@ -612,7 +618,7 @@ WHERE rn <= 5
 
 ## 02 Actor 分布式调度与三引擎 Shuffle：从单机 DataFusion 到 K8s 弹性集群
 
-Apache DataFusion 天生是一台极其强悍的 **单机多核向量化引擎**，但它自己并不知道怎么把一条 PB 级查询拆成几十个分布式阶段、派发给 Kubernetes 上的上百个 Pod 并行执行，更不知道如何在节点之间高速交换数以百 GB 计的中间数据。
+Apache DataFusion 天生是一台极其强悍的 **单机多核向量化引擎**，但它自己并不知道怎么把一条 PB（拍字节，1 PB = 1024 TB）级查询拆成几十个分布式阶段、派发给 Kubernetes 上的上百个 Pod 并行执行，更不知道如何在节点之间高速交换数以百 GB 计的中间数据。
 
 LakeSail 最硬核的系统工程创新，就藏在 `sail-common` 的轻量级 Actor 框架、`sail-execution` 的分布式调度内核，以及 `sail-celeborn` 的纯 Rust 远程 Shuffle 客户端里：**在不魔改 DataFusion 核心的前提下，用不到 700 行的 Actor 框架驾驭分布式状态机，用 `JobGraph` + `TaskRegion` 统一流水线与阻塞调度，用 Arrow Flight / 对象存储 / Celeborn 三套可插拔 Shuffle 后端通吃从交互式低延迟到云原生超大规模的所有战场**。
 
@@ -622,7 +628,7 @@ LakeSail 最硬核的系统工程创新，就藏在 `sail-common` 的轻量级 A
 
 ### 1. Actor 模型：为什么分布式调度器最怕“共享内存 + 互斥锁”？
 
-写一个分布式调度器，同时要应付几十种异步事件：新查询提交、上百个 Worker 周期心跳、某个 Task 失败重试、Kubernetes Pod 拉起超时、下游拉流取消、用户发来停机信号……如果用传统多线程共享状态加 `Mutex` / `RwLock`，很快就会掉进两个深渊：
+写一个分布式调度器，同时要应付几十种异步事件：新查询提交、上百个 Worker 周期心跳、某个 Task（单个数据分区的最小执行任务）失败重试、Kubernetes Pod 拉起超时、下游拉流取消、用户发来停机信号……如果用传统多线程共享状态加 `Mutex`（互斥锁，同一时刻仅允许单线程访问） / `RwLock`，很快就会掉进两个深渊：
 - **死锁地狱**：协程 A 拿着 WorkerPool 锁去查 JobScheduler，协程 B 拿着 JobScheduler 锁去通知 WorkerPool，系统瞬间卡死。
 - **状态撕裂**：一个回调刚改完任务状态为成功，另一个超时定时器又把它标成失败，并发竞态极难复现。
 
@@ -634,18 +640,18 @@ LakeSail 最硬核的系统工程创新，就藏在 `sail-common` 的轻量级 A
 ### 2. Pipelined（流水线）Shuffle vs Blocking（阻塞）Shuffle
 
 当分布式查询遇到 `GROUP BY`、`JOIN` 或 `ORDER BY` 需要按 Key 跨节点重新洗牌（Shuffle）时，上下游两个阶段（Stage）之间有两种衔接模式：
-- **Blocking（阻塞式）Shuffle**：上游 Stage 必须把全部数据算完、按目标分区落盘（本地 SSD、对象存储或远程 Shuffle 服务）；等上游所有 Task 全部成功后，下游 Stage 才启动拉取数据。优点是容错粒度细、上下游不同时占计算槽位、天然可收集全局统计信息；缺点是存在磁盘/存储物化延迟。
+- **Blocking（阻塞式）Shuffle**：上游 Stage 必须把全部数据算完、按目标分区落盘（本地 SSD [固态硬盘]、对象存储或远程 Shuffle 服务）；等上游所有 Task 全部成功后，下游 Stage 才启动拉取数据。优点是容错粒度细、上下游不同时占计算槽位、天然可收集全局统计信息；缺点是存在磁盘/存储物化延迟。
 - **Pipelined（流水线）Shuffle**：上下游 Stage **同时启动**，上游每攒够一小批列式数据（RecordBatch），立刻通过内存队列与网络流推给下游实时消费，全程零落盘。优点是延迟极低、吞吐拉满；缺点是上下游绑定占槽，且中途任一节点故障通常需要重跑整条流水线。
 
 ### 3. Arrow Flight：为什么比行式序列化 RPC 快？
 
-传统分布式引擎传输中间数据时，往往要经历“内存对象 → 行式序列化成字节 → 网络发送 → 反序列化重建内存对象”的沉重 CPU 税。**Apache Arrow Flight** 本身也是基于 gRPC 与 HTTP/2 的高性能列式流传输协议：发送方直接将内存中连续排列的 **Arrow 列式批次**（RecordBatch）按 Arrow IPC 帧发送，彻底省去行式对象编解码；无压缩时接收方在读出网络帧后可近零拷贝解码进入 SIMD 算子，而在 Sail 默认开启 `zstd` 压缩时，仅需一次高效列式解压拷贝即可参与计算。
+传统分布式引擎传输中间数据时，往往要经历“内存对象 → 行式序列化成字节 → 网络发送 → 反序列化重建内存对象”的沉重 CPU 税。**Apache Arrow Flight** 本身也是基于 gRPC 与 HTTP/2（支持单连接多路复用的第二代超文本传输协议）的高性能列式流传输协议：发送方直接将内存中连续排列的 **Arrow 列式批次**（RecordBatch）按 Arrow IPC 帧发送，彻底省去行式对象编解码；无压缩时接收方在读出网络帧后可近零拷贝解码进入 SIMD 算子，而在 Sail 默认开启 `zstd` 压缩时，仅需一次高效列式解压拷贝即可参与计算。
 
 ### 4. Celeborn 远程 Shuffle 服务（RSS）：云原生 Spot 节点的救星
 
 在 Kubernetes 云原生集群里，为了省钱（云厂商 Spot 价格通常比按需实例低 60%~90%），计算 Worker 经常跑在随时可能被云厂商回收的 **抢占式实例**（Spot / Preemptible Instance）上，而且容器本地盘很小。如果 Shuffle 文件写在 Worker 本地盘上，一旦某个 Worker 被回收或缩容，它上面存着的几十 GB 上游 Shuffle 数据瞬间蒸发，导致下游全军覆没、被迫从头重算。
 
-**Apache Celeborn**（Remote Shuffle Service，RSS）把 Shuffle 存储从计算节点彻底剥离：上游 Worker 把分片数据以 **Push 模式** 异步推送到独立的 Celeborn 存储集群（按 Reduce 分区聚合写入，可选开启双副本容错，默认关闭；读取时按需排序），下游直接从 Celeborn 拉取。计算 Worker 由此变成 **100% 无状态沙箱**，缩容或被抢占再也不会引发雪崩重算。
+**Apache Celeborn**（Remote Shuffle Service，RSS）把 Shuffle 存储从计算节点彻底剥离：上游 Worker 把分片数据以 **Push 模式** 异步推送到独立的 Celeborn 存储集群（按 Reduce [下游汇聚阶段] 分区聚合写入，可选开启双副本容错，默认关闭；读取时按需排序），下游直接从 Celeborn 拉取。计算 Worker 由此变成 **100% 无状态沙箱**，缩容或被抢占再也不会引发雪崩重算。
 
 ---
 
@@ -658,7 +664,7 @@ Sail 没有引入沉重的第三方 Actor 框架，而是在 `sail-common/src/ac
 1. **有界背压邮箱（`BoundedMailbox`）与防循环死锁**：`Actor<Q = BoundedMailbox>` 默认使用容量仅为 `ACTOR_CHANNEL_SIZE = 8` 的有界通道（必要时可选 `UnboundedMailbox`）。容量小是有意为之——一旦某个 Actor 消费不过来，上游发送方会立刻感知到异步背压，避免消息在内存里无限堆积。为防止两个有界邮箱 Actor 互相 `send().await` 引发循环死锁，Sail 严格要求不在 `receive()` 内部同步等待对方回复，而是将跨 Actor 异步发送和远程 RPC 全部放进 `ctx.spawn(...)` 后台任务中执行。
 2. **极简三段生命周期**：每个 Actor 只需实现三个异步方法：`start(&mut self, ctx)`（初始化资源）、`receive(&mut self, ctx, msg) -> ActorAction`（处理消息并返回 `Continue` 或 `Stop`）、`stop(self, ctx)`（优雅清理）。
 3. **结构化并发与级联取消（`ActorContext`）**：每个 Actor 内部持有后台任务集合 `tasks: JoinSet<()>` 和子系统 `children: ActorSystem`。规则极其严苛：**绝不在 `receive()` 里直接做阻塞 I/O 或长耗时 RPC**，而是通过 `ctx.spawn(fut)` 丢给后台任务，完成后再发一条回调消息给自己。当父 Actor 停止或 Drop 时，所有派生的后台任务和子 Actor 会自动级联取消并干净回收，彻底杜绝孤儿协程泄漏。
-4. **全链路自动追踪（`SpanAssociation`）**：所有发往邮箱的消息都被 `MessageEnvelope<M>` 包裹，要求消息实现 `SpanAssociation`，跨异步通道自动透传 `fastrace::SpanContext`。一条 SQL 从客户端 gRPC 进入 `SessionManagerActor`，流经 `DriverActor`、`WorkerActor` 到 `TaskRunnerActor`，在 OpenTelemetry 链路追踪图里会自动串联成一棵完整的父子 Span 树。
+4. **全链路自动追踪（`SpanAssociation`）**：所有发往邮箱的消息都被 `MessageEnvelope<M>` 包裹，要求消息实现 `SpanAssociation`，跨异步通道自动透传 `fastrace::SpanContext`。一条 SQL 从客户端 gRPC 进入 `SessionManagerActor`，流经 `DriverActor`、`WorkerActor` 到 `TaskRunnerActor`，在 OpenTelemetry 链路追踪图里会自动串联成一棵完整的父子 Span（单个操作的时间跨度单元）树。
 
 ### 2. 三套隔离的 Tokio 运行时
 
@@ -667,7 +673,7 @@ Sail 没有引入沉重的第三方 Actor 框架，而是在 `sail-common/src/ac
 Sail 通过 `RuntimeHandle` 强制隔离了三类调度域：
 - **`primary`（控制面运行时）**：专跑 Actor 事件循环、心跳探测、取消指令和流查询控制命令，保证哪怕计算 CPU 打到 100%，控制面依然毫秒级响应；
 - **`compute`（计算面运行时）**：专跑 DataFusion 物理算子、Hash/Sort/Aggregate 向量化计算与流式数据拉取；
-- **`io`（存储 I/O 运行时）**：配合 `RuntimeAwareObjectStore` 专跑 S3/GCS/Azure/HDFS 等远程对象存储网络读写。
+- **`io`（存储 I/O 运行时）**：配合 `RuntimeAwareObjectStore` 专跑 S3/GCS/Azure/HDFS（Hadoop 分布式文件系统）等远程对象存储网络读写。
 
 整个分布式集群由此组织成一棵层次分明的 Actor 树：
 
@@ -690,7 +696,7 @@ Sail 通过 `RuntimeHandle` 强制隔离了三类调度域：
 
 ## 三、从单机 `ExecutionPlan` 到分布式 `JobGraph` 与 `TaskRegion`
 
-这是整个分布式执行引擎最核心的算法层：如何把第 01 篇产出的单机 DataFusion 物理计划树，全自动切分成可在集群并行执行的 DAG？
+这是整个分布式执行引擎最核心的算法层：如何把第 01 篇产出的单机 DataFusion 物理计划树，全自动切分成可在集群并行执行的 DAG（有向无环图，表达计算阶段间的依赖关系）？
 
 ### 1. Stage 切分与 Shuffle 算子注入
 
@@ -708,7 +714,7 @@ Sail 通过 `RuntimeHandle` 强制隔离了三类调度域：
 在分布式 `ORDER BY` 或 `repartitionByRange` 中，数据必须按值域范围有序分配给各个分区（比如分区 0 放 `0~100`，分区 1 放 `101~200`）。问题在于：**编译期根本不知道数据的值域分布，万一数据严重偏斜怎么办**？
 
 Sail 在 `JobGraph` 里原生设计了 **`RangeShuffle`** 运行时动态改写机制：
-1. **水塘采样阶段**：上游 Stage 执行 `RangePartitionSampleExec`，对每个分区按水塘采样抽取代表性样本；
+1. **水塘采样阶段**：上游 Stage 执行 `RangePartitionSampleExec`，对每个分区按水塘采样（Reservoir Sampling，流式均匀抽取固定大小样本的经典算法）抽取代表性样本；
 2. **Driver 算切分点**：所有样本汇聚到 Driver 本地的一个 `split_points` Stage，排序并计算出等频分位点（`split_points`）以及合理的最终分区数；
 3. **动态重塑下游拓扑**：Driver 拿到 `split_points` 后，调用 **`JobGraph::resize_range_shuffle(shuffle, partitions)`**，在运行时动态改写 Writer Stage 及所有下游 Stage 的分区数与 Channel 拓扑，随后才解锁下游 Stage 进入调度队列。
 
@@ -720,7 +726,7 @@ Sail 在 `JobGraph` 里原生设计了 **`RangeShuffle`** 运行时动态改写�
 
 Sail 的 `JobTopology`（`driver/job_scheduler/topology.rs`）用 **`TaskRegionTopology`** 优雅根治了这个问题，算法分三步：
 
-1. **构建流水线无向连通分量**：遍历所有 Stage 依赖边。凡是上游输出模式为 `OutputMode::Pipelined` **且** 不跨越 `RangeShuffle` 切分点屏障（`!reads_after_range_split_points`）的边，都视为流水线强耦合边，通过 BFS 找出所有连通分量（Component）。遇到 Blocking 边或 `RangeShuffle` 屏障时，自然断开成不同的上游/下游分量。
+1. **构建流水线无向连通分量**：遍历所有 Stage 依赖边。凡是上游输出模式为 `OutputMode::Pipelined` **且** 不跨越 `RangeShuffle` 切分点屏障（`!reads_after_range_split_points`）的边，都视为流水线强耦合边，通过 BFS（广度优先搜索）找出所有连通分量（Component）。遇到 Blocking 边或 `RangeShuffle` 屏障时，自然断开成不同的上游/下游分量。
 2. **判断分量内是否全为 `Forward`（一对一前向）连接**：
    - **情况 A（全为 Forward 一对一）**：如果分量内所有 Stage 分区数相同且分区 `p` 只消费上游分区 `p`（例如连续的窄依赖流水线），则按分区切片，把分量拆成 `P` 个彼此独立的 `TaskRegion`（每个 Region 仅包含同一分区 `p` 的各 Stage 任务）。这样哪怕集群只剩 **`S` 个空闲槽位**（`S` 为分量内 Stage 数），就能先跑完一个分区的全链路！
    - **情况 B（包含 All-to-All Shuffle 宽依赖）**：例如 Hash 重分区或 Broadcast 连接，所有分区互相依赖，因此把该连通分量内所有 Stage 的所有分区打包成 **唯一一个原子 `TaskRegion`**。
@@ -758,7 +764,7 @@ Sail 的 `JobTopology`（`driver/job_scheduler/topology.rs`）用 **`TaskRegionT
 2. **`TaskAssigner`**：将就绪的 Task 匹配到空闲的 Worker Slot（默认每个 Worker 提供 `cluster.worker_task_slots = 8` 个槽位），同时处理任务失败重试（默认最多 `cluster.task_max_attempts = 3` 次）、超时检测（`cluster.task_launch_timeout_secs = 120` 秒）与故障节点规避。
 3. **`WorkerPool` 与 `WorkerManager`**：统一管理 Worker 的注册、周期心跳（默认每 10 秒一次、120 秒超时失联）和优雅下线。底层通过 `WorkerManager` Trait 抹平了本地与云原生的差异：
    - **`LocalWorkerManager`**（`local-cluster` 模式）：在当前进程内直接用 Tokio 异步任务拉起多个 `WorkerActor`，走真实 RPC 和 Shuffle 协议，零运维即可在笔记本上复现并验证全套分布式行为；
-   - **`KubernetesWorkerManager`**（`kubernetes-cluster` 模式）：直接通过 Rust 的 `kube` + `k8s-openapi` 客户端调用 Kubernetes API，按配置的镜像（`kubernetes.image`）、ServiceAccount 与自定义 `PodTemplateSpec`（`kubernetes.worker_pod_template`）动态创建和清理 Worker Pod，并在同一命名空间内绑定 Driver Pod 的 `ownerReferences`——当 Driver Pod 对象被删除时，Kubernetes 垃圾回收器会自动清理关联的 Worker Pod。
+   - **`KubernetesWorkerManager`**（`kubernetes-cluster` 模式）：直接通过 Rust 的 `kube` + `k8s-openapi` 客户端调用 Kubernetes API，按配置的镜像（`kubernetes.image`）、ServiceAccount（K8s 供 Pod 访问集群 API 的服务账号）与自定义 `PodTemplateSpec`（`kubernetes.worker_pod_template`）动态创建和清理 Worker Pod，并在同一命名空间内绑定 Driver Pod 的 `ownerReferences`（K8s 资源属主引用，父删子随）——当 Driver Pod 对象被删除时，Kubernetes 垃圾回收器会自动清理关联的 Worker Pod。
 4. **`WorkerScaler`**：实时观测待调度 Task 积压量与活跃槽位利用率，在 `cluster.worker_initial_count`（默认 4）与 `cluster.worker_max_count`（默认 `0` 表示不设上限）之间按需触发扩容；当 Worker 连续空闲超过 `cluster.worker_max_idle_time_secs`（默认 60 秒）时自动缩容销毁，大幅削减云上闲置算力账单。需注意：虽然 Rust 进程自身启动仅需毫秒级，但在 K8s 上扩容仍需承担正常的 Pod 调度与镜像拉取耗时（通常数秒到数十秒，建议镜像预热）。此外，生产跨节点通信与临时凭证传输可开启 `cluster.enable_tls = true` 保护控制面与 Shuffle 链路。
 
 ### 2. `WorkerActor` 与 `TaskRunnerActor` 执行闭环
@@ -792,14 +798,14 @@ Sail 的 `JobTopology`（`driver/job_scheduler/topology.rs`）用 **`TaskRegionT
 
 Flight 模式是 Sail 在内存充裕批处理场景下实现零落盘低延迟的核心。其内部链路包含 **三层精巧保护**（需注意 Flight 后端本身**不支持磁盘溢写**，所有中间流均驻留内存）：
 
-- **定位票据 `TaskStreamTicket`**：上游 Task 产出的数据先经 `ShuffleBuffer` 和 `ShuffleCompact` 合并成合适大小的列式批次（避免把成千上万个只有几行的碎批次直接发上网络），写入本机 `LocalStreamManager`。下游 `TaskStreamFlightClient` 携带编码了 `(job_id, stage, partition, attempt, channel, release)` 的 `TaskStreamTicket` 向源 Worker 的 `TaskStreamFlightServer` 发起标准 Arrow Flight `DoGet` 请求，以流式拉取（默认启用 `zstd` 压缩，也可选 `lz4` 或 `none`）。当 `release = true` 且只有一个消费者时，数据被消费后立即释放内存。
+- **定位票据 `TaskStreamTicket`**：上游 Task 产出的数据先经 `ShuffleBuffer` 和 `ShuffleCompact` 合并成合适大小的列式批次（避免把成千上万个只有几行的碎批次直接发上网络），写入本机 `LocalStreamManager`。下游 `TaskStreamFlightClient` 携带编码了 `(job_id, stage, partition, attempt, channel, release)` 的 `TaskStreamTicket` 向源 Worker 的 `TaskStreamFlightServer` 发起标准 Arrow Flight `DoGet` 请求，以流式拉取（默认启用 `zstd` 压缩，也可选 `lz4` [极速轻量压缩算法] 或 `none`）。当 `release = true` 且只有一个消费者时，数据被消费后立即释放内存。
 - **精细化内存背压与死锁逃生阀**：如果上游产得比下游快，内存里的未消费数据会越积越多。Sail 通过三个核心参数实施尽力而为的（best-effort）内存防线：
-  - `cluster.task_stream_memory_limit`（默认 `0`）：设为 `0` 时自动取当前容器内存上限（Linux cgroup limit）或物理机内存的 **1/3** 作为本 Worker 所有任务流的内存红线；
+  - `cluster.task_stream_memory_limit`（默认 `0`）：设为 `0` 时自动取当前容器内存上限（Linux cgroup [内核级容器资源配额隔离机制] limit）或物理机内存的 **1/3** 作为本 Worker 所有任务流的内存红线；
   - `cluster.shuffle_write_buffer_size`（默认 **32 MiB** = `33554432` 字节）：即便总内存触达红线，每个 Task 依然被允许保有 32 MiB 的保底输出额度，防止所有任务因互相卡死而彻底停摆；超过后上游挂起等待下游消费。
   - **死锁逃生阀**：若某个 Task 在内存红线处苦等超过 `cluster.task_stream_stall_timeout_secs`（默认 **300 秒**）仍无消费者取走数据（同时它还有下游读不到数据），说明发生了极端依赖死锁，该 Task 会打一条警告日志并**解除该任务的内存上限**强行推进——这意味着背压防 OOM 是尽力而为的，遇到超大阻塞边或极端死锁时仍存在触发 OOM 的风险。
-- **HTTP/2 窗口防队头阻塞**：在同一个 HTTP/2 TCP 连接上复用多条 Flight 流时，如果共享连接接收窗口太小，几条暂时没被下游读取的流就能把连接窗口吃光，导致同连接上其他活跃流全部饿死！因此 Sail 默认把 `cluster.shuffle_backend.flight.initial_connection_window_size` 直接拉满到 HTTP/2 协议允许的最大值 **`2147483647`（约 2 GiB）**，并支持通过 `flight.connection_count` 为每对 Worker 之间建立多条并行 HTTP/2 连接做轮询分发。需注意接收侧已到达但尚未被下游消费的在途网络缓冲不受 `task_stream_memory_limit` 约束，因此也应纳入 Worker 内存余量考量。
+- **HTTP/2 窗口防队头阻塞**：在同一个 HTTP/2 TCP（传输控制协议）连接上复用多条 Flight 流时，如果共享连接接收窗口太小，几条暂时没被下游读取的流就能把连接窗口吃光，导致同连接上其他活跃流全部饿死（即队头阻塞）！因此 Sail 默认把 `cluster.shuffle_backend.flight.initial_connection_window_size` 直接拉满到 HTTP/2 协议允许的最大值 **`2147483647`（约 2 GiB）**，并支持通过 `flight.connection_count` 为每对 Worker 之间建立多条并行 HTTP/2 连接做轮询分发。需注意接收侧已到达但尚未被下游消费的在途网络缓冲不受 `task_stream_memory_limit` 约束，因此也应纳入 Worker 内存余量考量。
 
-> **注意区分 Sail 里的两个 Flight**：`sail-flight` 中的 `SailFlightSqlService` 是面向外部 BI/JDBC/ADBC 客户端的 **SQL 前端接入服务**；而 `sail-execution` 中的 `TaskStreamFlightServer` 是集群内部 Worker 之间高速倒腾中间数据的 **Shuffle 传输通道**。
+> **注意区分 Sail 里的两个 Flight**：`sail-flight` 中的 `SailFlightSqlService` 是面向外部 BI/JDBC/ADBC（Arrow Database Connectivity，基于 Arrow 的数据库连接标准）客户端的 **SQL 前端接入服务**；而 `sail-execution` 中的 `TaskStreamFlightServer` 是集群内部 Worker 之间高速倒腾中间数据的 **Shuffle 传输通道**。
 
 ### 2. Storage 模式（无外部依赖的云原生兜底）
 
@@ -810,12 +816,12 @@ Flight 模式是 Sail 在内存充裕批处理场景下实现零落盘低延迟�
 
 ### 3. Celeborn 模式（超大规模生产首选）：纯 Rust 原生客户端
 
-对于中间 Shuffle 达到数百 GB 甚至数十 TB 的重型数仓作业，Arrow Flight 点对点全互联会产生 `M × N` 条并发逻辑流（例如 200 个 Map 分区 × 200 个 Reduce 分区 = 40,000 条 Shuffle 流），即便复用连接，内存缓冲与小包调度压力依然巨大。
+对于中间 Shuffle 达到数百 GB 甚至数十 TB 的重型数仓作业，Arrow Flight 点对点全互联会产生 `M × N` 条并发逻辑流（例如 200 个 Map [上游生产] 分区 × 200 个 Reduce 分区 = 40,000 条 Shuffle 流），即便复用连接，内存缓冲与小包调度压力依然巨大。
 
 Sail 在 `sail-celeborn` 中用 **100% 纯 Rust** 原生实现了 Apache Celeborn 通信协议（彻底无需 JVM 客户端）：
 - **主从协同架构**：`DriverActor` 内部挂载 `LifecycleManagerActor`，集中与 Celeborn Master（支持配置多个 `master_endpoints` 实现 Master HA）通信，负责申请 Shuffle Slot、维护应用心跳（默认 10 秒）以及处理分区切分协调；各 `WorkerActor` 上只挂载轻量的 `RemoteLifecycleManager`（通过 Driver gRPC 转发控制请求）和 `ShuffleClientActor`（直连 Celeborn Worker 进行高吞吐 `PushData` 和 `FetchChunk`）。
 - **默认 LZ4 压缩与分区自动切分**：Push 批次默认采用高吞吐 `lz4` 压缩（也可选 `zstd(level)`）。当单个 Shuffle 分区写入量超过 `partition_split_threshold`（默认 **1 GiB**）时，Celeborn Worker 会触发分区切分，避免单文件过大或磁盘热点；支持两种切分策略：
-  - `soft`（默认）：允许当前跨越阈值的批次先写入旧分区，下一批再切到新 Epoch，延迟更低；
+  - `soft`（默认）：允许当前跨越阈值的批次先写入旧分区，下一批再切到新 Epoch（分区切分后的逻辑代际编号），延迟更低；
   - `hard`：立刻拒绝当前批次并重试写入新 Epoch，严格控制单分片体积上限。
 
 ### 三套 Shuffle 后端选型决策表
@@ -824,7 +830,7 @@ Sail 在 `sail-celeborn` 中用 **100% 纯 Rust** 原生实现了 Apache Celebor
 | :--- | :--- | :--- | :--- |
 | 调度模式 | Pipelined 流水线为主 | Blocking 阻塞 | Blocking 阻塞 |
 | Shuffle 数据落点 | Worker 内存队列 | S3 / GCS / HDFS 文件 | 独立 Celeborn 集群 |
-| 延迟与吞吐 | 极致低延迟（零落盘） | 中等（受对象存储 RTT 限制） | 高吞吐、低尾延迟 |
+| 延迟与吞吐 | 极致低延迟（零落盘） | 中等（受对象存储 RTT [网络往返延迟] 限制） | 高吞吐、低尾延迟 |
 | 最佳 Shuffle 规模 | MB 级 ~ 数十 GB 级 | 数十 GB ~ 数百 GB（无 RSS 时） | 数百 GB ~ 数十 TB 级 |
 | 抗 Spot 节点抢占能力 | 弱（节点挂则重跑 Region） | 强（已完成 Stage 不丢） | 强（Worker 无状态；开启副本后极强） |
 | 额外运维成本 | 零 | 零（复用现有对象存储） | 需运维 Celeborn 集群 |
@@ -861,7 +867,7 @@ Sail 在 `sail-celeborn` 中用 **100% 纯 Rust** 原生实现了 Apache Celebor
 
 ## 03 告别 PySpark 序列化噩梦：Rust 进程内嵌入 Python 与 Arrow 零拷贝深度解析
 
-在真实的数仓清洗、特征工程与 AI 批量推理场景中，纯 SQL 永远不可能包打天下：你经常需要用 Python 正则清洗半结构化文本、调用 NumPy / SciPy 计算统计特征、或者在分布式数据流里批量运行一个轻量级 ONNX / PyTorch 模型。
+在真实的数仓清洗、特征工程与 AI 批量推理场景中，纯 SQL 永远不可能包打天下：你经常需要用 Python 正则清洗半结构化文本、调用 NumPy / SciPy 计算统计特征、或者在分布式数据流里批量运行一个轻量级 ONNX（开放神经网络交换模型格式） / PyTorch（主流开源深度学习框架）模型。
 
 但在传统 PySpark 工程师的记忆里，有一条流传十年的血泪铁律：**“能用内置 SQL 表达的，绝对不要写 Python UDF，一写就慢十倍。”**
 
@@ -875,17 +881,17 @@ LakeSail 在 `sail-python-udf` 中彻底重写了这条规则——把 CPython �
 
 假设你要用 Python 对 **1000 万行**数据做特征转换，每行占 64 字节，总数据量约 **640 MB**。
 
-在传统 PySpark 中，JVM Executor 和 Python Worker 是两个完全隔离的操作系统进程，只能通过本地 Loopback Socket 或 Pipe 管道通信：
+在传统 PySpark 中，JVM Executor 和 Python Worker 是两个完全隔离的操作系统进程，只能通过本地 Loopback Socket（本机回环网络套接字）或 Pipe（操作系统进程间管道）通信：
 1. **数据拷贝与编解码**：JVM 需要把 640 MB 数据序列化成字节流（约写入 640 MB），经由内核 Socket 缓冲区拷贝到内核态（+640 MB），再由 Python 进程从内核态拷贝到用户态（+640 MB），再反序列化重建 Python/PyArrow 对象（+640 MB）；
 2. **结果回传**：算完之后，同样的 4 步再原路倒腾回来。
 
-算下来，仅仅为了让 Python 摸到这 640 MB 数据并还回来，操作系统和 CPU 就要额外吞吐 **超过 5 GB（约 8 倍放大）的内存拷贝流量**，外加沉重的系统调用上下文切换（`write`/`read`）与 Pickle / IPC 编解码开销。如果走传统行式 Pickle UDF，大量 CPU 时间全耗在“抄纸条递窗口”上，真正执行业务逻辑的占比极低。
+算下来，仅仅为了让 Python 摸到这 640 MB 数据并还回来，操作系统和 CPU 就要额外吞吐 **超过 5 GB（约 8 倍放大）的内存拷贝流量**，外加沉重的系统调用上下文切换（`write`/`read`）与 Pickle（Python 内置对象序列化协议） / IPC 编解码开销。如果走传统行式 Pickle UDF，大量 CPU 时间全耗在“抄纸条递窗口”上，真正执行业务逻辑的占比极低。
 
 ### 2. Apache Arrow C Data Interface：152 字节/列的零拷贝契约
 
 如果 Rust 和 Python 运行在 **同一个操作系统的虚拟地址空间（同一进程）** 里，且双方底层都采用 **完全相同的 Apache Arrow 列式内存布局**，情况会发生质变。
 
-**Arrow C Data Interface** 是 Apache Arrow 定义的一套跨语言 ABI 标准，核心只有两个固定大小的 C 结构体（在 64 位平台上每列一对共 **152 字节**，与数据行数完全无关）：
+**Arrow C Data Interface** 是 Apache Arrow 定义的一套跨语言 ABI（二进制级接口规范，约定结构体内存布局与调用规则）标准，核心只有两个固定大小的 C 结构体（在 64 位平台上每列一对共 **152 字节**，与数据行数完全无关）：
 - **`ArrowSchema`**（**72 字节**，含 `format`、`name`、`metadata`、`flags`、`n_children`、`children`、`dictionary`、`release`、`private_data`）；
 - **`ArrowArray`**（**80 字节**，含 `length`、`null_count`、`offset`、`n_buffers`、`n_children`、`buffers`、`children`、`dictionary`、`release`、`private_data`）。
 
@@ -903,7 +909,7 @@ LakeSail 在 `sail-python-udf` 中彻底重写了这条规则——把 CPython �
 - 如果你的 UDF 写的是纯 Python `for` 循环逐行拼接字符串，GIL 会全程被锁死，单进程多核无法并行；
 - 如果你的 UDF 调用的是 **PyArrow、NumPy、Pandas 向量化算子、SciPy、ONNX Runtime 或 PyTorch**，这些库的底层 C/C++/Rust 代码在进入密集计算前都会释放 GIL，多个线程可以在同一进程内真正打满全部 CPU 核心！
 
-理解这一点，是后面用好 LakeSail Python UDF 并发调优的关键前提（未来 Python 3.13t/3.14t 的自由线程 PEP 703 也在逐步松绑这一限制，详见第 05 篇）。
+理解这一点，是后面用好 LakeSail Python UDF 并发调优的关键前提（未来 Python 3.13t/3.14t 的自由线程 PEP 703 [Python 增强提案，支持可选关闭 GIL] 也在逐步松绑这一限制，详见第 05 篇）。
 
 ---
 
@@ -913,7 +919,7 @@ LakeSail 在 `sail-python-udf` 中彻底重写了这条规则——把 CPython �
 
 | 方案 | 进程拓扑与传输路径 | 拷贝与并发特征 |
 | :--- | :--- | :--- |
-| **传统 PySpark 行式 UDF** | JVM + 外部 Python 子进程；Socket + Pickle 行式序列化 | 极多次拷贝；多进程独立 GIL，但需维护易泄漏的 Python Daemon 池 |
+| **传统 PySpark 行式 UDF** | JVM + 外部 Python 子进程；Socket + Pickle 行式序列化 | 极多次拷贝；多进程独立 GIL，但需维护易泄漏的 Python Daemon（常驻后台守护进程）池 |
 | **PySpark Pandas / Arrow UDF** | JVM + 外部 Python 子进程；Socket + Arrow IPC 流 | 至少 4 次往返跨界拷贝；多进程独立 GIL，仍需外部 Daemon 池 |
 | **混合加速器（Comet / Auron / Gluten）** | 原生库 → JNI → JVM → Socket → 外部 Python 子进程 | 多一道 JNI 回退桥接，链条反而更长；多进程独立 GIL |
 | **LakeSail（`sail-python-udf`）** | **单一 Rust Worker 内嵌 CPython**；Arrow C Data Interface 指针移交 | **跨语言边界零拷贝**（Arrow→pandas 在含空值/字符串时仍有进程内拷贝）；单进程共享 GIL（向量化 C 扩展释放 GIL），无外部子进程 |
@@ -931,7 +937,7 @@ LakeSail 在 `sail-python-udf` 中把 PySpark 五花八门的 UDF 全部做成�
 | 内部核心结构体 | 对应 PySpark API | 执行与接入方式 |
 | :--- | :--- | :--- |
 | `PySparkUDF` | `@udf`、`@pandas_udf`、Spark 4.0/4.1 `@arrow_udf` | 实现 DataFusion `ScalarUDFImpl`（通过 `with_blocking_python` 内的 `tokio::task::block_in_place` 调用，避免饿死 Tokio 线程池） |
-| `PySparkScalarIterUDF` | 迭代器型 `@pandas_udf(Iterator[Series])` / `@arrow_udf` | 在逻辑分析阶段由 `ExtractScalarIteratorUDF` 提取为独立分区流算子，跨批次复用初始化状态（如只加载一次 ML 模型权重） |
+| `PySparkScalarIterUDF` | 迭代器型 `@pandas_udf(Iterator[Series])` / `@arrow_udf` | 在逻辑分析阶段由 `ExtractScalarIteratorUDF` 提取为独立分区流算子，跨批次复用初始化状态（如只加载一次 ML [机器学习] 模型权重） |
 | `PySparkMapIterUDF` | `df.mapInPandas()` / `df.mapInArrow()` | 通过 `MapPartitionsExec` 驱动，整分区流式映射，支持任意改变行数与输出 Schema |
 | `PySparkGroupMapUDF` | `df.groupBy().applyInPandas()` / `applyInArrow()` | DataFusion 先做高速分布式分组，再将每个分组的 Arrow 批次零拷贝交给 Python |
 | `PySparkCoGroupMapUDF` | `df1.groupBy().cogroup(df2.groupBy()).applyInPandas()` | 双流协同分组后同时零拷贝传入两组数据 |
@@ -940,7 +946,7 @@ LakeSail 在 `sail-python-udf` 中把 PySpark 五花八门的 UDF 全部做成�
 
 ### 2. 跨版本 CloudPickle 反序列化：`PySparkUdfPayload`
 
-当用户在 PySpark 客户端写下一个 `@pandas_udf` 时，客户端并不是把 Python 源码发给服务端，而是用 **`cloudpickle`** 把函数闭包（连同引用的外部变量）序列化成一坨二进制 `command` 字节流，塞进 Spark Connect 的 Protobuf 里发过来。
+当用户在 PySpark 客户端写下一个 `@pandas_udf` 时，客户端并不是把 Python 源码发给服务端，而是用 **`cloudpickle`**（支持序列化函数闭包与动态对象的增强版 Pickle 库）把函数闭包（连同引用的外部变量）序列化成一坨二进制 `command` 字节流，塞进 Spark Connect 的 Protobuf 里发过来。
 
 这里藏着一个极其棘手的工程雷区：**不同版本的 PySpark（3.5、4.0、4.1、4.2、4.3）在 `pyspark.worker.read_udfs` 里约定的二进制帧头格式是不一样的**！如果用 Rust 从头手写一个 `cloudpickle` 解析器，不仅工作量堪比重写半个 Python 解释器，而且 PySpark 每发一个新小版本就会炸。
 
@@ -1004,6 +1010,8 @@ Sail 在 `sail-python-udf` 中针对两类 UDF 分别设计了安全的运行时
   DataFusion 下游算子 (ReceiverStream<Result<RecordBatch>>)
 ```
 
+> **图注（首次出现术语速览）**：`oneshot` 是一种只能发送一次单值的异步通知通道，常用于传递取消信号。
+
 请仔细品味这套设计里环环相扣的四个工程细节：
 
 1. **专用 OS 线程隔离（`std::thread::spawn`）**：每个流式 Python UDF 实例在独立的操作系统线程中驱动 Python 迭代器，并捕获当前 `compute` Tokio 运行时的 `Handle::current()` 用于拉取上游。哪怕 Python 代码里写了 `time.sleep(10)` 或做重型同步计算，也不会饿死 Tokio 核心调度线程。
@@ -1048,11 +1056,11 @@ def score_orders(amount: pa.Array, qty: pa.Array) -> pa.Array:
 - **反面做法**：起 1 个 16 核的 Sail Worker Pod，设置 `worker_task_slots = 16`。结果 16 个分区线程同时争抢同一把 GIL，实际 CPU 利用率只能打到 **1 核（约 6%）**，剩下 15 核全部在空转等锁！
 - **正确解法**：
   1. **首选算法向量化**：优先把 `@udf` 改写成 `@arrow_udf` 或 `@pandas_udf`，利用 PyArrow / NumPy / SciPy / 正则 C 扩展在底层自动释放 GIL；
-  2. **K8s 拆分小核多 Pod**：对于确实无法释放 GIL 的纯 Python UDF，由于每个 Worker Pod 内只有 1 把 GIL，应拆分为 **小核数多 Pod**（例如 **1~2 vCPU 的小 Pod**，使 Pod 数量接近目标并发度，吞吐随 Pod/GIL 数量线性扩展；若拆成 4 个 4 核 Pod，纯 Python 仍只能跑满约 4 核）。需注意拆分多 Pod 并非零成本：每个 Pod 会独立加载一份 CPython + PyArrow/Pandas（约 100~300 MB）以及业务模型权重（若有 GB 级 ML 模型需格外核算内存）。
+  2. **K8s 拆分小核多 Pod**：对于确实无法释放 GIL 的纯 Python UDF，由于每个 Worker Pod 内只有 1 把 GIL，应拆分为 **小核数多 Pod**（例如 **1~2 vCPU [虚拟 CPU 核心] 的小 Pod**，使 Pod 数量接近目标并发度，吞吐随 Pod/GIL 数量线性扩展；若拆成 4 个 4 核 Pod，纯 Python 仍只能跑满约 4 核）。需注意拆分多 Pod 并非零成本：每个 Pod 会独立加载一份 CPython + PyArrow/Pandas（约 100~300 MB）以及业务模型权重（若有 GB 级 ML 模型需格外核算内存）。
 
 ### 2. 错误隔离边界变薄与崩溃爆炸半径
 
-由于 Python 和 Rust 共享同一个进程地址空间，普通的 Python 异常（如 `ZeroDivisionError`、`ValueError`）会被 `PyErrExtractor` 安全捕获并转成标准 Spark 异常返回客户端，绝不会弄崩 Worker；但如果用户 UDF 引入了某个存在内存越界 Bug 的第三方 C/C++ 扩展并触发了 **段错误（Segfault / SIGSEGV）**，整个 Rust Worker 进程会立即崩溃退出：
+由于 Python 和 Rust 共享同一个进程地址空间，普通的 Python 异常（如 `ZeroDivisionError`、`ValueError`）会被 `PyErrExtractor` 安全捕获并转成标准 Spark 异常返回客户端，绝不会弄崩 Worker；但如果用户 UDF 引入了某个存在内存越界 Bug 的第三方 C/C++ 扩展并触发了 **段错误（Segfault / SIGSEGV，非法内存访问导致内核强行终止进程）**，整个 Rust Worker 进程会立即崩溃退出：
 - **本地模式（`local`）**：Segfault 会连带杀死 Driver 与整个 Spark Connect 服务进程；
 - **集群模式（`kubernetes-cluster`）**：崩溃会波及该 Worker 上正在同时运行的所有其他任务；若网络未立刻断开，Driver 最长可能等待心跳超时（默认 `worker_heartbeat_timeout_secs = 120` 秒）才摘除故障节点，且一条“毒药 UDF”在触发 `task_max_attempts = 3` 次尝试期间最多可能连续击倒 3 个 Worker。因此引入非托管 C 扩展 UDF 时，建议先在独立环境充分压测，并在集群内隔离专用 Worker 池。
 
@@ -1074,7 +1082,7 @@ def score_orders(amount: pa.Array, qty: pa.Array) -> pa.Array:
 
 ## 04 统一 Lakehouse 生态：全算子化 Delta/Iceberg、七种 Catalog 与四层 Moka 缓存
 
-一个分布式查询引擎在单机跑分上快十倍并不难，真正决定它能否走进企业核心生产环境的，是 **Lakehouse（湖仓一体）生态底座**：能不能直接读写公司数据湖里的 Delta Lake 和 Apache Iceberg 表？能不能无缝接入 AWS Glue、Hive Metastore、Databricks Unity Catalog 和 Microsoft OneLake？以及，当一张表在 S3 上躺着 1 万个 Parquet 文件时，引擎会不会把好不容易省下来的计算时间全挥霍在对象存储的网络往返延迟上？
+一个分布式查询引擎在单机跑分上快十倍并不难，真正决定它能否走进企业核心生产环境的，是 **Lakehouse（湖仓一体）生态底座**：能不能直接读写公司数据湖里的 Delta Lake 和 Apache Iceberg 表？能不能无缝接入 AWS Glue（亚马逊云托管元数据目录）、Hive Metastore（Apache Hive 元数据服务，简称 HMS）、Databricks Unity Catalog（统一湖仓治理目录）和 Microsoft OneLake（微软 Fabric 统一数据湖）？以及，当一张表在 S3 上躺着 1 万个 Parquet 文件时，引擎会不会把好不容易省下来的计算时间全挥霍在对象存储的网络往返延迟上？
 
 LakeSail 在这一层投入了极高的工程密度：用 100% 纯 Rust 从零构建了 **全算子化分布式 Delta/Iceberg 引擎 + 统一七种 Catalog 抽象 + 分布式临时凭证托管（Vended Credentials）+ 四层 `Moka` 对象存储缓存**，彻底告别了传统 Spark 令人抓狂的“JAR 包依赖地狱”。
 
@@ -1086,24 +1094,24 @@ LakeSail 在这一层投入了极高的工程密度：用 100% 纯 Rust 从零�
 
 早期数据湖确实是这么干的，但很快会撞上三堵墙：
 - **并发写入损坏**：任务 A 正在往 `s3://bucket/orders/` 写 100 个文件，写到第 50 个时任务 B 开始读，读到一半脏数据；如果任务 A 第 60 个文件失败，目录里会留下一堆垃圾半成品。
-- **更新与删除成本极高**：业务要按 GDPR 法规删掉 1 个用户的 3 条记录，难道要把包含这 3 条记录的 500 MB Parquet 文件整份重写一遍吗？
+- **更新与删除成本极高**：业务要按 GDPR（欧盟《通用数据保护条例》，赋予用户数据删除权）法规删掉 1 个用户的 3 条记录，难道要把包含这 3 条记录的 500 MB Parquet 文件整份重写一遍吗？
 - **Schema 演进与时间旅行缺失**：加一列、改列名、或者想回滚到昨晚 12 点的数据版本，裸目录束手无策。
 
 **Delta Lake** 和 **Apache Iceberg** 本质上都是 **贴在不可变 Parquet 文件堆外面的事务账本**：
 - **Delta Lake** 通过 `_delta_log/` 目录下的 20 位补零顺序编号 JSON 日志（`00000000000000000000.json`、`00000000000000000001.json`）和周期性 Parquet Checkpoint 文件，记录每次提交新增（`Add`）和逻辑删除（`Remove`）了哪些文件；结合 **Deletion Vector**（行级位图删除向量），更新/删除只需写一个极小的位图文件而无需重写原 Parquet。
 - **Apache Iceberg** 则维护一棵清晰的四层不可变元数据树：`metadata.json（内含 snapshots）→ Manifest List（清单列表）→ Manifest（文件清单与列级统计）→ Data Files / Delete Files（位置删除与等值删除文件）`。
 
-两者的共同点是让廉价的对象存储瞬间拥有了数据库的 **ACID 事务、乐观并发控制（OCC）、时间旅行（Time Travel）和行级变更** 能力。
+两者的共同点是让廉价的对象存储瞬间拥有了数据库的 **ACID（原子性、一致性、隔离性、持久性）事务、乐观并发控制（OCC）、时间旅行（Time Travel）和行级变更** 能力。
 
 ### 2. Catalog（元数据目录）与存储凭证分发
 
 全公司可能有几万张表分布在几十个云存储桶里。当用户写 `SELECT * FROM prod.sales.orders` 时，**Catalog** 负责回答三个问题：这张表在哪（Location）、当前最新合法快照版本是谁（原子提交指针）、以及当前用户有没有权限读。
 
-现代云原生 Catalog（如 Databricks Unity Catalog、Apache Iceberg REST Catalog）更进一步引入了 **Vended Credentials（临时存储凭证分发）**：计算集群不再需要在所有 Worker 环境变量里写死一把权限过大的永久 AWS Access Key，而是由 Catalog 在鉴权通过后，按表动态下发短时效、仅限该表路径前缀的临时凭证（如 AWS STS Token 或 Azure SAS Token）。
+现代云原生 Catalog（如 Databricks Unity Catalog、Apache Iceberg REST [基于 HTTP 的标准接口协议] Catalog）更进一步引入了 **Vended Credentials（临时存储凭证分发）**：计算集群不再需要在所有 Worker 环境变量里写死一把权限过大的永久 AWS Access Key，而是由 Catalog 在鉴权通过后，按表动态下发短时效、仅限该表路径前缀的临时凭证（如 AWS STS [安全令牌服务] Token 或 Azure SAS [共享访问签名] Token）。
 
 ### 3. 对象存储延迟账本：为什么缓存决定生死？
 
-云对象存储（S3 / GCS / R2）吞吐极高、价格极低，但单次请求的 **网络往返延迟（RTT）高达 20~80 毫秒**。我们来算一笔极其现实的账：
+云对象存储（S3 / GCS / Cloudflare R2 [免出口流费对象存储]）吞吐极高、价格极低，但单次请求的 **网络往返延迟（RTT）高达 20~80 毫秒**。我们来算一笔极其现实的账：
 
 假设一张**裸 Parquet 目录**表有 **5,000 个 Parquet 文件**（Delta 和 Iceberg 通过事务日志/Manifest 清单本身就免去了数据目录 `LIST`）：
 - 每次查询如果没有缓存，先做目录列举（`LIST`，每次最多返回 1,000 个对象）需要 **5 次** 串行请求（约 250 ms）；
@@ -1114,16 +1122,16 @@ LakeSail 在这一层投入了极高的工程密度：用 100% 纯 Rust 从零�
 
 ## 二、现有方案痛点 vs LakeSail 纯 Rust 湖仓栈
 
-在传统 Spark 及混合加速器（Comet / Auron）体系里，接入 Lakehouse 往往意味着运维人员最头疼的 **“JAR Hell（依赖地狱）”**：Delta Connector、Iceberg Runtime、AWS Glue SDK、Hadoop S3A、Guava、Jackson 的版本号只要有一个对不上，作业启动直接 `NoSuchMethodError` 或 `ClassNotFoundException`。
+在传统 Spark 及混合加速器（Comet / Auron）体系里，接入 Lakehouse 往往意味着运维人员最头疼的 **“JAR Hell（依赖地狱）”**：Delta Connector、Iceberg Runtime、AWS Glue SDK（软件开发工具包）、Hadoop S3A、Guava、Jackson 的版本号只要有一个对不上，作业启动直接 `NoSuchMethodError` 或 `ClassNotFoundException`。
 
 | 对比维度 | 原生 Spark / 混合加速器 | LakeSail（Sail 纯 Rust 湖仓栈） |
 | :--- | :--- | :--- |
 | Delta / Iceberg 读写 | 依赖各自的外部 Java JAR 插件 | 原生全算子化实现（`sail-delta-lake`、`sail-iceberg`） |
 | 多 Catalog 接入 | 需分别打包 Glue / HMS / Unity 插件 | 统一 `sail-catalog` 抽象，开箱内置 **7 大 Catalog** |
-| 对象存储底座 | Hadoop FileSystem（S3A / ABFS / GCS） | 纯 Rust `object_store`，原生异步 I/O 运行时隔离 |
+| 对象存储底座 | Hadoop FileSystem（S3A / ABFS [微软云存储协议] / GCS） | 纯 Rust `object_store`，原生异步 I/O 运行时隔离 |
 | 临时凭证托管 | 各插件实现割裂，配置繁琐 | 引擎级 `VendedObjectStores` + 前缀路由 + Worker 动态拉取 |
 | 跨云与 AI 数据源 | 偏传统对象存储与 HDFS | 覆盖 S3、GCS、Azure、R2、HDFS、HTTP 及 Hugging Face |
-| 缓存体系 | 依赖外置 Alluxio 或商业版特性 | 内置四维 `Moka` 缓存 + Delta/Iceberg 元数据快照缓存 |
+| 缓存体系 | 依赖外置 Alluxio（分布式数据缓存层）或商业版特性 | 内置四维 `Moka` 缓存 + Delta/Iceberg 元数据快照缓存 |
 
 ---
 
@@ -1147,10 +1155,10 @@ LakeSail 在这一层投入了极高的工程密度：用 100% 纯 Rust 从零�
 | Crate | 核心实现 | 适用场景与底层协议 |
 | :--- | :--- | :--- |
 | `sail-catalog-memory` | `MemoryCatalogProvider` | 会话隔离的内存目录（`is_session_local = true`），本地开发与测试默认配置 |
-| `sail-catalog-system` | `SystemCatalogProvider` | 只读 `system.*` 系统表，底层由 `sail-system-store`（内存或 `fjall` LSM 磁盘）支撑，可 SQL 查会话/作业/指标 |
+| `sail-catalog-system` | `SystemCatalogProvider` | 只读 `system.*` 系统表，底层由 `sail-system-store`（内存或 `fjall` LSM [日志结构合并树] 磁盘）支撑，可 SQL 查会话/作业/指标 |
 | `sail-catalog-glue` | `GlueCatalogProvider` | 对接 AWS Glue Data Catalog（基于纯 Rust `aws-sdk-glue`） |
 | `sail-catalog-hms` | `HmsCatalogProvider` | 对接传统 Apache Hive Metastore（基于纯 Rust `sail-thrift` + `sail-common-hms`） |
-| `sail-catalog-iceberg` | `IcebergRestCatalogProvider` | 对接标准 Iceberg REST Catalog（支持 OAuth2、Scan Planning、Vended Credentials） |
+| `sail-catalog-iceberg` | `IcebergRestCatalogProvider` | 对接标准 Iceberg REST Catalog（支持 OAuth2 [开放授权认证协议]、Scan Planning、Vended Credentials） |
 | `sail-catalog-unity` | `UnityCatalogProvider` | 对接 Databricks Unity Catalog（支持 Delta 托管提交与 Vended Credentials） |
 | `sail-catalog-onelake` | `OneLakeCatalogProvider` | 对接 Microsoft Fabric OneLake Catalog |
 
@@ -1192,14 +1200,14 @@ Sail 在湖仓引擎设计上有一个非常惊艳的架构突破：**它没有�
 通过 `DeltaPhysicalPlanner`（覆盖 `plan_delete`、`plan_delete_mor`、`plan_update`、`plan_merge`、`plan_merge_mor`），Sail 原生补齐了 Delta Lake 协议的众多现代核心特性：
 - **COW 与 MOR 双模式行级变更**：支持传统的 Copy-on-Write（重写受影响文件）以及现代 **Merge-on-Read**（通过 `DeletionVectorRowsWriterExec` 仅写轻量级 Roaring Bitmap 删除向量，大幅降低小比例更新/删除时的写放大）；
 - **元数据秒答聚合**：`DeltaMetadataAggregateRewriter` 识别 `SELECT COUNT(*) FROM delta_table` 这类纯聚合查询，编排 `DeltaMetadataStatsExec` 从活跃 `Add` 动作的 `numRecords` 统计中计算精确行数（并扣除 Deletion Vector 删除基数；若任一活跃文件缺失 `numRecords` 统计则自动回退扫描 Parquet，绝不返回错误估算）；
-- **全套湖仓运维与增量能力**：原生支持 **Change Data Feed**（CDF 增量变更流）、**Liquid Clustering**、表克隆、`OPTIMIZE` 小文件合并（`DeltaOptimizeRewriteExec`）以及 `VACUUM` 过期文件清理（`DeltaMaintenanceExec`）；
-- **跨查询快照缓存（`DeltaSnapshotCache`）**：默认全局开启（`execution.delta_snapshot_cache.type = "global"`，TTL 1800 秒，最多缓存 256 个快照）。关键细节在于**绝不返回脏数据**——每次复用缓存快照前，都会先向 Catalog 托管提交或 `_delta_log` 校验最新版本号，若表已更新则只做增量重放。
+- **全套湖仓运维与增量能力**：原生支持 **Change Data Feed**（CDF 增量变更流）、**Liquid Clustering**（自适应动态聚簇布局，免手工静态分区）、表克隆、`OPTIMIZE` 小文件合并（`DeltaOptimizeRewriteExec`）以及 `VACUUM` 过期文件清理（`DeltaMaintenanceExec`）；
+- **跨查询快照缓存（`DeltaSnapshotCache`）**：默认全局开启（`execution.delta_snapshot_cache.type = "global"`，TTL [缓存存活过期时间] 1800 秒，最多缓存 256 个快照）。关键细节在于**绝不返回脏数据**——每次复用缓存快照前，都会先向 Catalog 托管提交或 `_delta_log` 校验最新版本号，若表已更新则只做增量重放。
 
 ### 3. `sail-iceberg` 原生分布式架构
 
 `sail-iceberg` 采用了与 Delta 对称的纯 Rust 全算子化设计：
 - **完整规范层**：支持 Iceberg Schema、Partition Spec 与全部主流分区变换（`identity`、`bucket`、`truncate`、`year`、`month`、`day`、`hour`、`void`）、Sort Order、Snapshot 以及 View Metadata；
-- **三段式分布式读路径**：`IcebergDiscoveryExec`（解析表元数据与 Manifest List）→ `IcebergManifestScanExec`（分布式并行扫描 Manifest Avro 并基于分区和列统计做文件裁剪）→ `IcebergScanByDataFilesExec`（按数据文件并行读取，并自动合并 **Positional Delete** 位置删除与 **Equality Delete** 等值删除文件）；
+- **三段式分布式读路径**：`IcebergDiscoveryExec`（解析表元数据与 Manifest List）→ `IcebergManifestScanExec`（分布式并行扫描 Manifest Avro [Apache 行式二进制序列化格式] 并基于分区和列统计做文件裁剪）→ `IcebergScanByDataFilesExec`（按数据文件并行读取，并自动合并 **Positional Delete** 位置删除与 **Equality Delete** 等值删除文件）；
 - **事务、血缘与 WAP 写入**：内置 `Transaction`、`IcebergWriter`、Schema Evolution（安全加减改列）、Row Lineage（Iceberg v3 行级血缘特性）以及数据工程极受欢迎的 **WAP**（Write-Audit-Publish，先写入审计分支验证数据质量，校验通过后再原子发布到主分支）；
 - **不可变元数据缓存（`IcebergMetadataCache`）**：默认全局开启（`execution.iceberg_metadata_cache.type = "global"`，TTL 1800 秒，上限 1024 条）。由于 Iceberg 的 Metadata JSON、Manifest List 和 Manifest Avro 一经写入即**永久不可变**，缓存命中率极高且天然无脏读风险。
 
@@ -1248,7 +1256,7 @@ Sail 用一套极其优雅的机制打通了单机与分布式集群的临时凭
 | **1. 目录列举缓存** | `MokaFileListingCache`；`execution.file_listing_cache.*` | 默认 `none`；TTL 1800s，上限 10,000 条 | 避免重复 `LIST` 目录；通过 `ListingCacheGuard` 在 Sail 内部写表/DDL 后自动失效对应前缀（默认关闭以防外部并发写入不可见） |
 | **2. 文件元数据缓存** | `MokaFileMetadataCache`；`parquet.file_metadata_cache.*` | 默认 `global`；TTL 1800s，容量默认不限（`size_limit = 0`） | 缓存 Parquet Footer 与 Page Index；**警告：百万文件级大表长期查询若保持 `size_limit = 0` 可能引发内存持续增长甚至 OOM，生产环境应显式设置字节上限（如 2~4 GiB）** |
 | **3. 列统计信息缓存** | `MokaFileStatisticsCache`；`parquet.file_statistics_cache.*` | 默认 `global`；TTL 1800s，上限 10,000 条 | 缓存文件级列 Min/Max/Null 统计，加速重复规划阶段的 `JoinReorder` 代价估算与文件剪枝 |
-| **4. 热点字节区间缓存** | `MokaFileRangeCache`；`parquet.file_range_cache.*` | 默认 `global`；TTL 1800s，总上限 256 MiB，单条上限 16 MiB | 缓存高频 Parquet 列数据块；结合 Moka 自身抗扫描的 W-TinyLFU 准入策略与单条 16 MiB 上限，防止一次性大扫描冲刷热维度表 |
+| **4. 热点字节区间缓存** | `MokaFileRangeCache`；`parquet.file_range_cache.*` | 默认 `global`；TTL 1800s，总上限 256 MiB，单条上限 16 MiB | 缓存高频 Parquet 列数据块；结合 Moka 自身抗扫描的 W-TinyLFU（兼顾频率与时间局部性的现代缓存准入算法）策略与单条 16 MiB 上限，防止一次性大扫描冲刷热维度表 |
 
 > **集群模式缓存提示**：以上四层 `Moka` 缓存均为**进程级内存缓存**（即每个 Worker 各自持有独立的 256 MiB 字节区间缓存）。在多 Worker 集群中，若未做缓存亲和性调度，重复扫描同一大表时命中率会随 Worker 数量增加而有所稀释。
 
@@ -1260,10 +1268,10 @@ Sail 用一套极其优雅的机制打通了单机与分布式集群的临时凭
 
 这套纯 Rust Lakehouse 栈开箱即用、零依赖冲突，但在企业落地时有两个边界必须提前评估：
 
-1. **老旧私有表格式与 Java SerDe**：如果你的遗留数仓重度依赖 Apache Hudi、老版本 Hive ACID 事务表，或者历史积累的自定义 Java `InputFormat` / `SerDe` JAR 包，纯 Rust 引擎目前无法直接加载这些 JVM 插件，建议先将核心表迁移到标准 Delta Lake、Apache Iceberg 或 Parquet。
+1. **老旧私有表格式与 Java SerDe**：如果你的遗留数仓重度依赖 Apache Hudi（主打近实时更新的开源湖仓表格式）、老版本 Hive ACID 事务表，或者历史积累的自定义 Java `InputFormat` / `SerDe` JAR 包，纯 Rust 引擎目前无法直接加载这些 JVM 插件，建议先将核心表迁移到标准 Delta Lake、Apache Iceberg 或 Parquet。
 2. **多引擎并发写入时的缓存一致性**：
-   - 对于 **Delta Lake / Iceberg 表**，由于底层数据文件不可变且每次查询都会重新校验最新快照版本号，即使外部 Spark/Flink 集群同时在后台写入，也能保证强一致，可以放心保持快照缓存和元数据缓存开启；
-   - 对于 **裸 Parquet/CSV 目录**，元数据/统计/字节区间缓存依赖对象 ETag/mtime 变化自动失效，而发现新文件或原地覆写前提是 **`execution.file_listing_cache` 保持默认关闭（`none`）**；若为追求极致列目录加速手动开启了它，务必根据外部写入频率设置较短 `ttl`（如 60 秒），接受 TTL 内的最终一致性。
+   - 对于 **Delta Lake / Iceberg 表**，由于底层数据文件不可变且每次查询都会重新校验最新快照版本号，即使外部 Spark/Flink（开源流批一体实时计算引擎）集群同时在后台写入，也能保证强一致，可以放心保持快照缓存和元数据缓存开启；
+   - 对于 **裸 Parquet/CSV 目录**，元数据/统计/字节区间缓存依赖对象 ETag（文件内容哈希标签）/mtime（最后修改时间）变化自动失效，而发现新文件或原地覆写前提是 **`execution.file_listing_cache` 保持默认关闭（`none`）**；若为追求极致列目录加速手动开启了它，务必根据外部写入频率设置较短 `ttl`（如 60 秒），接受 TTL 内的最终一致性。
 
 ---
 
@@ -1311,7 +1319,7 @@ Sail 用一套极其优雅的机制打通了单机与分布式集群的临时凭
 2. **Stage 级血缘重算**：某台 Worker 宕机导致它本地保存的上游 Shuffle 文件丢失，调度器沿着 DAG 血缘图只精准重算缺失的那几个上游分区。
 3. **推测执行（Speculative Execution）**：某个“慢节点（Straggler）”因为宿主机邻居抢占 CPU 或坏盘跑得比同批任务慢 5 倍，调度器在另一台健康机器上起一个“影子副本”赛跑，谁先算完取谁。
 4. **Driver 高可用（Driver HA）**：控制中心本身宕机后，能从持久化状态恢复作业而不中断长周期任务。
-5. **流计算状态检查点（Stateful Checkpointing）**：永不停机的流作业定期把聚合中间状态（如过去 7 天的去重 UV）增量持久化到对象存储，重启后精确从断点续跑，保证端到端 **Exactly-Once（精确一次）**。
+5. **流计算状态检查点（Stateful Checkpointing）**：永不停机的流作业定期把聚合中间状态（如过去 7 天的去重 UV [独立访客数]）增量持久化到对象存储，重启后精确从断点续跑，保证端到端 **Exactly-Once（精确一次）**。
 
 ---
 
@@ -1360,10 +1368,10 @@ Sail 并非完全“静态死板”。在第 02 篇中我们看到，为了解�
 ### 3. 流计算现状：`SendableRecordBatchStream` 的批流一体基因
 
 打开 `crates/sail-spark-connect/src/streaming.rs`，可以看到 Sail 当前对 Spark Structured Streaming 的实现非常克制：
-- `StreamingQuery` 把后台监控挂在 `runtime.primary()`（保证随时能毫秒级响应 `stop()` 和 `status()` 控制命令），把实际数据拉取循环挂在 `runtime.compute()` 上，不断轮询 `SendableRecordBatchStream` 并把异常通过 `watch::channel` 暴露给客户端；
+- `StreamingQuery` 把后台监控挂在 `runtime.primary()`（保证随时能毫秒级响应 `stop()` 和 `status()` 控制命令），把实际数据拉取循环挂在 `runtime.compute()` 上，不断轮询 `SendableRecordBatchStream` 并把异常通过 `watch::channel`（Tokio 状态广播通道，读取端总能获取最新状态）暴露给客户端；
 - 配合 `sail-logical-plan/src/streaming/` 中的流适配节点（`StreamSourceAdapterNode`、`StreamFilterNode`、`StreamLimitNode`、`StreamCollectorNode`），目前已经可以流畅运行无状态流式过滤、投影、Socket/Rate/Console 管道测试以及轻量流式写入。
 
-但要真正胜任生产级实时数仓，还缺少最硬核的 **分布式有状态流计算底座**：事件时间水位线（Watermark）、滚动/滑动/会话窗口状态聚合、流流 Join、增量状态检查点（State Checkpointing）以及支持幂等/两阶段提交的端到端精确一次 Sink。
+但要真正胜任生产级实时数仓，还缺少最硬核的 **分布式有状态流计算底座**：事件时间水位线（Watermark）、滚动/滑动/会话窗口状态聚合、流流 Join、增量状态检查点（State Checkpointing）以及支持幂等/两阶段提交的端到端精确一次 Sink（流管道的最终数据输出端）。
 
 好消息是，因为整个 DataFusion 和 Sail 执行内核底层天然就是 **异步拉取式记录批次流（`SendableRecordBatchStream`）**，而非仅围绕传统微批 RDD 构建的批执行模型，未来在其上嫁接低延迟持续流或微批状态机，架构阻力相对较小！
 
@@ -1374,7 +1382,7 @@ Sail 在 `runtime.memory_pool` 中提供了三种模式：
 - **`greedy`（实验性，默认上限 64 GiB）**：先到先得，达到上限后触发算子磁盘溢写或报错；
 - **`fair`（实验性，默认上限 64 GiB）**：在并发算子间公平切分内存预算，防止单个贪婪算子饿死同进程内的其他算子。
 
-当触发磁盘溢写时，临时文件以 Arrow IPC 流格式写入 `runtime.temporary_files.paths`（支持多块本地 NVMe SSD 目录条带化打散，默认总上限 64 GiB，支持 `uncompressed`、`lz4_frame`、`zstd` 压缩）。
+当触发磁盘溢写时，临时文件以 Arrow IPC 流格式写入 `runtime.temporary_files.paths`（支持多块本地 NVMe [基于高速通道的超低延迟] SSD 目录条带化打散，默认总上限 64 GiB，支持 `uncompressed`、`lz4_frame`、`zstd` 压缩）。
 
 但必须诚实指出两点限制：
 1. 内存池和临时文件溢写目前仍标记为 `experimental: true`；
@@ -1384,7 +1392,7 @@ Sail 在 `runtime.memory_pool` 中提供了三种模式：
 
 ## 四、面向系统工程师：基于 Sail 深耕的五大高价值架构方向
 
-如果你正在评估基于 LakeSail 做企业内部二次开发，或者希望向开源社区贡献具有里程碑意义的 PR，下面这 **五个架构方向** 不仅痛点最真实、技术壁垒最高，而且在 Sail 现有代码库里都能找到非常清晰的切入骨架：
+如果你正在评估基于 LakeSail 做企业内部二次开发，或者希望向开源社区贡献具有里程碑意义的 PR（Pull Request，代码合并请求），下面这 **五个架构方向** 不仅痛点最真实、技术壁垒最高，而且在 Sail 现有代码库里都能找到非常清晰的切入骨架：
 
 ```text
   [ 基于 LakeSail 继续深耕的五大高价值架构方向 ]
@@ -1415,14 +1423,14 @@ Sail 在 `runtime.memory_pool` 中提供了三种模式：
 
 - **核心设计蓝图**：
   1. **自适应检查点退化**：当集群检测到 Spot 节点回收率升高或作业预估耗时超过阈值时，自动在长链条 `TaskRegion` 的关键中间 Stage 插入 Storage / Celeborn 阻塞屏障，把故障重算半径从“整条流水线”缩小到“单个 Stage”；
-  2. **慢节点推测执行**：在 `TaskAssigner` 中统计同 Stage 已完成分区的 P75 耗时；当剩余极少数 Task 耗时超过 P75 的 2~3 倍且集群有空闲槽位时，在其他健康 Worker 上启动推测 Attempt，先完成者采纳结果并取消慢副本；
+  2. **慢节点推测执行**：在 `TaskAssigner` 中统计同 Stage 已完成分区的 P75（第 75 百分位数）耗时；当剩余极少数 Task 耗时超过 P75 的 2~3 倍且集群有空闲槽位时，在其他健康 Worker 上启动推测 Attempt，先完成者采纳结果并取消慢副本；
   3. **Driver 状态持久化**：将 `JobGraph` 与已完成 Stage 的 Shuffle 元信息定期快照到外部轻量存储，允许新拉起的 Driver Pod 接管长周期作业。
 
 ### 方向 3：构建纯 Rust 工业级有状态 Structured Streaming
 
 - **核心设计蓝图**：
   一个极有意思的细节是，Sail 根目录 `Cargo.toml` 已经引入了纯 Rust 嵌入式 LSM-Tree 存储引擎 **`fjall = "3.1.12"`**（目前用于 `sail-system-store` 的磁盘持久化后端）！
-  以单机嵌入式 LSM 引擎 `fjall` 替代 RocksDB，再结合 **Key-Group 状态分区**（确保流作业扩缩容时状态可按 Key-Group 在新旧 Worker 间重新路由）与对象存储增量 Checkpoint（定时将 SSTable 增量上传至 S3/GCS），即可在 `sail-execution` 与 `sail-logical-plan/src/streaming/` 之上补齐：
+  以单机嵌入式 LSM 引擎 `fjall` 替代 RocksDB，再结合 **Key-Group 状态分区**（确保流作业扩缩容时状态可按 Key-Group 在新旧 Worker 间重新路由）与对象存储增量 Checkpoint（定时将 SSTable [LSM 树持久化磁盘的有序键值文件] 增量上传至 S3/GCS），即可在 `sail-execution` 与 `sail-logical-plan/src/streaming/` 之上补齐：
   - 事件时间 Watermark 传播与迟到数据丢弃；
   - 分布式键控状态算子（窗口聚合、流式去重、流流 Join）；
   - 与 `sail-delta-lake` / `sail-iceberg` 事务日志联动的两阶段提交（2PC）精确一次 Sink。
@@ -1432,7 +1440,7 @@ Sail 在 `runtime.memory_pool` 中提供了三种模式：
 
 - **核心设计蓝图**：
   Python 社区目前围绕无锁并发有两条演进路线，各有现实约束：
-  - **自由线程模式（Free-Threaded / No-GIL，PEP 703 / PEP 779）**：Python 3.13t 为实验性，3.14t 转为正式支持；在 `sail-python-udf` 与 `PyO3` 中适配自由线程构建（需要生态提供对应的 `cp313t` / `cp314t` 二进制 wheel），是最具前景的主流方向；
+  - **自由线程模式（Free-Threaded / No-GIL，PEP 703 / PEP 779）**：Python 3.13t 为实验性，3.14t 转为正式支持；在 `sail-python-udf` 与 `PyO3` 中适配自由线程构建（需要生态提供对应的 `cp313t` / `cp314t` 二进制 wheel [Python 预编译二进制安装包]），是最具前景的主流方向；
   - **独立子解释器（PEP 684 / PEP 734）**：虽可实现每分区独立 GIL，但目前 NumPy、PyArrow 和 Pandas 等主流 C 扩展普遍尚不支持多子解释器，工程落地受限较大。
   一旦自由线程生态成熟，单台多核 Worker 即可在保留 Arrow 零拷贝的前提下，让纯 Python UDF 也跑满全部 CPU 核心。
 
@@ -1448,7 +1456,7 @@ Sail 在 `runtime.memory_pool` 中提供了三种模式：
 
 | 业务场景画像 | 当前建议 | 核心理由 |
 | :--- | :--- | :--- |
-| 交互式 BI / Ad-hoc SQL（Flight SQL / Spark SQL） | **立刻落地** | 几毫秒规划延迟 + 四维缓存 + 零 JVM 冷启动，体验降维打击 |
+| 交互式 BI / Ad-hoc SQL（临时即席探索查询；Flight SQL / Spark SQL） | **立刻落地** | 几毫秒规划延迟 + 四维缓存 + 零 JVM 冷启动，体验降维打击 |
 | 中大规模 Parquet / Delta / Iceberg 批处理 ETL（几十 GB ~ 数 TB） | **立刻试点并逐步切流** | 显著的算力与成本优势（视负载可达数倍级降本）；大 Shuffle 搭配 Celeborn / Storage 稳健运行 |
 | 特征工程、Pandas / Arrow UDF、批量 AI 推理 | **强烈推荐落地** | 进程内零拷贝彻底消除序列化瓶颈，K8s 弹性极佳 |
 | 重度依赖 Java/Scala UDF 或老旧 Hive SerDe 的遗留数仓 | **暂不替换（或先解耦改造）** | 无 JVM 无法加载 JAR 插件，需先转为 SQL 或 Python UDF |
@@ -1496,6 +1504,8 @@ LakeSail 在生产环境中最常见的部署形态分为三大拓扑（需注�
     特点: 毫秒级规划 + 全局缓存 + 3600s 会话超时 (flight timeout)
 ```
 
+> **图注（首次出现术语速览）**：`CI`（Continuous Integration）指持续集成自动化测试流水线；`Airflow` 为开源工作流编排调度平台；`kube-rs` 是 Rust 的 Kubernetes 客户端库；`Tableau / Superset` 为常见 BI 可视化报表工具。
+
 ### 1. Driver 资源规划公式（彻底告别 32 GB JVM Driver）
 
 在原生 Spark 里，Driver 动辄要配 16~32 GB 内存来扛 Catalyst 对象树、大表日志重放和广播收集。而在 Sail 中：
@@ -1504,7 +1514,7 @@ LakeSail 在生产环境中最常见的部署形态分为三大拓扑（需注�
 - Driver 主要内存消耗来自：**多租户并发会话状态 + 四层 `Moka` 对象存储缓存（尤其是元数据与统计缓存）+ 表格式快照缓存（`delta_snapshot_cache`、`iceberg_metadata_cache`）+ 可选内存版系统表（`sail-system-store`）+ `collect()` 回传缓冲**。
 
 **推荐基线**：
-- 中小规模集群（≤ 20 个并发会话、≤ 32 个 Worker）：**2~4 vCPU，4~8 GiB RAM**；
+- 中小规模集群（≤ 20 个并发会话、≤ 32 个 Worker）：**2~4 vCPU，4~8 GiB RAM（物理内存）**；
 - 高并发多租户 BI / 大规模集群（50+ 并发会话、数百张万文件大表）：**4~8 vCPU，16 GiB RAM**，并将系统表后端切为磁盘 `fjall`（`SAIL_CATALOG__SYSTEM__STORE=disk` + `SAIL_CATALOG__SYSTEM__DISK__PATH=/var/lib/sail/sys`），同时为 `parquet.file_metadata_cache.size_limit` 设置明确上限（如 2~4 GiB），避免元数据缓存无限增长。
 
 ### 2. Worker 资源与内存预算拆解公式
@@ -1522,10 +1532,10 @@ LakeSail 在生产环境中最常见的部署形态分为三大拓扑（需注�
      - Flight 模式建议设为容器内存的 **45%~50%**（约 **15 GiB**）；Storage / Celeborn 模式建议设为 **60%~65%**（约 **20 GiB**）；
      - **重要边界**：`fair` 内存池仅约束支持记账的 DataFusion 算子，且为**进程级而非租户级隔离**；它**不统计**嵌入式 Python UDF 堆内存、进程内 `file_metadata_cache` / `file_statistics_cache`、Flight/Celeborn 网络接收缓冲以及 `shuffle_write_buffer_size × slots`（32 MiB × 8 = 256 MiB）。
    - **Parquet 字节区间缓存**（`parquet.file_range_cache.size_limit`）：默认 **256 MiB**（热维度表密集场景可调至 1~2 GiB，相应扣减算子内存池）；
-   - **未计账组件与 `mimalloc` 安全余量**：预留 **15%~20%**（约 **5~6 GiB**），覆盖 Python 堆、元数据缓存、网络缓冲与 OS 开销，确保容器 RSS 绝不撞上 K8s cgroup `memory.limit` 触发 Exit Code 137。
+   - **未计账组件与 `mimalloc` 安全余量**：预留 **15%~20%**（约 **5~6 GiB**），覆盖 Python 堆、元数据缓存、网络缓冲与 OS 开销，确保容器 RSS 绝不撞上 K8s cgroup `memory.limit` 触发 Exit Code 137（进程收到 `SIGKILL` 被强杀的退出码，K8s 中通常代表 OOM）。
 3. **本地 NVMe 溢写盘与 K8s 临时存储规划**：
-   - 为 Worker 挂载高速本地临时卷（Kubernetes `emptyDir` 或本地 NVMe），通过 `SAIL_RUNTIME__TEMPORARY_FILES__PATHS='["/mnt/nvme0/sail-tmp"]'` 指定路径；
-   - **K8s 必看**：`emptyDir` 溢写占用会直接计入 Pod 的 `ephemeral-storage` 配额，超限时会被 kubelet 直接驱逐，务必显式设置 `sizeLimit`（且切勿设 `medium: Memory`，否则会计入容器内存限额！）；
+   - 为 Worker 挂载高速本地临时卷（Kubernetes `emptyDir` [随 Pod 创建与销毁的临时本地卷] 或本地 NVMe），通过 `SAIL_RUNTIME__TEMPORARY_FILES__PATHS='["/mnt/nvme0/sail-tmp"]'` 指定路径；
+   - **K8s 必看**：`emptyDir` 溢写占用会直接计入 Pod 的 `ephemeral-storage`（容器临时存储）配额，超限时会被 kubelet（K8s 节点代理进程）直接驱逐，务必显式设置 `sizeLimit`（且切勿设 `medium: Memory`，否则会计入容器内存限额！）；
    - `max_size` 设为挂载卷可用空间的 80%（默认 64 GiB），并将 `compression` 从默认 `uncompressed` 改为 **`lz4_frame`**（通常可节省约 1.5~2.5 倍磁盘空间与 I/O，视数据特征而定）。
 
 ### 3. `mimalloc` v3 内存分配器调优要点
@@ -1538,7 +1548,7 @@ Sail 通过 `sail-mimalloc` 将全局分配器静态替换为微软的 **mimallo
 
 ## 二、核心配置与调优矩阵（`SAIL_*` 全核对清单）
 
-LakeSail 使用 `figment` 加载进程级配置：先读内置默认值，再叠加环境变量（部分兼容项如 `spark.sql.parquet.binaryAsString`、`spark.sql.ansi.enabled` 可在会话内通过 `spark.conf.set(...)` 覆盖）。**极其关键的映射规则**（直接来自 `sail-common/src/config/application.rs`）：
+LakeSail 使用 `figment`（Rust 分层配置加载库）加载进程级配置：先读内置默认值，再叠加环境变量（部分兼容项如 `spark.sql.parquet.binaryAsString`、`spark.sql.ansi.enabled` 可在会话内通过 `spark.conf.set(...)` 覆盖）。**极其关键的映射规则**（直接来自 `sail-common/src/config/application.rs`）：
 - 所有配置环境变量统一以 **`SAIL_`** 开头；
 - 配置键中的点号 `.` 必须替换为 **双下划线 `__`**（例如 `cluster.shuffle_backend.type` → `SAIL_CLUSTER__SHUFFLE_BACKEND__TYPE`）。
 
@@ -1581,7 +1591,7 @@ LakeSail 使用 `figment` 加载进程级配置：先读内置默认值，再叠
 ### 1. 内置可观测性：OpenTelemetry + `system.*` 系统表
 
 Sail 原生内置了两套互补的观测武器，零第三方 Agent 侵入：
-- **OpenTelemetry 全信号导出**：配置 `SAIL_TELEMETRY__EXPORTER__OTLP__SIGNALS='["traces","metrics","logs"]'` 与 `endpoint`，即可把 `fastrace` 自动跨 Actor 透传的分布式 Span 树与指标日志分别对接到对应后端（Traces → Jaeger / Tempo，Metrics → 开启 OTLP Receiver 的 Prometheus / Grafana，Logs → Loki 等）。
+- **OpenTelemetry 全信号导出**：配置 `SAIL_TELEMETRY__EXPORTER__OTLP__SIGNALS='["traces","metrics","logs"]'` 与 `endpoint`，即可把 `fastrace` 自动跨 Actor 透传的分布式 Span 树与指标日志分别对接到对应后端（Traces → Jaeger / Tempo [分布式链路追踪系统]，Metrics → 开启 OTLP Receiver 的 Prometheus [时序指标库] / Grafana [可视化看板]，Logs → Loki [日志聚合系统] 等）。
 - **`system.*` 只读系统表**：开启 `SAIL_TELEMETRY__EXPORTER__SYSTEM__SIGNALS='["metrics"]'`，即可直接用 SQL 查询当前集群的活跃会话、作业事件、配置变更与指标采样（默认存内存，长运行服务建议配置 `catalog.system.store = "disk"` 与 `catalog.system.disk.path` 落盘到内置 `fjall` LSM 引擎）。
 
 ### 2. 五大高频线上故障排障剧本
@@ -1618,7 +1628,7 @@ Sail 原生内置了两套互补的观测武器，零第三方 Agent 侵入：
      - 若为宽表，调小 `execution.batch_size`（如降至 `2048`）与 `worker_task_slots`（如减半）。
 
 #### 故障五：Delta / Iceberg Catalog 鉴权失败或读到陈旧文件列表
-- **典型现象**：Worker 报 `403 Forbidden` 访问 S3，或外部 Spark 刚写入裸 Parquet 目录的新文件 Sail 查不到。
+- **典型现象**：Worker 报 `403 Forbidden`（HTTP 无访问权限错误）访问 S3，或外部 Spark 刚写入裸 Parquet 目录的新文件 Sail 查不到。
 - **排障步骤**：
   1. **凭证路由排查**：使用 Unity Catalog 或 Iceberg REST 时，确认 Catalog 已开启 Vended Credentials 且表命名空间格式规范（避免手写大小写或省略段名触发命名空间不匹配）；检查 Driver 到 Worker 的内部 gRPC 网络通畅，确保 `vended/worker.rs` 能正常拉取与刷新 STS Token；
   2. **缓存一致性排查**：Delta/Iceberg 表由于 `delta_snapshot_cache` 与 `iceberg_metadata_cache` 均按版本号做键并在每次查询时重新解析最新提交指针，不会读脏；若是**裸目录 Parquet**，检查是否手动开启了 `execution.file_listing_cache.type = "global"` 且 `ttl` 过长，调短 `ttl`（如 60 秒）或设回 `none` 即可立刻恢复强一致。
@@ -1665,13 +1675,13 @@ Spark Connect 是客户端-服务端解耦协议，它只传递**声明式关系
 - **流计算边界**：轻量无状态 ETL 可直接用 Sail；需要长周期 Watermark 与复杂状态聚合的实时链路继续交由 Flink 或原生 Spark Streaming 承接，批流通过同一套 Delta/Iceberg 湖仓表无缝互通。
 
 ### Q9：为什么 Sail 刻意选用 `mimalloc` v3 且在根目录禁用 `unwrap` / `panic`？
-- **选 `mimalloc` v3**：列式向量化引擎每秒都在成千上万次地分配和跨线程释放数 KB 到数 MB 的 Arrow 缓冲区（典型生产者在 `compute` 线程分配、消费者在 `io`/Flight 线程释放）。glibc `malloc` 的多 Arena 机制在这种跨线程释放模式下极易产生严重内存碎片、RSS 只涨不跌；`mimalloc` 专为跨线程零锁释放优化，内存复用率与归还速度遥遥领先。
-- **Workspace 级 Clippy 规则 `deny(unwrap_used, expect_used, panic)`**：虽然 Clippy 静态检查不能拦截数组越界、算术溢出或上游第三方依赖内部的 panic，但它把业务代码里最容易随手留下的炸弹挡在了代码合入之前；配合 Tokio 在异步任务边界捕获 panic（默认 unwind 而非 `panic = "abort"`）并安全转为错误返回，大幅提升了多租户共享服务的稳定性。
+- **选 `mimalloc` v3**：列式向量化引擎每秒都在成千上万次地分配和跨线程释放数 KB 到数 MB 的 Arrow 缓冲区（典型生产者在 `compute` 线程分配、消费者在 `io`/Flight 线程释放）。glibc `malloc` 的多 Arena（为减少锁竞争划分的独立内存分配区）机制在这种跨线程释放模式下极易产生严重内存碎片、RSS 只涨不跌；`mimalloc` 专为跨线程零锁释放优化，内存复用率与归还速度遥遥领先。
+- **Workspace 级 Clippy 规则 `deny(unwrap_used, expect_used, panic)`**：虽然 Clippy 静态检查不能拦截数组越界、算术溢出或上游第三方依赖内部的 panic，但它把业务代码里最容易随手留下的炸弹挡在了代码合入之前；配合 Tokio 在异步任务边界捕获 panic（默认 unwind [沿调用栈释放资源并允许捕获] 而非 `panic = "abort"`）并安全转为错误返回，大幅提升了多租户共享服务的稳定性。
 
 ### Q10：公司有几百个存量 PySpark 作业，迁移到 LakeSail 的最低风险路线图是什么？
 推荐 **四步渐进式灰测迁移法**：
 1. **静态摸底**：先用 Spark-to-Sail 兼容性扫描器扫一遍代码仓，把作业按“零修改可迁（纯 SQL / DataFrame / Pandas UDF）”、“轻改造可迁（少量方言调整）”和“暂留 Spark（Java UDF / 有状态流）”分成三档；
-2. **本地影子验证**：在 CI 里用 `pip install pysail` 跑 `local` / `local-cluster` 模式，对第一档作业做数据结果逐行 Diff（注意浮点精度与 `NaN` 排序对齐）；
+2. **本地影子验证**：在 CI 里用 `pip install pysail` 跑 `local` / `local-cluster` 模式，对第一档作业做数据结果逐行 Diff（差异比对，注意浮点精度与 `NaN` 排序对齐）；
 3. **非核心批处理与 BI 先行**：将每日离线报表、特征预处理和 BI Flight SQL 接入 K8s Sail 集群，验证内存预算、缓存命中率与实际云账单降幅（典型 CPU/Shuffle 密集型批处理常见 50%~80% 的云算力成本下降）；
 4. **重型 ETL 接入 Celeborn**：针对百 GB~TB 级核心数仓作业，接入现有或新建的 Apache Celeborn 集群，配置 `fair` 内存池与 OTLP 监控告警后稳步切流。
 

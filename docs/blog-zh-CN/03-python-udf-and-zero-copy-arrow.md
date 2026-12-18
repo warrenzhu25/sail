@@ -1,6 +1,6 @@
 # 03 告别 PySpark 序列化噩梦：Rust 进程内嵌入 Python 与 Arrow 零拷贝深度解析
 
-在真实的数仓清洗、特征工程与 AI 批量推理场景中，纯 SQL 永远不可能包打天下：你经常需要用 Python 正则清洗半结构化文本、调用 NumPy / SciPy 计算统计特征、或者在分布式数据流里批量运行一个轻量级 ONNX / PyTorch 模型。
+在真实的数仓清洗、特征工程与 AI 批量推理场景中，纯 SQL 永远不可能包打天下：你经常需要用 Python 正则清洗半结构化文本、调用 NumPy / SciPy 计算统计特征、或者在分布式数据流里批量运行一个轻量级 ONNX（开放神经网络交换模型格式） / PyTorch（主流开源深度学习框架）模型。
 
 但在传统 PySpark 工程师的记忆里，有一条流传十年的血泪铁律：**“能用内置 SQL 表达的，绝对不要写 Python UDF，一写就慢十倍。”**
 
@@ -14,17 +14,17 @@ LakeSail 在 `sail-python-udf` 中彻底重写了这条规则——把 CPython �
 
 假设你要用 Python 对 **1000 万行**数据做特征转换，每行占 64 字节，总数据量约 **640 MB**。
 
-在传统 PySpark 中，JVM Executor 和 Python Worker 是两个完全隔离的操作系统进程，只能通过本地 Loopback Socket 或 Pipe 管道通信：
+在传统 PySpark 中，JVM Executor 和 Python Worker 是两个完全隔离的操作系统进程，只能通过本地 Loopback Socket（本机回环网络套接字）或 Pipe（操作系统进程间管道）通信：
 1. **数据拷贝与编解码**：JVM 需要把 640 MB 数据序列化成字节流（约写入 640 MB），经由内核 Socket 缓冲区拷贝到内核态（+640 MB），再由 Python 进程从内核态拷贝到用户态（+640 MB），再反序列化重建 Python/PyArrow 对象（+640 MB）；
 2. **结果回传**：算完之后，同样的 4 步再原路倒腾回来。
 
-算下来，仅仅为了让 Python 摸到这 640 MB 数据并还回来，操作系统和 CPU 就要额外吞吐 **超过 5 GB（约 8 倍放大）的内存拷贝流量**，外加沉重的系统调用上下文切换（`write`/`read`）与 Pickle / IPC 编解码开销。如果走传统行式 Pickle UDF，大量 CPU 时间全耗在“抄纸条递窗口”上，真正执行业务逻辑的占比极低。
+算下来，仅仅为了让 Python 摸到这 640 MB 数据并还回来，操作系统和 CPU 就要额外吞吐 **超过 5 GB（约 8 倍放大）的内存拷贝流量**，外加沉重的系统调用上下文切换（`write`/`read`）与 Pickle（Python 内置对象序列化协议） / IPC 编解码开销。如果走传统行式 Pickle UDF，大量 CPU 时间全耗在“抄纸条递窗口”上，真正执行业务逻辑的占比极低。
 
 ### 2. Apache Arrow C Data Interface：152 字节/列的零拷贝契约
 
 如果 Rust 和 Python 运行在 **同一个操作系统的虚拟地址空间（同一进程）** 里，且双方底层都采用 **完全相同的 Apache Arrow 列式内存布局**，情况会发生质变。
 
-**Arrow C Data Interface** 是 Apache Arrow 定义的一套跨语言 ABI 标准，核心只有两个固定大小的 C 结构体（在 64 位平台上每列一对共 **152 字节**，与数据行数完全无关）：
+**Arrow C Data Interface** 是 Apache Arrow 定义的一套跨语言 ABI（二进制级接口规范，约定结构体内存布局与调用规则）标准，核心只有两个固定大小的 C 结构体（在 64 位平台上每列一对共 **152 字节**，与数据行数完全无关）：
 - **`ArrowSchema`**（**72 字节**，含 `format`、`name`、`metadata`、`flags`、`n_children`、`children`、`dictionary`、`release`、`private_data`）；
 - **`ArrowArray`**（**80 字节**，含 `length`、`null_count`、`offset`、`n_buffers`、`n_children`、`buffers`、`children`、`dictionary`、`release`、`private_data`）。
 
@@ -42,7 +42,7 @@ LakeSail 在 `sail-python-udf` 中彻底重写了这条规则——把 CPython �
 - 如果你的 UDF 写的是纯 Python `for` 循环逐行拼接字符串，GIL 会全程被锁死，单进程多核无法并行；
 - 如果你的 UDF 调用的是 **PyArrow、NumPy、Pandas 向量化算子、SciPy、ONNX Runtime 或 PyTorch**，这些库的底层 C/C++/Rust 代码在进入密集计算前都会释放 GIL，多个线程可以在同一进程内真正打满全部 CPU 核心！
 
-理解这一点，是后面用好 LakeSail Python UDF 并发调优的关键前提（未来 Python 3.13t/3.14t 的自由线程 PEP 703 也在逐步松绑这一限制，详见第 05 篇）。
+理解这一点，是后面用好 LakeSail Python UDF 并发调优的关键前提（未来 Python 3.13t/3.14t 的自由线程 PEP 703 [Python 增强提案，支持可选关闭 GIL] 也在逐步松绑这一限制，详见第 05 篇）。
 
 ---
 
@@ -52,7 +52,7 @@ LakeSail 在 `sail-python-udf` 中彻底重写了这条规则——把 CPython �
 
 | 方案 | 进程拓扑与传输路径 | 拷贝与并发特征 |
 | :--- | :--- | :--- |
-| **传统 PySpark 行式 UDF** | JVM + 外部 Python 子进程；Socket + Pickle 行式序列化 | 极多次拷贝；多进程独立 GIL，但需维护易泄漏的 Python Daemon 池 |
+| **传统 PySpark 行式 UDF** | JVM + 外部 Python 子进程；Socket + Pickle 行式序列化 | 极多次拷贝；多进程独立 GIL，但需维护易泄漏的 Python Daemon（常驻后台守护进程）池 |
 | **PySpark Pandas / Arrow UDF** | JVM + 外部 Python 子进程；Socket + Arrow IPC 流 | 至少 4 次往返跨界拷贝；多进程独立 GIL，仍需外部 Daemon 池 |
 | **混合加速器（Comet / Auron / Gluten）** | 原生库 → JNI → JVM → Socket → 外部 Python 子进程 | 多一道 JNI 回退桥接，链条反而更长；多进程独立 GIL |
 | **LakeSail（`sail-python-udf`）** | **单一 Rust Worker 内嵌 CPython**；Arrow C Data Interface 指针移交 | **跨语言边界零拷贝**（Arrow→pandas 在含空值/字符串时仍有进程内拷贝）；单进程共享 GIL（向量化 C 扩展释放 GIL），无外部子进程 |
@@ -70,7 +70,7 @@ LakeSail 在 `sail-python-udf` 中把 PySpark 五花八门的 UDF 全部做成�
 | 内部核心结构体 | 对应 PySpark API | 执行与接入方式 |
 | :--- | :--- | :--- |
 | `PySparkUDF` | `@udf`、`@pandas_udf`、Spark 4.0/4.1 `@arrow_udf` | 实现 DataFusion `ScalarUDFImpl`（通过 `with_blocking_python` 内的 `tokio::task::block_in_place` 调用，避免饿死 Tokio 线程池） |
-| `PySparkScalarIterUDF` | 迭代器型 `@pandas_udf(Iterator[Series])` / `@arrow_udf` | 在逻辑分析阶段由 `ExtractScalarIteratorUDF` 提取为独立分区流算子，跨批次复用初始化状态（如只加载一次 ML 模型权重） |
+| `PySparkScalarIterUDF` | 迭代器型 `@pandas_udf(Iterator[Series])` / `@arrow_udf` | 在逻辑分析阶段由 `ExtractScalarIteratorUDF` 提取为独立分区流算子，跨批次复用初始化状态（如只加载一次 ML [机器学习] 模型权重） |
 | `PySparkMapIterUDF` | `df.mapInPandas()` / `df.mapInArrow()` | 通过 `MapPartitionsExec` 驱动，整分区流式映射，支持任意改变行数与输出 Schema |
 | `PySparkGroupMapUDF` | `df.groupBy().applyInPandas()` / `applyInArrow()` | DataFusion 先做高速分布式分组，再将每个分组的 Arrow 批次零拷贝交给 Python |
 | `PySparkCoGroupMapUDF` | `df1.groupBy().cogroup(df2.groupBy()).applyInPandas()` | 双流协同分组后同时零拷贝传入两组数据 |
@@ -79,7 +79,7 @@ LakeSail 在 `sail-python-udf` 中把 PySpark 五花八门的 UDF 全部做成�
 
 ### 2. 跨版本 CloudPickle 反序列化：`PySparkUdfPayload`
 
-当用户在 PySpark 客户端写下一个 `@pandas_udf` 时，客户端并不是把 Python 源码发给服务端，而是用 **`cloudpickle`** 把函数闭包（连同引用的外部变量）序列化成一坨二进制 `command` 字节流，塞进 Spark Connect 的 Protobuf 里发过来。
+当用户在 PySpark 客户端写下一个 `@pandas_udf` 时，客户端并不是把 Python 源码发给服务端，而是用 **`cloudpickle`**（支持序列化函数闭包与动态对象的增强版 Pickle 库）把函数闭包（连同引用的外部变量）序列化成一坨二进制 `command` 字节流，塞进 Spark Connect 的 Protobuf 里发过来。
 
 这里藏着一个极其棘手的工程雷区：**不同版本的 PySpark（3.5、4.0、4.1、4.2、4.3）在 `pyspark.worker.read_udfs` 里约定的二进制帧头格式是不一样的**！如果用 Rust 从头手写一个 `cloudpickle` 解析器，不仅工作量堪比重写半个 Python 解释器，而且 PySpark 每发一个新小版本就会炸。
 
@@ -143,6 +143,8 @@ Sail 在 `sail-python-udf` 中针对两类 UDF 分别设计了安全的运行时
   DataFusion 下游算子 (ReceiverStream<Result<RecordBatch>>)
 ```
 
+> **图注（首次出现术语速览）**：`oneshot` 是一种只能发送一次单值的异步通知通道，常用于传递取消信号。
+
 请仔细品味这套设计里环环相扣的四个工程细节：
 
 1. **专用 OS 线程隔离（`std::thread::spawn`）**：每个流式 Python UDF 实例在独立的操作系统线程中驱动 Python 迭代器，并捕获当前 `compute` Tokio 运行时的 `Handle::current()` 用于拉取上游。哪怕 Python 代码里写了 `time.sleep(10)` 或做重型同步计算，也不会饿死 Tokio 核心调度线程。
@@ -187,11 +189,11 @@ def score_orders(amount: pa.Array, qty: pa.Array) -> pa.Array:
 - **反面做法**：起 1 个 16 核的 Sail Worker Pod，设置 `worker_task_slots = 16`。结果 16 个分区线程同时争抢同一把 GIL，实际 CPU 利用率只能打到 **1 核（约 6%）**，剩下 15 核全部在空转等锁！
 - **正确解法**：
   1. **首选算法向量化**：优先把 `@udf` 改写成 `@arrow_udf` 或 `@pandas_udf`，利用 PyArrow / NumPy / SciPy / 正则 C 扩展在底层自动释放 GIL；
-  2. **K8s 拆分小核多 Pod**：对于确实无法释放 GIL 的纯 Python UDF，由于每个 Worker Pod 内只有 1 把 GIL，应拆分为 **小核数多 Pod**（例如 **1~2 vCPU 的小 Pod**，使 Pod 数量接近目标并发度，吞吐随 Pod/GIL 数量线性扩展；若拆成 4 个 4 核 Pod，纯 Python 仍只能跑满约 4 核）。需注意拆分多 Pod 并非零成本：每个 Pod 会独立加载一份 CPython + PyArrow/Pandas（约 100~300 MB）以及业务模型权重（若有 GB 级 ML 模型需格外核算内存）。
+  2. **K8s 拆分小核多 Pod**：对于确实无法释放 GIL 的纯 Python UDF，由于每个 Worker Pod 内只有 1 把 GIL，应拆分为 **小核数多 Pod**（例如 **1~2 vCPU [虚拟 CPU 核心] 的小 Pod**，使 Pod 数量接近目标并发度，吞吐随 Pod/GIL 数量线性扩展；若拆成 4 个 4 核 Pod，纯 Python 仍只能跑满约 4 核）。需注意拆分多 Pod 并非零成本：每个 Pod 会独立加载一份 CPython + PyArrow/Pandas（约 100~300 MB）以及业务模型权重（若有 GB 级 ML 模型需格外核算内存）。
 
 ### 2. 错误隔离边界变薄与崩溃爆炸半径
 
-由于 Python 和 Rust 共享同一个进程地址空间，普通的 Python 异常（如 `ZeroDivisionError`、`ValueError`）会被 `PyErrExtractor` 安全捕获并转成标准 Spark 异常返回客户端，绝不会弄崩 Worker；但如果用户 UDF 引入了某个存在内存越界 Bug 的第三方 C/C++ 扩展并触发了 **段错误（Segfault / SIGSEGV）**，整个 Rust Worker 进程会立即崩溃退出：
+由于 Python 和 Rust 共享同一个进程地址空间，普通的 Python 异常（如 `ZeroDivisionError`、`ValueError`）会被 `PyErrExtractor` 安全捕获并转成标准 Spark 异常返回客户端，绝不会弄崩 Worker；但如果用户 UDF 引入了某个存在内存越界 Bug 的第三方 C/C++ 扩展并触发了 **段错误（Segfault / SIGSEGV，非法内存访问导致内核强行终止进程）**，整个 Rust Worker 进程会立即崩溃退出：
 - **本地模式（`local`）**：Segfault 会连带杀死 Driver 与整个 Spark Connect 服务进程；
 - **集群模式（`kubernetes-cluster`）**：崩溃会波及该 Worker 上正在同时运行的所有其他任务；若网络未立刻断开，Driver 最长可能等待心跳超时（默认 `worker_heartbeat_timeout_secs = 120` 秒）才摘除故障节点，且一条“毒药 UDF”在触发 `task_max_attempts = 3` 次尝试期间最多可能连续击倒 3 个 Worker。因此引入非托管 C 扩展 UDF 时，建议先在独立环境充分压测，并在集群内隔离专用 Worker 池。
 

@@ -28,7 +28,7 @@
 2. **Stage 级血缘重算**：某台 Worker 宕机导致它本地保存的上游 Shuffle 文件丢失，调度器沿着 DAG 血缘图只精准重算缺失的那几个上游分区。
 3. **推测执行（Speculative Execution）**：某个“慢节点（Straggler）”因为宿主机邻居抢占 CPU 或坏盘跑得比同批任务慢 5 倍，调度器在另一台健康机器上起一个“影子副本”赛跑，谁先算完取谁。
 4. **Driver 高可用（Driver HA）**：控制中心本身宕机后，能从持久化状态恢复作业而不中断长周期任务。
-5. **流计算状态检查点（Stateful Checkpointing）**：永不停机的流作业定期把聚合中间状态（如过去 7 天的去重 UV）增量持久化到对象存储，重启后精确从断点续跑，保证端到端 **Exactly-Once（精确一次）**。
+5. **流计算状态检查点（Stateful Checkpointing）**：永不停机的流作业定期把聚合中间状态（如过去 7 天的去重 UV [独立访客数]）增量持久化到对象存储，重启后精确从断点续跑，保证端到端 **Exactly-Once（精确一次）**。
 
 ---
 
@@ -77,10 +77,10 @@ Sail 并非完全“静态死板”。在第 02 篇中我们看到，为了解�
 ### 3. 流计算现状：`SendableRecordBatchStream` 的批流一体基因
 
 打开 `crates/sail-spark-connect/src/streaming.rs`，可以看到 Sail 当前对 Spark Structured Streaming 的实现非常克制：
-- `StreamingQuery` 把后台监控挂在 `runtime.primary()`（保证随时能毫秒级响应 `stop()` 和 `status()` 控制命令），把实际数据拉取循环挂在 `runtime.compute()` 上，不断轮询 `SendableRecordBatchStream` 并把异常通过 `watch::channel` 暴露给客户端；
+- `StreamingQuery` 把后台监控挂在 `runtime.primary()`（保证随时能毫秒级响应 `stop()` 和 `status()` 控制命令），把实际数据拉取循环挂在 `runtime.compute()` 上，不断轮询 `SendableRecordBatchStream` 并把异常通过 `watch::channel`（Tokio 状态广播通道，读取端总能获取最新状态）暴露给客户端；
 - 配合 `sail-logical-plan/src/streaming/` 中的流适配节点（`StreamSourceAdapterNode`、`StreamFilterNode`、`StreamLimitNode`、`StreamCollectorNode`），目前已经可以流畅运行无状态流式过滤、投影、Socket/Rate/Console 管道测试以及轻量流式写入。
 
-但要真正胜任生产级实时数仓，还缺少最硬核的 **分布式有状态流计算底座**：事件时间水位线（Watermark）、滚动/滑动/会话窗口状态聚合、流流 Join、增量状态检查点（State Checkpointing）以及支持幂等/两阶段提交的端到端精确一次 Sink。
+但要真正胜任生产级实时数仓，还缺少最硬核的 **分布式有状态流计算底座**：事件时间水位线（Watermark）、滚动/滑动/会话窗口状态聚合、流流 Join、增量状态检查点（State Checkpointing）以及支持幂等/两阶段提交的端到端精确一次 Sink（流管道的最终数据输出端）。
 
 好消息是，因为整个 DataFusion 和 Sail 执行内核底层天然就是 **异步拉取式记录批次流（`SendableRecordBatchStream`）**，而非仅围绕传统微批 RDD 构建的批执行模型，未来在其上嫁接低延迟持续流或微批状态机，架构阻力相对较小！
 
@@ -91,7 +91,7 @@ Sail 在 `runtime.memory_pool` 中提供了三种模式：
 - **`greedy`（实验性，默认上限 64 GiB）**：先到先得，达到上限后触发算子磁盘溢写或报错；
 - **`fair`（实验性，默认上限 64 GiB）**：在并发算子间公平切分内存预算，防止单个贪婪算子饿死同进程内的其他算子。
 
-当触发磁盘溢写时，临时文件以 Arrow IPC 流格式写入 `runtime.temporary_files.paths`（支持多块本地 NVMe SSD 目录条带化打散，默认总上限 64 GiB，支持 `uncompressed`、`lz4_frame`、`zstd` 压缩）。
+当触发磁盘溢写时，临时文件以 Arrow IPC 流格式写入 `runtime.temporary_files.paths`（支持多块本地 NVMe [基于高速通道的超低延迟] SSD 目录条带化打散，默认总上限 64 GiB，支持 `uncompressed`、`lz4_frame`、`zstd` 压缩）。
 
 但必须诚实指出两点限制：
 1. 内存池和临时文件溢写目前仍标记为 `experimental: true`；
@@ -101,7 +101,7 @@ Sail 在 `runtime.memory_pool` 中提供了三种模式：
 
 ## 四、面向系统工程师：基于 Sail 深耕的五大高价值架构方向
 
-如果你正在评估基于 LakeSail 做企业内部二次开发，或者希望向开源社区贡献具有里程碑意义的 PR，下面这 **五个架构方向** 不仅痛点最真实、技术壁垒最高，而且在 Sail 现有代码库里都能找到非常清晰的切入骨架：
+如果你正在评估基于 LakeSail 做企业内部二次开发，或者希望向开源社区贡献具有里程碑意义的 PR（Pull Request，代码合并请求），下面这 **五个架构方向** 不仅痛点最真实、技术壁垒最高，而且在 Sail 现有代码库里都能找到非常清晰的切入骨架：
 
 ```text
   [ 基于 LakeSail 继续深耕的五大高价值架构方向 ]
@@ -132,14 +132,14 @@ Sail 在 `runtime.memory_pool` 中提供了三种模式：
 
 - **核心设计蓝图**：
   1. **自适应检查点退化**：当集群检测到 Spot 节点回收率升高或作业预估耗时超过阈值时，自动在长链条 `TaskRegion` 的关键中间 Stage 插入 Storage / Celeborn 阻塞屏障，把故障重算半径从“整条流水线”缩小到“单个 Stage”；
-  2. **慢节点推测执行**：在 `TaskAssigner` 中统计同 Stage 已完成分区的 P75 耗时；当剩余极少数 Task 耗时超过 P75 的 2~3 倍且集群有空闲槽位时，在其他健康 Worker 上启动推测 Attempt，先完成者采纳结果并取消慢副本；
+  2. **慢节点推测执行**：在 `TaskAssigner` 中统计同 Stage 已完成分区的 P75（第 75 百分位数）耗时；当剩余极少数 Task 耗时超过 P75 的 2~3 倍且集群有空闲槽位时，在其他健康 Worker 上启动推测 Attempt，先完成者采纳结果并取消慢副本；
   3. **Driver 状态持久化**：将 `JobGraph` 与已完成 Stage 的 Shuffle 元信息定期快照到外部轻量存储，允许新拉起的 Driver Pod 接管长周期作业。
 
 ### 方向 3：构建纯 Rust 工业级有状态 Structured Streaming
 
 - **核心设计蓝图**：
   一个极有意思的细节是，Sail 根目录 `Cargo.toml` 已经引入了纯 Rust 嵌入式 LSM-Tree 存储引擎 **`fjall = "3.1.12"`**（目前用于 `sail-system-store` 的磁盘持久化后端）！
-  以单机嵌入式 LSM 引擎 `fjall` 替代 RocksDB，再结合 **Key-Group 状态分区**（确保流作业扩缩容时状态可按 Key-Group 在新旧 Worker 间重新路由）与对象存储增量 Checkpoint（定时将 SSTable 增量上传至 S3/GCS），即可在 `sail-execution` 与 `sail-logical-plan/src/streaming/` 之上补齐：
+  以单机嵌入式 LSM 引擎 `fjall` 替代 RocksDB，再结合 **Key-Group 状态分区**（确保流作业扩缩容时状态可按 Key-Group 在新旧 Worker 间重新路由）与对象存储增量 Checkpoint（定时将 SSTable [LSM 树持久化磁盘的有序键值文件] 增量上传至 S3/GCS），即可在 `sail-execution` 与 `sail-logical-plan/src/streaming/` 之上补齐：
   - 事件时间 Watermark 传播与迟到数据丢弃；
   - 分布式键控状态算子（窗口聚合、流式去重、流流 Join）；
   - 与 `sail-delta-lake` / `sail-iceberg` 事务日志联动的两阶段提交（2PC）精确一次 Sink。
@@ -149,7 +149,7 @@ Sail 在 `runtime.memory_pool` 中提供了三种模式：
 
 - **核心设计蓝图**：
   Python 社区目前围绕无锁并发有两条演进路线，各有现实约束：
-  - **自由线程模式（Free-Threaded / No-GIL，PEP 703 / PEP 779）**：Python 3.13t 为实验性，3.14t 转为正式支持；在 `sail-python-udf` 与 `PyO3` 中适配自由线程构建（需要生态提供对应的 `cp313t` / `cp314t` 二进制 wheel），是最具前景的主流方向；
+  - **自由线程模式（Free-Threaded / No-GIL，PEP 703 / PEP 779）**：Python 3.13t 为实验性，3.14t 转为正式支持；在 `sail-python-udf` 与 `PyO3` 中适配自由线程构建（需要生态提供对应的 `cp313t` / `cp314t` 二进制 wheel [Python 预编译二进制安装包]），是最具前景的主流方向；
   - **独立子解释器（PEP 684 / PEP 734）**：虽可实现每分区独立 GIL，但目前 NumPy、PyArrow 和 Pandas 等主流 C 扩展普遍尚不支持多子解释器，工程落地受限较大。
   一旦自由线程生态成熟，单台多核 Worker 即可在保留 Arrow 零拷贝的前提下，让纯 Python UDF 也跑满全部 CPU 核心。
 
@@ -165,7 +165,7 @@ Sail 在 `runtime.memory_pool` 中提供了三种模式：
 
 | 业务场景画像 | 当前建议 | 核心理由 |
 | :--- | :--- | :--- |
-| 交互式 BI / Ad-hoc SQL（Flight SQL / Spark SQL） | **立刻落地** | 几毫秒规划延迟 + 四维缓存 + 零 JVM 冷启动，体验降维打击 |
+| 交互式 BI / Ad-hoc SQL（临时即席探索查询；Flight SQL / Spark SQL） | **立刻落地** | 几毫秒规划延迟 + 四维缓存 + 零 JVM 冷启动，体验降维打击 |
 | 中大规模 Parquet / Delta / Iceberg 批处理 ETL（几十 GB ~ 数 TB） | **立刻试点并逐步切流** | 显著的算力与成本优势（视负载可达数倍级降本）；大 Shuffle 搭配 Celeborn / Storage 稳健运行 |
 | 特征工程、Pandas / Arrow UDF、批量 AI 推理 | **强烈推荐落地** | 进程内零拷贝彻底消除序列化瓶颈，K8s 弹性极佳 |
 | 重度依赖 Java/Scala UDF 或老旧 Hive SerDe 的遗留数仓 | **暂不替换（或先解耦改造）** | 无 JVM 无法加载 JAR 插件，需先转为 SQL 或 Python UDF |

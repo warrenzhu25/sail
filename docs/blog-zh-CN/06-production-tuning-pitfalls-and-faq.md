@@ -25,6 +25,8 @@ LakeSail 在生产环境中最常见的部署形态分为三大拓扑（需注�
     特点: 毫秒级规划 + 全局缓存 + 3600s 会话超时 (flight timeout)
 ```
 
+> **图注（首次出现术语速览）**：`CI`（Continuous Integration）指持续集成自动化测试流水线；`Airflow` 为开源工作流编排调度平台；`kube-rs` 是 Rust 的 Kubernetes 客户端库；`Tableau / Superset` 为常见 BI 可视化报表工具。
+
 ### 1. Driver 资源规划公式（彻底告别 32 GB JVM Driver）
 
 在原生 Spark 里，Driver 动辄要配 16~32 GB 内存来扛 Catalyst 对象树、大表日志重放和广播收集。而在 Sail 中：
@@ -33,7 +35,7 @@ LakeSail 在生产环境中最常见的部署形态分为三大拓扑（需注�
 - Driver 主要内存消耗来自：**多租户并发会话状态 + 四层 `Moka` 对象存储缓存（尤其是元数据与统计缓存）+ 表格式快照缓存（`delta_snapshot_cache`、`iceberg_metadata_cache`）+ 可选内存版系统表（`sail-system-store`）+ `collect()` 回传缓冲**。
 
 **推荐基线**：
-- 中小规模集群（≤ 20 个并发会话、≤ 32 个 Worker）：**2~4 vCPU，4~8 GiB RAM**；
+- 中小规模集群（≤ 20 个并发会话、≤ 32 个 Worker）：**2~4 vCPU，4~8 GiB RAM（物理内存）**；
 - 高并发多租户 BI / 大规模集群（50+ 并发会话、数百张万文件大表）：**4~8 vCPU，16 GiB RAM**，并将系统表后端切为磁盘 `fjall`（`SAIL_CATALOG__SYSTEM__STORE=disk` + `SAIL_CATALOG__SYSTEM__DISK__PATH=/var/lib/sail/sys`），同时为 `parquet.file_metadata_cache.size_limit` 设置明确上限（如 2~4 GiB），避免元数据缓存无限增长。
 
 ### 2. Worker 资源与内存预算拆解公式
@@ -51,10 +53,10 @@ LakeSail 在生产环境中最常见的部署形态分为三大拓扑（需注�
      - Flight 模式建议设为容器内存的 **45%~50%**（约 **15 GiB**）；Storage / Celeborn 模式建议设为 **60%~65%**（约 **20 GiB**）；
      - **重要边界**：`fair` 内存池仅约束支持记账的 DataFusion 算子，且为**进程级而非租户级隔离**；它**不统计**嵌入式 Python UDF 堆内存、进程内 `file_metadata_cache` / `file_statistics_cache`、Flight/Celeborn 网络接收缓冲以及 `shuffle_write_buffer_size × slots`（32 MiB × 8 = 256 MiB）。
    - **Parquet 字节区间缓存**（`parquet.file_range_cache.size_limit`）：默认 **256 MiB**（热维度表密集场景可调至 1~2 GiB，相应扣减算子内存池）；
-   - **未计账组件与 `mimalloc` 安全余量**：预留 **15%~20%**（约 **5~6 GiB**），覆盖 Python 堆、元数据缓存、网络缓冲与 OS 开销，确保容器 RSS 绝不撞上 K8s cgroup `memory.limit` 触发 Exit Code 137。
+   - **未计账组件与 `mimalloc` 安全余量**：预留 **15%~20%**（约 **5~6 GiB**），覆盖 Python 堆、元数据缓存、网络缓冲与 OS 开销，确保容器 RSS 绝不撞上 K8s cgroup `memory.limit` 触发 Exit Code 137（进程收到 `SIGKILL` 被强杀的退出码，K8s 中通常代表 OOM）。
 3. **本地 NVMe 溢写盘与 K8s 临时存储规划**：
-   - 为 Worker 挂载高速本地临时卷（Kubernetes `emptyDir` 或本地 NVMe），通过 `SAIL_RUNTIME__TEMPORARY_FILES__PATHS='["/mnt/nvme0/sail-tmp"]'` 指定路径；
-   - **K8s 必看**：`emptyDir` 溢写占用会直接计入 Pod 的 `ephemeral-storage` 配额，超限时会被 kubelet 直接驱逐，务必显式设置 `sizeLimit`（且切勿设 `medium: Memory`，否则会计入容器内存限额！）；
+   - 为 Worker 挂载高速本地临时卷（Kubernetes `emptyDir` [随 Pod 创建与销毁的临时本地卷] 或本地 NVMe），通过 `SAIL_RUNTIME__TEMPORARY_FILES__PATHS='["/mnt/nvme0/sail-tmp"]'` 指定路径；
+   - **K8s 必看**：`emptyDir` 溢写占用会直接计入 Pod 的 `ephemeral-storage`（容器临时存储）配额，超限时会被 kubelet（K8s 节点代理进程）直接驱逐，务必显式设置 `sizeLimit`（且切勿设 `medium: Memory`，否则会计入容器内存限额！）；
    - `max_size` 设为挂载卷可用空间的 80%（默认 64 GiB），并将 `compression` 从默认 `uncompressed` 改为 **`lz4_frame`**（通常可节省约 1.5~2.5 倍磁盘空间与 I/O，视数据特征而定）。
 
 ### 3. `mimalloc` v3 内存分配器调优要点
@@ -67,7 +69,7 @@ Sail 通过 `sail-mimalloc` 将全局分配器静态替换为微软的 **mimallo
 
 ## 二、核心配置与调优矩阵（`SAIL_*` 全核对清单）
 
-LakeSail 使用 `figment` 加载进程级配置：先读内置默认值，再叠加环境变量（部分兼容项如 `spark.sql.parquet.binaryAsString`、`spark.sql.ansi.enabled` 可在会话内通过 `spark.conf.set(...)` 覆盖）。**极其关键的映射规则**（直接来自 `sail-common/src/config/application.rs`）：
+LakeSail 使用 `figment`（Rust 分层配置加载库）加载进程级配置：先读内置默认值，再叠加环境变量（部分兼容项如 `spark.sql.parquet.binaryAsString`、`spark.sql.ansi.enabled` 可在会话内通过 `spark.conf.set(...)` 覆盖）。**极其关键的映射规则**（直接来自 `sail-common/src/config/application.rs`）：
 - 所有配置环境变量统一以 **`SAIL_`** 开头；
 - 配置键中的点号 `.` 必须替换为 **双下划线 `__`**（例如 `cluster.shuffle_backend.type` → `SAIL_CLUSTER__SHUFFLE_BACKEND__TYPE`）。
 
@@ -110,7 +112,7 @@ LakeSail 使用 `figment` 加载进程级配置：先读内置默认值，再叠
 ### 1. 内置可观测性：OpenTelemetry + `system.*` 系统表
 
 Sail 原生内置了两套互补的观测武器，零第三方 Agent 侵入：
-- **OpenTelemetry 全信号导出**：配置 `SAIL_TELEMETRY__EXPORTER__OTLP__SIGNALS='["traces","metrics","logs"]'` 与 `endpoint`，即可把 `fastrace` 自动跨 Actor 透传的分布式 Span 树与指标日志分别对接到对应后端（Traces → Jaeger / Tempo，Metrics → 开启 OTLP Receiver 的 Prometheus / Grafana，Logs → Loki 等）。
+- **OpenTelemetry 全信号导出**：配置 `SAIL_TELEMETRY__EXPORTER__OTLP__SIGNALS='["traces","metrics","logs"]'` 与 `endpoint`，即可把 `fastrace` 自动跨 Actor 透传的分布式 Span 树与指标日志分别对接到对应后端（Traces → Jaeger / Tempo [分布式链路追踪系统]，Metrics → 开启 OTLP Receiver 的 Prometheus [时序指标库] / Grafana [可视化看板]，Logs → Loki [日志聚合系统] 等）。
 - **`system.*` 只读系统表**：开启 `SAIL_TELEMETRY__EXPORTER__SYSTEM__SIGNALS='["metrics"]'`，即可直接用 SQL 查询当前集群的活跃会话、作业事件、配置变更与指标采样（默认存内存，长运行服务建议配置 `catalog.system.store = "disk"` 与 `catalog.system.disk.path` 落盘到内置 `fjall` LSM 引擎）。
 
 ### 2. 五大高频线上故障排障剧本
@@ -147,7 +149,7 @@ Sail 原生内置了两套互补的观测武器，零第三方 Agent 侵入：
      - 若为宽表，调小 `execution.batch_size`（如降至 `2048`）与 `worker_task_slots`（如减半）。
 
 #### 故障五：Delta / Iceberg Catalog 鉴权失败或读到陈旧文件列表
-- **典型现象**：Worker 报 `403 Forbidden` 访问 S3，或外部 Spark 刚写入裸 Parquet 目录的新文件 Sail 查不到。
+- **典型现象**：Worker 报 `403 Forbidden`（HTTP 无访问权限错误）访问 S3，或外部 Spark 刚写入裸 Parquet 目录的新文件 Sail 查不到。
 - **排障步骤**：
   1. **凭证路由排查**：使用 Unity Catalog 或 Iceberg REST 时，确认 Catalog 已开启 Vended Credentials 且表命名空间格式规范（避免手写大小写或省略段名触发命名空间不匹配）；检查 Driver 到 Worker 的内部 gRPC 网络通畅，确保 `vended/worker.rs` 能正常拉取与刷新 STS Token；
   2. **缓存一致性排查**：Delta/Iceberg 表由于 `delta_snapshot_cache` 与 `iceberg_metadata_cache` 均按版本号做键并在每次查询时重新解析最新提交指针，不会读脏；若是**裸目录 Parquet**，检查是否手动开启了 `execution.file_listing_cache.type = "global"` 且 `ttl` 过长，调短 `ttl`（如 60 秒）或设回 `none` 即可立刻恢复强一致。
@@ -194,13 +196,13 @@ Spark Connect 是客户端-服务端解耦协议，它只传递**声明式关系
 - **流计算边界**：轻量无状态 ETL 可直接用 Sail；需要长周期 Watermark 与复杂状态聚合的实时链路继续交由 Flink 或原生 Spark Streaming 承接，批流通过同一套 Delta/Iceberg 湖仓表无缝互通。
 
 ### Q9：为什么 Sail 刻意选用 `mimalloc` v3 且在根目录禁用 `unwrap` / `panic`？
-- **选 `mimalloc` v3**：列式向量化引擎每秒都在成千上万次地分配和跨线程释放数 KB 到数 MB 的 Arrow 缓冲区（典型生产者在 `compute` 线程分配、消费者在 `io`/Flight 线程释放）。glibc `malloc` 的多 Arena 机制在这种跨线程释放模式下极易产生严重内存碎片、RSS 只涨不跌；`mimalloc` 专为跨线程零锁释放优化，内存复用率与归还速度遥遥领先。
-- **Workspace 级 Clippy 规则 `deny(unwrap_used, expect_used, panic)`**：虽然 Clippy 静态检查不能拦截数组越界、算术溢出或上游第三方依赖内部的 panic，但它把业务代码里最容易随手留下的炸弹挡在了代码合入之前；配合 Tokio 在异步任务边界捕获 panic（默认 unwind 而非 `panic = "abort"`）并安全转为错误返回，大幅提升了多租户共享服务的稳定性。
+- **选 `mimalloc` v3**：列式向量化引擎每秒都在成千上万次地分配和跨线程释放数 KB 到数 MB 的 Arrow 缓冲区（典型生产者在 `compute` 线程分配、消费者在 `io`/Flight 线程释放）。glibc `malloc` 的多 Arena（为减少锁竞争划分的独立内存分配区）机制在这种跨线程释放模式下极易产生严重内存碎片、RSS 只涨不跌；`mimalloc` 专为跨线程零锁释放优化，内存复用率与归还速度遥遥领先。
+- **Workspace 级 Clippy 规则 `deny(unwrap_used, expect_used, panic)`**：虽然 Clippy 静态检查不能拦截数组越界、算术溢出或上游第三方依赖内部的 panic，但它把业务代码里最容易随手留下的炸弹挡在了代码合入之前；配合 Tokio 在异步任务边界捕获 panic（默认 unwind [沿调用栈释放资源并允许捕获] 而非 `panic = "abort"`）并安全转为错误返回，大幅提升了多租户共享服务的稳定性。
 
 ### Q10：公司有几百个存量 PySpark 作业，迁移到 LakeSail 的最低风险路线图是什么？
 推荐 **四步渐进式灰测迁移法**：
 1. **静态摸底**：先用 Spark-to-Sail 兼容性扫描器扫一遍代码仓，把作业按“零修改可迁（纯 SQL / DataFrame / Pandas UDF）”、“轻改造可迁（少量方言调整）”和“暂留 Spark（Java UDF / 有状态流）”分成三档；
-2. **本地影子验证**：在 CI 里用 `pip install pysail` 跑 `local` / `local-cluster` 模式，对第一档作业做数据结果逐行 Diff（注意浮点精度与 `NaN` 排序对齐）；
+2. **本地影子验证**：在 CI 里用 `pip install pysail` 跑 `local` / `local-cluster` 模式，对第一档作业做数据结果逐行 Diff（差异比对，注意浮点精度与 `NaN` 排序对齐）；
 3. **非核心批处理与 BI 先行**：将每日离线报表、特征预处理和 BI Flight SQL 接入 K8s Sail 集群，验证内存预算、缓存命中率与实际云账单降幅（典型 CPU/Shuffle 密集型批处理常见 50%~80% 的云算力成本下降）；
 4. **重型 ETL 接入 Celeborn**：针对百 GB~TB 级核心数仓作业，接入现有或新建的 Apache Celeborn 集群，配置 `fair` 内存池与 OTLP 监控告警后稳步切流。
 
