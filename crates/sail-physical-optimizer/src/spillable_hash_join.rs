@@ -13,7 +13,7 @@ use sail_physical_plan::spillable_hash_join::SpillableHashJoinExec;
 
 /// Wraps eligible partitioned [`HashJoinExec`] nodes in [`SpillableHashJoinExec`] so that
 /// build-side memory exhaustion automatically spills via Grace Hash Join instead of failing
-/// with OOM, while keeping the in-memory fast path zero-overhead.
+/// with OOM, while keeping the in-memory fast path free of disk I/O.
 #[derive(Debug, Default)]
 pub struct RewriteSpillableHashJoin;
 
@@ -34,6 +34,11 @@ impl PhysicalOptimizerRule for RewriteSpillableHashJoin {
                 return Ok(Transformed::no(node));
             };
             if *join.partition_mode() != PartitionMode::Partitioned || join.null_aware {
+                return Ok(Transformed::no(node));
+            }
+            // Do not wrap unbounded streaming joins: Grace Hash Join spill consumes the full
+            // probe stream before emitting output.
+            if join.properties().boundedness.is_unbounded() {
                 return Ok(Transformed::no(node));
             }
             // Do not wrap joins whose output ordering upstream operators may depend on:

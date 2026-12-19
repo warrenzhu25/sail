@@ -88,6 +88,11 @@ impl SpillableHashJoinExec {
                 "SpillableHashJoinExec does not support null-aware NOT IN HashJoinExec"
             );
         }
+        if inner.properties().boundedness.is_unbounded() {
+            return internal_err!(
+                "SpillableHashJoinExec does not support unbounded streaming inputs"
+            );
+        }
         // Strip any probe-side output ordering from `PlanProperties` while preserving all
         // equivalence classes (`left_key == right_key`), constants, and constraints so parent
         // distribution requirements remain satisfied under `SanityCheckPlan`.
@@ -350,7 +355,8 @@ impl ExecutionPlan for SpillableHashJoinExec {
                                 st.active_stream = Some(s);
                             }
                             BucketOutcome::Spilled(mut children) => {
-                                // Push in reverse onto the LIFO stack so bucket 0 is popped first.
+                                // Push in reverse so lower-numbered non-empty buckets are processed
+                                // first in depth-first order.
                                 children.reverse();
                                 st.pending_buckets.extend(children);
                             }
@@ -504,8 +510,13 @@ async fn run_or_spill_bucket(
             buffered_batches.clone(),
             Arc::clone(&st.left_schema),
         ));
+        // Keep backup build batches in a shared slot that `LazyReclaimableStream` clears the
+        // moment `HashJoinExec` starts polling probe (meaning build succeeded and pivot is no
+        // longer needed), avoiding 2× build memory during the probe phase.
+        let backup_batches = Arc::new(Mutex::new(Some(buffered_batches)));
         let right_exec: Arc<dyn ExecutionPlan> = Arc::new(ReclaimableStreamExec::new(
             Arc::clone(&reclaimable_right),
+            Some(Arc::clone(&backup_batches)),
             Arc::clone(&st.right_schema),
         ));
 
@@ -534,12 +545,17 @@ async fn run_or_spill_bucket(
         let mut hj_stream = hj.execute(0, Arc::clone(&st.context))?;
         match hj_stream.next().await {
             None => {
+                if let Ok(mut g) = backup_batches.lock() {
+                    g.take();
+                }
                 return Ok(BucketOutcome::Stream(Box::pin(
                     EmptyRecordBatchStream::new(st.inner.schema()),
                 )));
             }
             Some(Ok(first_batch)) => {
-                drop(buffered_batches);
+                if let Ok(mut g) = backup_batches.lock() {
+                    g.take();
+                }
                 let chained = Box::pin(RecordBatchStreamAdapter::new(
                     st.inner.schema(),
                     futures::stream::once(async move { Ok(first_batch) }).chain(hj_stream),
@@ -548,13 +564,19 @@ async fn run_or_spill_bucket(
             }
             Some(Err(e)) if is_resources_exhausted(&e) => {
                 // If `HashJoinExec` OOMed during build before polling probe, reclaim
-                // `right_stream` and pivot to Grace Hash Join spill.
+                // `right_stream` and backup build batches, then pivot to Grace Hash Join spill.
                 drop(hj_stream);
                 let reclaimed = reclaimable_right
                     .lock()
                     .ok()
                     .and_then(|mut guard| guard.take());
-                if let Some(reclaimed_right) = reclaimed {
+                let reclaimed_batches = backup_batches
+                    .lock()
+                    .ok()
+                    .and_then(|mut guard| guard.take());
+                if let (Some(reclaimed_right), Some(reclaimed_batches)) =
+                    (reclaimed, reclaimed_batches)
+                {
                     debug!(
                         "SpillableHashJoinExec[partition={}] fast-path HashJoinExec build OOMed at depth={depth} ({e}); pivoting to Grace spill",
                         st.partition
@@ -563,7 +585,7 @@ async fn run_or_spill_bucket(
                         Box::pin(EmptyRecordBatchStream::new(Arc::clone(&st.left_schema)));
                     return spill_into_buckets(
                         st,
-                        buffered_batches,
+                        reclaimed_batches,
                         None,
                         empty_left,
                         reclaimed_right,
@@ -721,6 +743,11 @@ async fn spill_into_buckets(
         });
     }
 
+    let emits_probe_when_build_empty = matches!(
+        join_type,
+        JoinType::Right | JoinType::Full | JoinType::RightAnti | JoinType::RightMark
+    );
+
     let mut probe_writers = (0..NUM_SPILL_BUCKETS).map(|_| None).collect::<Vec<_>>();
     let mut probe_rows = vec![0usize; NUM_SPILL_BUCKETS];
     let mut probe_null_rr = 0usize;
@@ -730,16 +757,33 @@ async fn spill_into_buckets(
         if batch.num_rows() == 0 {
             continue;
         }
-        append_partitioned!(
+        for (b, sliced) in partition_batch(
             &batch,
             &right_keys,
+            &random_state,
+            null_equality,
             drop_null_probe,
-            probe_null_rr,
-            right_spill_mgr,
-            probe_writers,
-            probe_rows,
-            "SpillableHashJoin probe bucket"
-        );
+            &mut probe_null_rr,
+        )? {
+            // Skip spilling probe rows into empty build buckets when the join type cannot emit
+            // unmatched probe rows.
+            if build_rows[b] == 0 && !emits_probe_when_build_empty {
+                continue;
+            }
+            let count = sliced.num_rows();
+            let writer = match probe_writers[b].as_mut() {
+                Some(w) => w,
+                None => {
+                    probe_writers[b] = Some(
+                        right_spill_mgr
+                            .create_in_progress_file("SpillableHashJoin probe bucket")?,
+                    );
+                    probe_writers[b].as_mut().unwrap()
+                }
+            };
+            writer.append_batch(&sliced)?;
+            probe_rows[b] += count;
+        }
     }
 
     let mut probe_files: Vec<Option<Arc<dyn SpillFile>>> = Vec::with_capacity(NUM_SPILL_BUCKETS);
@@ -755,10 +799,6 @@ async fn spill_into_buckets(
     let is_skewed = total_build_rows >= MIN_SKEW_FALLBACK_ROWS
         && (max_bucket_rows as f64 / total_build_rows as f64) > SKEW_BUCKET_RATIO_THRESHOLD;
 
-    let emits_probe_when_build_empty = matches!(
-        join_type,
-        JoinType::Right | JoinType::Full | JoinType::RightAnti | JoinType::RightMark
-    );
     let emits_build_when_probe_empty = matches!(
         join_type,
         JoinType::Left | JoinType::Full | JoinType::LeftAnti | JoinType::LeftMark
@@ -880,10 +920,12 @@ fn execute_fallback_smj(
     let right_schema = right.schema();
     let left_exec: Arc<dyn ExecutionPlan> = Arc::new(ReclaimableStreamExec::new(
         Arc::new(Mutex::new(Some(left))),
+        None,
         Arc::clone(&left_schema),
     ));
     let right_exec: Arc<dyn ExecutionPlan> = Arc::new(ReclaimableStreamExec::new(
         Arc::new(Mutex::new(Some(right))),
+        None,
         Arc::clone(&right_schema),
     ));
 
@@ -1027,6 +1069,7 @@ impl ExecutionPlan for InMemoryBatchesExec {
 /// probe stream, the caller can reclaim the untouched stream from the shared `Mutex`.
 struct ReclaimableStreamExec {
     stream: Arc<Mutex<Option<SendableRecordBatchStream>>>,
+    release_on_first_poll: Option<Arc<Mutex<Option<Vec<RecordBatch>>>>>,
     properties: Arc<PlanProperties>,
 }
 
@@ -1037,14 +1080,22 @@ impl Debug for ReclaimableStreamExec {
 }
 
 impl ReclaimableStreamExec {
-    fn new(stream: Arc<Mutex<Option<SendableRecordBatchStream>>>, schema: SchemaRef) -> Self {
+    fn new(
+        stream: Arc<Mutex<Option<SendableRecordBatchStream>>>,
+        release_on_first_poll: Option<Arc<Mutex<Option<Vec<RecordBatch>>>>>,
+        schema: SchemaRef,
+    ) -> Self {
         let properties = Arc::new(PlanProperties::new(
             datafusion::physical_expr::EquivalenceProperties::new(schema),
             Partitioning::UnknownPartitioning(1),
             EmissionType::Incremental,
             Boundedness::Bounded,
         ));
-        Self { stream, properties }
+        Self {
+            stream,
+            release_on_first_poll,
+            properties,
+        }
     }
 }
 
@@ -1094,6 +1145,7 @@ impl ExecutionPlan for ReclaimableStreamExec {
         }
         Ok(Box::pin(LazyReclaimableStream {
             shared: Arc::clone(&self.stream),
+            release_on_first_poll: self.release_on_first_poll.clone(),
             taken: None,
             schema: self.schema(),
         }))
@@ -1102,6 +1154,7 @@ impl ExecutionPlan for ReclaimableStreamExec {
 
 struct LazyReclaimableStream {
     shared: Arc<Mutex<Option<SendableRecordBatchStream>>>,
+    release_on_first_poll: Option<Arc<Mutex<Option<Vec<RecordBatch>>>>>,
     taken: Option<SendableRecordBatchStream>,
     schema: SchemaRef,
 }
@@ -1117,6 +1170,13 @@ impl Stream for LazyReclaimableStream {
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         if self.taken.is_none() {
+            // Once the probe stream is polled, `HashJoinExec` has finished building its hash
+            // table, so release any backup build batches immediately to avoid holding 2× memory.
+            if let Some(backup) = self.release_on_first_poll.take()
+                && let Ok(mut guard) = backup.lock()
+            {
+                guard.take();
+            }
             let taken = match self.shared.lock() {
                 Ok(mut guard) => guard.take(),
                 Err(_) => {
