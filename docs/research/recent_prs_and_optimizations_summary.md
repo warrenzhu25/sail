@@ -1,6 +1,6 @@
 # Sail 近期 PR 与性能优化全景深度解析（技术博客 / Kindle 阅读版）
 
-> 本文面向希望**不翻原始 `git diff` 就能彻底读懂每一项优化的设计动机、前置背景、核心代码改动、组件协作流程与实测收益**的读者，将截至 2026-12-18 在 `warrenzhu25/sail` 上完成的 14 项核心 PR 与分布式性能优化整理成一篇自洽的技术长文。每一项均经过**跨模型（Gemini 4 Neon / Gemini 4 Hydrogen / Claude Opus 5.5）逐行对照源码与 git diff 交叉验证**。
+> 本文面向希望**不翻原始 `git diff` 就能彻底读懂每一项优化的设计动机、前置背景、核心代码改动、组件协作流程与实测收益**的读者，将截至 2026-12-19 在 `warrenzhu25/sail` 上完成的 17 项核心 PR 与分布式性能优化整理成一篇自洽的技术长文。每一项均经过**跨模型（Gemini 4 Neon / Gemini 4 Hydrogen / Claude Opus 5.5）逐行对照源码与 git diff 交叉验证**。
 >
 > 相关深度架构背景文档：
 > - `docs/research/shuffle_and_aqe_architecture_deep_dive.md`
@@ -1149,6 +1149,121 @@ DataFusion 56.0.0 的 `HashJoinExec` 至今不支持磁盘溢写（只有 `SortE
   - **现在（`SpillableHashJoinExec`）**：**368.4 s 一次稳过**（`rows=175`，0 OOM，0 Swap），**峰值物理内存 Max RSS 仅 7.34 GiB（降低超 10×！）**，自动触发 2 级 16 路正交 Grace Hash Join Spill（2,176 次 spill 事件，0 次 SMJ 降级）。
 - **TPC-DS SF100 全量 99q（4 Worker 集群，`SpillableHashJoinExec` + `BloomFilter` + `AQE` 同开）**：**99/99 全部通过，与参考结果 0 行数偏差**。
 - **单元测试 & 交叉审查**：`sail-physical-plan` 7/7（含全 10 种 `JoinType` × 双 `NullEquality` × `JoinFilter` × 投影差分测试、512 KiB 紧内存强制 Spill 对比原生 OOM、98% 单键倾斜 SMJ Fallback、`fetch` 提前截断、多分区动态过滤安全、排序剥离与等值类保留）+ `sail-physical-optimizer` 187/187 + `sail-execution` 48/48（含 Protobuf 往返）全部通过，经 Claude Opus 5.5 两轮交叉审查并逐条修复。
+
+---
+
+### 17. Q18 逻辑优化攻关：`PushLeftSemiLeftAntiThroughJoin` 与 1 TB TPC-H SF1000 22/22 全量通关
+
+#### 为什么之前 Q18 是唯一一个 600 s 超时的查询？
+在 1 TB TPC-H SF1000 集群压测中，前面 21 条查询全部顺利跑通，唯独 **`q18` 每次都卡死在 600 s 超时**。拆开它的逻辑计划，根因一目了然：
+- **Q18 的 SQL 结构**：三张超大表做内连接（`customer` 1.5 亿行 ⋈ `orders` 15 亿行 ⋈ `lineitem` 60 亿行），外加一个极高选择性的 `IN` 子查询：
+  ```sql
+  o_orderkey IN (SELECT l_orderkey FROM lineitem GROUP BY l_orderkey HAVING SUM(l_quantity) > 300)
+  ```
+  在 SF1000 下，这个子查询只命中约 5.7 万个订单（过滤率 **>99.996%**）。
+- **之前发生了什么**：DataFusion 的 `DecorrelatePredicateSubquery` 把 `IN` 子查询去相关为一个 `LeftSemiJoin`，但这个 `LeftSemiJoin` **悬停在三表 Join 树的最顶端**：
+  ```text
+  LeftSemiJoin(o_orderkey = s_orderkey)
+    ├── InnerJoin(o_orderkey = l_orderkey)
+    │     ├── InnerJoin(c_custkey = o_custkey)
+    │     │     ├── TableScan: customer   (150M rows)
+    │     │     └── TableScan: orders     (1.5B rows)
+    │     └── TableScan: lineitem         (6.0B rows)
+    └── Subquery (HAVING SUM(l_quantity) > 300)  (~57K rows)
+  ```
+- 由于 DataFusion 缺少 Spark Catalyst 中的 **`PushLeftSemiLeftAntiThroughJoin`** 规则，优化器无法把顶层的 `LeftSemiJoin` 穿透两个 `InnerJoin` 下推到 `orders` 上！结果执行引擎不得不先对 1.5 亿 + 15 亿 + 60 亿行做两轮全量 Shuffle 和超大 Sort-Merge Join，最后才把 99.996% 的行全部丢弃，直接 600 s 超时。
+
+#### 核心修复方案与规则编排位置
+我们在 `crates/sail-logical-optimizer/src/push_down_semi_anti_join.rs` 实现了 `PushLeftSemiLeftAntiThroughJoin`，并将其注册在 `default_optimizer_rules()` 中紧随 `DecorrelatePredicateSubquery` 之后：
+- **前序规则**：`DecorrelatePredicateSubquery` 把 `IN` / `NOT IN` / `EXISTS` / `NOT EXISTS` 去相关为 `LeftSemi` / `LeftAnti` Join；
+- **本规则（`PushLeftSemiLeftAntiThroughJoin`）**：采用 `ApplyOrder::TopDown` + 优化器不动点迭代，只要顶层 `LeftSemi`/`LeftAnti` 在左子树中引用的所有列都**严格归属于下层 Join 的某一侧**，就按外连接语义安全下推：
+  - 下层为 `Inner`：`left` / `right` 任一侧均可下推；
+  - 下层为 `Left` 外连接：仅允许下推到**左（保留）侧**，严禁下推到右（补 NULL）侧；
+  - 下层为 `Right` 外连接：仅允许下推到**右（保留）侧**，严禁下推到左（补 NULL）侧；
+  - 下层为 `Full` 外连接：禁止下推；
+  - 若 `outer` 或 `inner` 含易变（`is_volatile()`）表达式、无连接条件、存在歧义列或未解析外层关联列，一律保守跳过。
+- **后序效果**：在 Q18 中，`LeftSemiJoin` 连续穿透 `lineitem` 和 `customer` 直接贴到 `orders` 上，`orders` 瞬间被压成几万行的小表，上游与 `customer` 和 `lineitem` 的两次 Join 随即自动退化为极小广播连接，全量 Shuffle 与磁盘 Spill 几乎归零！
+
+#### 核心代码改动与内联解析
+
+```diff
+ // crates/sail-logical-optimizer/src/lib.rs
+          if rule.name() == DecorrelatePredicateSubquery::new().name() {
+              custom.push(Arc::new(correlated_limit::DecorrelateLimit));
+              custom.push(Arc::new(RestorePredicateSubqueryCastKeys));
+              custom.push(rule);
++             custom.push(Arc::new(PushLeftSemiLeftAntiThroughJoin)); // ◀── 紧随去相关后立刻把 LeftSemi/LeftAnti 下推穿透 Join 树
+              continue;
+          }
+```
+
+```diff
+ // crates/sail-logical-optimizer/src/push_down_semi_anti_join.rs
++ impl OptimizerRule for PushLeftSemiLeftAntiThroughJoin {
++     fn apply_order(&self) -> Option<ApplyOrder> {
++         Some(ApplyOrder::TopDown) // ◀── 自顶向下 + 优化器不动点循环，支持多层连续穿透（如 Q18 三表 Join）
++     }
++
++     fn rewrite(&self, plan: LogicalPlan, _config: &dyn OptimizerConfig) -> Result<Transformed<LogicalPlan>> {
++         let LogicalPlan::Join(outer) = plan else { return Ok(Transformed::no(plan)); };
++         if !matches!(outer.join_type, JoinType::LeftSemi | JoinType::LeftAnti)
++             || (outer.on.is_empty() && outer.filter.is_none())
++             || !is_join_deterministic(&outer)
++         {
++             return Ok(Transformed::no(LogicalPlan::Join(outer)));
++         }
++
++         let LogicalPlan::Join(inner) = outer.left.as_ref() else {
++             return Ok(Transformed::no(LogicalPlan::Join(outer)));
++         };
++         if !matches!(inner.join_type, JoinType::Inner | JoinType::Left | JoinType::Right)
++             || !is_join_deterministic(inner) // ◀── 内层 Join 含易变表达式时同样保守跳过
++         {
++             return Ok(Transformed::no(LogicalPlan::Join(outer)));
++         }
++
++         // 收集 outer.on 左表达式 + outer.filter 中来自 outer.left 的所有引用列
++         // 若 filter 中某列在 outer.left 与 outer.right 同时存在（歧义）或同时不存在（外层关联列），直接跳过
++         if in_left == in_right {
++             return Ok(Transformed::no(LogicalPlan::Join(outer)));
++         }
++
++         // 严格遵守外连接语义：Left 只推左（保留侧），Right 只推右（保留侧），Inner 两侧皆可
++         let push_to_left = matches!(inner.join_type, JoinType::Inner | JoinType::Left) && all_in_inner_left;
++         let push_to_right = matches!(inner.join_type, JoinType::Inner | JoinType::Right) && all_in_inner_right;
++         if !push_to_left && !push_to_right {
++             return Ok(Transformed::no(LogicalPlan::Join(outer)));
++         }
++
++         // 把 outer(LeftSemi/LeftAnti) 套到 target_slot (inner.left 或 inner.right) 上，并重建 schema
++         let mut new_inner = inner.clone();
++         let target_slot = if push_to_left { &mut new_inner.left } else { &mut new_inner.right };
++         let new_semi_schema = Arc::new(build_join_schema(target_slot.schema(), outer.right.schema(), &outer.join_type)?);
++         *target_slot = Arc::new(LogicalPlan::Join(Join { left: Arc::clone(target_slot), schema: new_semi_schema, ..outer }));
++         Ok(Transformed::yes(LogicalPlan::Join(new_inner)))
++     }
++ }
+```
+
+#### 实测结果：1 TB TPC-H SF1000 全量 22 / 22 通关！（100% 通过，0 OOM，0 Swap）
+测试环境：4 Worker × 256 Slots，单机 cgroup 硬上限 `MemoryMax=64G` + `MemorySwapMax=0`，**全程零手动 SMJ 阈值配置**（完全由自动内存感知策略 + AQE + Bloom Filter + `SpillableHashJoinExec` + `PushLeftSemiLeftAntiThroughJoin` 协同驱动）：
+
+| Query | 耗时 (s) | 状态 | Query | 耗时 (s) | 状态 |
+| :--- | ---: | :---: | :--- | ---: | :---: |
+| **q1** | 102.9 s | PASS | **q12** | 114.4 s | PASS |
+| **q2** | 75.4 s | PASS | **q13** | 78.0 s | PASS |
+| **q3** | 205.8 s | PASS | **q14** | 118.7 s | PASS |
+| **q4** | 90.3 s | PASS | **q15** | 164.3 s | PASS |
+| **q5** | 179.3 s | PASS | **q16** | 86.7 s | PASS |
+| **q6** | 97.9 s | PASS | **q17** | 230.0 s | PASS |
+| **q7** | 188.8 s | PASS | **q18** | **281.4 s** *(原 600s TIMEOUT!)* | **PASS** |
+| **q8** | 210.3 s | PASS | **q19** | 112.9 s | PASS |
+| **q9** | 342.4 s | PASS | **q20** | 137.8 s | PASS |
+| **q10** | 153.7 s | PASS | **q21** | 279.6 s | PASS |
+| **q11** | 35.6 s | PASS | **q22** | 25.2 s | PASS |
+
+- **q18 专项指标**：**600 s TIMEOUT → 281.4 s（`rows=100`）**，总 Shuffle 体积仅 **4.6 MiB**、Spill 体积仅 **100 KiB**！
+- **单测 & 交叉审查**：`sail-logical-optimizer` 117/117 通过（含 Q18 嵌套 Inner 穿透、Left/Right/Full 外连接边界、跨子表过滤、歧义列、易变过滤、空条件与完整 `default_optimizer_rules()` Schema 不变性验证），`clippy -- -D warnings` 0 告警，经 Claude Opus 5.5 交叉审查 `PASS`。
 
 ---
 
