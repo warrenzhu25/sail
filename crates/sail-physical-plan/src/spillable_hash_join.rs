@@ -262,7 +262,7 @@ impl ExecutionPlan for SpillableHashJoinExec {
         if partition_count > 1
             && let Some(df) = self.inner.dynamic_filter_expr()
         {
-            let _ = df.mark_complete();
+            df.mark_complete();
         }
 
         let left_stream = self.inner.left().execute(partition, Arc::clone(&context))?;
@@ -612,7 +612,6 @@ async fn run_or_spill_bucket(
     .await
 }
 
-#[expect(clippy::too_many_arguments)]
 async fn spill_into_buckets(
     st: &mut SpillJoinState,
     mut buffered_batches: Vec<RecordBatch>,
@@ -629,7 +628,7 @@ async fn spill_into_buckets(
     if depth == 0
         && let Some(df) = st.inner.dynamic_filter_expr()
     {
-        let _ = df.mark_complete();
+        df.mark_complete();
     }
 
     let random_state = bucket_random_state(depth);
@@ -660,7 +659,7 @@ async fn spill_into_buckets(
         );
 
     let mut build_writers = (0..NUM_SPILL_BUCKETS).map(|_| None).collect::<Vec<_>>();
-    let mut build_rows = vec![0usize; NUM_SPILL_BUCKETS];
+    let mut build_rows = [0usize; NUM_SPILL_BUCKETS];
     let mut build_null_rr = 0usize;
     let left_spill_mgr = Arc::clone(&st.left_spill_mgr);
     let right_spill_mgr = Arc::clone(&st.right_spill_mgr);
@@ -678,10 +677,7 @@ async fn spill_into_buckets(
                 let count = sliced.num_rows();
                 let writer = match $writers[b].as_mut() {
                     Some(w) => w,
-                    None => {
-                        $writers[b] = Some($mgr.create_in_progress_file($msg)?);
-                        $writers[b].as_mut().unwrap()
-                    }
+                    None => $writers[b].insert($mgr.create_in_progress_file($msg)?),
                 };
                 writer.append_batch(&sliced)?;
                 $rows[b] += count;
@@ -749,7 +745,7 @@ async fn spill_into_buckets(
     );
 
     let mut probe_writers = (0..NUM_SPILL_BUCKETS).map(|_| None).collect::<Vec<_>>();
-    let mut probe_rows = vec![0usize; NUM_SPILL_BUCKETS];
+    let mut probe_rows = [0usize; NUM_SPILL_BUCKETS];
     let mut probe_null_rr = 0usize;
 
     while let Some(batch_res) = right_stream.next().await {
@@ -773,13 +769,9 @@ async fn spill_into_buckets(
             let count = sliced.num_rows();
             let writer = match probe_writers[b].as_mut() {
                 Some(w) => w,
-                None => {
-                    probe_writers[b] = Some(
-                        right_spill_mgr
-                            .create_in_progress_file("SpillableHashJoin probe bucket")?,
-                    );
-                    probe_writers[b].as_mut().unwrap()
-                }
+                None => probe_writers[b].insert(
+                    right_spill_mgr.create_in_progress_file("SpillableHashJoin probe bucket")?,
+                ),
             };
             writer.append_batch(&sliced)?;
             probe_rows[b] += count;
@@ -806,11 +798,7 @@ async fn spill_into_buckets(
 
     let next_depth = depth + 1;
     let mut children = Vec::with_capacity(NUM_SPILL_BUCKETS);
-    for (b, (left_file, right_file)) in build_files
-        .into_iter()
-        .zip(probe_files.into_iter())
-        .enumerate()
-    {
+    for (b, (left_file, right_file)) in build_files.into_iter().zip(probe_files).enumerate() {
         if left_file.is_none() && right_file.is_none() {
             continue;
         }
@@ -1190,7 +1178,10 @@ impl Stream for LazyReclaimableStream {
                 None => return Poll::Ready(None),
             }
         }
-        self.taken.as_mut().unwrap().poll_next_unpin(cx)
+        match self.taken.as_mut() {
+            Some(stream) => stream.poll_next_unpin(cx),
+            None => Poll::Ready(None),
+        }
     }
 }
 
@@ -1216,22 +1207,21 @@ mod tests {
 
     use super::SpillableHashJoinExec;
 
-    fn make_context(pool_bytes: usize) -> Arc<TaskContext> {
+    fn make_context(pool_bytes: usize) -> Result<Arc<TaskContext>> {
         let runtime = RuntimeEnvBuilder::new()
             .with_memory_pool(Arc::new(FairSpillPool::new(pool_bytes)))
-            .build_arc()
-            .expect("build runtime env");
+            .build_arc()?;
         let sort_res = (pool_bytes / 8).clamp(32 * 1024, 10 * 1024 * 1024);
         let mut session_config =
             datafusion::prelude::SessionConfig::new().with_sort_spill_reservation_bytes(sort_res);
         if pool_bytes <= 2 * 1024 * 1024 {
             session_config = session_config.with_batch_size(256);
         }
-        Arc::new(
+        Ok(Arc::new(
             TaskContext::default()
                 .with_session_config(session_config)
                 .with_runtime(runtime),
-        )
+        ))
     }
 
     fn test_schemas() -> (SchemaRef, SchemaRef) {
@@ -1254,7 +1244,7 @@ mod tests {
         vals: &[Option<i64>],
         pad_len: usize,
         batch_rows: usize,
-    ) -> Vec<RecordBatch> {
+    ) -> Result<Vec<RecordBatch>> {
         let pad_str = "x".repeat(pad_len);
         let mut out = Vec::new();
         let mut start = 0;
@@ -1267,22 +1257,25 @@ mod tests {
                     .map(|_| Some(pad_str.as_str()))
                     .collect::<Vec<_>>(),
             ));
-            out.push(RecordBatch::try_new(Arc::clone(schema), vec![k_arr, v_arr, p_arr]).unwrap());
+            out.push(RecordBatch::try_new(
+                Arc::clone(schema),
+                vec![k_arr, v_arr, p_arr],
+            )?);
             start = end;
         }
-        out
+        Ok(out)
     }
 
-    fn sorted_rows(batches: &[RecordBatch]) -> Vec<String> {
+    fn sorted_rows(batches: &[RecordBatch]) -> Result<Vec<String>> {
         if batches.iter().all(|b| b.num_rows() == 0) {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         let non_empty: Vec<RecordBatch> = batches
             .iter()
             .filter(|b| b.num_rows() > 0)
             .cloned()
             .collect();
-        let formatted = pretty_format_batches(&non_empty).unwrap().to_string();
+        let formatted = pretty_format_batches(&non_empty)?.to_string();
         let mut lines: Vec<String> = formatted
             .lines()
             .skip(3) // skip header border, header, separator
@@ -1290,7 +1283,7 @@ mod tests {
             .map(ToString::to_string)
             .collect();
         lines.sort();
-        lines
+        Ok(lines)
     }
 
     fn metric_sum(plan: &dyn ExecutionPlan, name: &str) -> usize {
@@ -1299,6 +1292,7 @@ mod tests {
             .unwrap_or(0)
     }
 
+    #[expect(clippy::too_many_arguments)]
     fn build_hash_join(
         left_schema: &SchemaRef,
         right_schema: &SchemaRef,
@@ -1339,8 +1333,8 @@ mod tests {
         let r_keys: Vec<Option<i64>> = (50..150).map(Some).collect();
         let r_vals: Vec<Option<i64>> = (0..100).map(Some).collect();
 
-        let lb = make_batches(&ls, &l_keys, &l_vals, 32, 100);
-        let rb = make_batches(&rs, &r_keys, &r_vals, 32, 50);
+        let lb = make_batches(&ls, &l_keys, &l_vals, 32, 100)?;
+        let rb = make_batches(&rs, &r_keys, &r_vals, 32, 50)?;
 
         let expected_hj = build_hash_join(
             &ls,
@@ -1365,11 +1359,11 @@ mod tests {
             None,
         )?)?);
 
-        let ctx = make_context(64 * 1024 * 1024);
+        let ctx = make_context(64 * 1024 * 1024)?;
         let expected = collect(expected_hj, Arc::clone(&ctx)).await?;
         let actual = collect(Arc::clone(&spill_hj) as Arc<dyn ExecutionPlan>, ctx).await?;
 
-        assert_eq!(sorted_rows(&actual), sorted_rows(&expected));
+        assert_eq!(sorted_rows(&actual)?, sorted_rows(&expected)?);
         assert_eq!(metric_sum(spill_hj.as_ref(), "spill_count"), 0);
         Ok(())
     }
@@ -1383,8 +1377,8 @@ mod tests {
         let r_keys: Vec<Option<i64>> = (1000..3000).map(Some).collect();
         let r_vals: Vec<Option<i64>> = (0..2000).map(Some).collect();
 
-        let lb = make_batches(&ls, &l_keys, &l_vals, 256, 200);
-        let rb = make_batches(&rs, &r_keys, &r_vals, 256, 200);
+        let lb = make_batches(&ls, &l_keys, &l_vals, 256, 200)?;
+        let rb = make_batches(&rs, &r_keys, &r_vals, 256, 200)?;
 
         // 1. Reproduce OOM with native HashJoinExec under tight 512 KiB pool.
         let oom_hj = build_hash_join(
@@ -1398,7 +1392,7 @@ mod tests {
             NullEquality::NullEqualsNothing,
             None,
         )?;
-        let tight_ctx = make_context(512 * 1024);
+        let tight_ctx = make_context(512 * 1024)?;
         let oom_res = collect(oom_hj, Arc::clone(&tight_ctx)).await;
         assert!(
             matches!(oom_res, Err(ref e) if super::is_resources_exhausted(e)),
@@ -1417,7 +1411,7 @@ mod tests {
             NullEquality::NullEqualsNothing,
             None,
         )?;
-        let expected = collect(ref_hj, make_context(64 * 1024 * 1024)).await?;
+        let expected = collect(ref_hj, make_context(64 * 1024 * 1024)?).await?;
 
         // 3. SpillableHashJoinExec succeeds under the exact same 512 KiB pool with identical rows!
         let spill_hj = Arc::new(SpillableHashJoinExec::try_new(build_hash_join(
@@ -1433,11 +1427,11 @@ mod tests {
         )?)?);
         let actual = collect(
             Arc::clone(&spill_hj) as Arc<dyn ExecutionPlan>,
-            make_context(512 * 1024),
+            make_context(512 * 1024)?,
         )
         .await?;
 
-        assert_eq!(sorted_rows(&actual), sorted_rows(&expected));
+        assert_eq!(sorted_rows(&actual)?, sorted_rows(&expected)?);
         assert!(
             metric_sum(spill_hj.as_ref(), "spill_count") > 0,
             "SpillableHashJoinExec must record spill_count > 0"
@@ -1465,8 +1459,8 @@ mod tests {
             r_vals.push(Some(i % 40));
         }
 
-        let lb = make_batches(&ls, &l_keys, &l_vals, 256, 200);
-        let rb = make_batches(&rs, &r_keys, &r_vals, 256, 200);
+        let lb = make_batches(&ls, &l_keys, &l_vals, 256, 200)?;
+        let rb = make_batches(&rs, &r_keys, &r_vals, 256, 200)?;
 
         let filter_schema = Arc::new(Schema::new(vec![
             Field::new("l_val", DataType::Int64, true),
@@ -1531,7 +1525,7 @@ mod tests {
                     null_eq,
                     None,
                 )?;
-                let expected = collect(ref_hj, make_context(64 * 1024 * 1024)).await?;
+                let expected = collect(ref_hj, make_context(64 * 1024 * 1024)?).await?;
 
                 let spill_hj = Arc::new(SpillableHashJoinExec::try_new(build_hash_join(
                     &ls,
@@ -1546,13 +1540,13 @@ mod tests {
                 )?)?);
                 let actual = collect(
                     Arc::clone(&spill_hj) as Arc<dyn ExecutionPlan>,
-                    make_context(384 * 1024),
+                    make_context(384 * 1024)?,
                 )
                 .await?;
 
                 assert_eq!(
-                    sorted_rows(&actual),
-                    sorted_rows(&expected),
+                    sorted_rows(&actual)?,
+                    sorted_rows(&expected)?,
                     "mismatch for join_type={join_type:?}, null_eq={null_eq:?}"
                 );
                 assert!(
@@ -1576,8 +1570,8 @@ mod tests {
         let r_keys: Vec<Option<i64>> = vec![Some(7), Some(7), Some(50), Some(9999)];
         let r_vals: Vec<Option<i64>> = vec![Some(1), Some(2), Some(3), Some(4)];
 
-        let lb = make_batches(&ls, &l_keys, &l_vals, 256, 200);
-        let rb = make_batches(&rs, &r_keys, &r_vals, 32, 4);
+        let lb = make_batches(&ls, &l_keys, &l_vals, 256, 200)?;
+        let rb = make_batches(&rs, &r_keys, &r_vals, 32, 4)?;
 
         let ref_hj = build_hash_join(
             &ls,
@@ -1590,7 +1584,7 @@ mod tests {
             NullEquality::NullEqualsNothing,
             None,
         )?;
-        let expected = collect(ref_hj, make_context(64 * 1024 * 1024)).await?;
+        let expected = collect(ref_hj, make_context(64 * 1024 * 1024)?).await?;
 
         let spill_hj = Arc::new(SpillableHashJoinExec::try_new(build_hash_join(
             &ls,
@@ -1605,11 +1599,11 @@ mod tests {
         )?)?);
         let actual = collect(
             Arc::clone(&spill_hj) as Arc<dyn ExecutionPlan>,
-            make_context(1024 * 1024),
+            make_context(1024 * 1024)?,
         )
         .await?;
 
-        assert_eq!(sorted_rows(&actual), sorted_rows(&expected));
+        assert_eq!(sorted_rows(&actual)?, sorted_rows(&expected)?);
         assert!(
             metric_sum(spill_hj.as_ref(), "fallback_smj_buckets") > 0,
             "extreme single-key skew must trigger SMJ fallback"
@@ -1625,8 +1619,8 @@ mod tests {
         let r_keys: Vec<Option<i64>> = (0..1000).map(Some).collect();
         let r_vals: Vec<Option<i64>> = (0..1000).map(Some).collect();
 
-        let lb = make_batches(&ls, &l_keys, &l_vals, 256, 200);
-        let rb = make_batches(&rs, &r_keys, &r_vals, 256, 200);
+        let lb = make_batches(&ls, &l_keys, &l_vals, 256, 200)?;
+        let rb = make_batches(&rs, &r_keys, &r_vals, 256, 200)?;
 
         let spill_hj = Arc::new(SpillableHashJoinExec::try_new(build_hash_join(
             &ls,
@@ -1641,7 +1635,7 @@ mod tests {
         )?)?);
         let actual = collect(
             Arc::clone(&spill_hj) as Arc<dyn ExecutionPlan>,
-            make_context(384 * 1024),
+            make_context(384 * 1024)?,
         )
         .await?;
 
@@ -1656,10 +1650,10 @@ mod tests {
         use datafusion::physical_expr::expressions::{DynamicFilterPhysicalExpr, lit};
 
         let (ls, rs) = test_schemas();
-        let l0 = make_batches(&ls, &[Some(1)], &[Some(10)], 8, 1);
-        let l1 = make_batches(&ls, &[Some(2)], &[Some(20)], 8, 1);
-        let r0 = make_batches(&rs, &[Some(1)], &[Some(100)], 8, 1);
-        let r1 = make_batches(&rs, &[Some(2)], &[Some(200)], 8, 1);
+        let l0 = make_batches(&ls, &[Some(1)], &[Some(10)], 8, 1)?;
+        let l1 = make_batches(&ls, &[Some(2)], &[Some(20)], 8, 1)?;
+        let r0 = make_batches(&rs, &[Some(1)], &[Some(100)], 8, 1)?;
+        let r1 = make_batches(&rs, &[Some(2)], &[Some(200)], 8, 1)?;
 
         let left = MemorySourceConfig::try_new_exec(&[l0, l1], Arc::clone(&ls), None)?;
         let right = MemorySourceConfig::try_new_exec(&[r0, r1], Arc::clone(&rs), None)?;
@@ -1683,7 +1677,7 @@ mod tests {
             .with_dynamic_filter_expr(Arc::clone(&df))?,
         );
         let spill_hj = Arc::new(SpillableHashJoinExec::try_new(hj)?);
-        let ctx = make_context(64 * 1024 * 1024);
+        let ctx = make_context(64 * 1024 * 1024)?;
         let batches = collect(Arc::clone(&spill_hj) as Arc<dyn ExecutionPlan>, ctx).await?;
         let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
         assert_eq!(total_rows, 2);
@@ -1709,7 +1703,9 @@ mod tests {
                 col("r_key", &rs)?,
                 SortOptions::default(),
             )])
-            .unwrap(),
+            .ok_or_else(|| {
+                datafusion::common::DataFusionError::Internal("empty ordering".into())
+            })?,
             right_raw,
         ));
         let hj = Arc::new(HashJoinExec::try_new(
@@ -1745,8 +1741,8 @@ mod tests {
         let r_keys = vec![Some(2), Some(3), None, Some(5), Some(5)];
         let r_vals = vec![Some(15), Some(25), Some(35), Some(45), Some(55)];
 
-        let lb = make_batches(&ls, &l_keys, &l_vals, 8, 5);
-        let rb = make_batches(&rs, &r_keys, &r_vals, 8, 5);
+        let lb = make_batches(&ls, &l_keys, &l_vals, 8, 5)?;
+        let rb = make_batches(&rs, &r_keys, &r_vals, 8, 5)?;
 
         let filter_schema = Arc::new(Schema::new(vec![
             Field::new("l_val", DataType::Int64, true),
@@ -1805,7 +1801,7 @@ mod tests {
                 NullEquality::NullEqualsNothing,
                 None,
             )?;
-            let ctx = make_context(64 * 1024 * 1024);
+            let ctx = make_context(64 * 1024 * 1024)?;
             let expected = collect(
                 Arc::clone(&ref_hj) as Arc<dyn ExecutionPlan>,
                 Arc::clone(&ctx),
@@ -1818,8 +1814,8 @@ mod tests {
             let actual = collect_stream(smj_stream).await?;
 
             assert_eq!(
-                sorted_rows(&actual),
-                sorted_rows(&expected),
+                sorted_rows(&actual)?,
+                sorted_rows(&expected)?,
                 "forced SMJ fallback mismatch for join_type={join_type:?}"
             );
         }
