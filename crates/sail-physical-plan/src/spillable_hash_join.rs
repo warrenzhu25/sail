@@ -12,13 +12,15 @@ use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::hash_utils::{RandomState, create_hashes};
 use datafusion::common::tree_node::TreeNodeRecursion;
-use datafusion::common::{DataFusionError, JoinType, NullEquality, Result, Statistics, internal_err};
-use datafusion::execution::spill_file::SpillFile;
+use datafusion::common::{
+    DataFusionError, JoinType, NullEquality, Result, Statistics, internal_err,
+};
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
+use datafusion::execution::spill_file::SpillFile;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_expr::expressions::{Column, DynamicFilterPhysicalExpr};
 use datafusion::physical_expr::{Distribution, LexOrdering, PhysicalExprRef, PhysicalSortExpr};
-use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
+use datafusion::physical_plan::execution_plan::{Boundedness, CardinalityEffect, EmissionType};
 use datafusion::physical_plan::joins::utils::JoinFilter;
 use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode, SortMergeJoinExec};
 use datafusion::physical_plan::metrics::{
@@ -210,6 +212,17 @@ impl ExecutionPlan for SpillableHashJoinExec {
         self.inner.fetch()
     }
 
+    fn with_fetch(&self, limit: Option<usize>) -> Option<Arc<dyn ExecutionPlan>> {
+        let updated = self.inner.with_fetch(limit)?;
+        let updated_hj =
+            Arc::downcast::<HashJoinExec>(updated as Arc<dyn Any + Send + Sync>).ok()?;
+        Some(Arc::new(Self::try_new(updated_hj).ok()?))
+    }
+
+    fn cardinality_effect(&self) -> CardinalityEffect {
+        self.inner.cardinality_effect()
+    }
+
     #[expect(deprecated)]
     fn partition_statistics(&self, partition: Option<usize>) -> Result<Arc<Statistics>> {
         self.inner.partition_statistics(partition)
@@ -248,7 +261,10 @@ impl ExecutionPlan for SpillableHashJoinExec {
         }
 
         let left_stream = self.inner.left().execute(partition, Arc::clone(&context))?;
-        let right_stream = self.inner.right().execute(partition, Arc::clone(&context))?;
+        let right_stream = self
+            .inner
+            .right()
+            .execute(partition, Arc::clone(&context))?;
         let output_schema = self.schema();
         let left_schema = self.inner.left().schema();
         let right_schema = self.inner.right().schema();
@@ -334,7 +350,7 @@ impl ExecutionPlan for SpillableHashJoinExec {
                                 st.active_stream = Some(s);
                             }
                             BucketOutcome::Spilled(mut children) => {
-                                // Push in reverse so bucket 0 is processed first (FIFO order).
+                                // Push in reverse onto the LIFO stack so bucket 0 is popped first.
                                 children.reverse();
                                 st.pending_buckets.extend(children);
                             }
@@ -346,24 +362,22 @@ impl ExecutionPlan for SpillableHashJoinExec {
                         depth,
                         force_smj,
                     } => {
-                        let left = open_spill_or_empty(
-                            left_file,
-                            &st.left_spill_mgr,
-                            &st.left_schema,
-                        )?;
-                        let right = open_spill_or_empty(
-                            right_file,
-                            &st.right_spill_mgr,
-                            &st.right_schema,
-                        )?;
+                        let left =
+                            open_spill_or_empty(left_file, &st.left_spill_mgr, &st.left_schema)?;
+                        let right =
+                            open_spill_or_empty(right_file, &st.right_spill_mgr, &st.right_schema)?;
                         if force_smj {
                             st.fallback_smj_buckets.add(1);
                             debug!(
                                 "SpillableHashJoinExec[partition={}] falling back to external SortMergeJoinExec at depth={depth}",
                                 st.partition
                             );
-                            let smj_stream =
-                                execute_fallback_smj(&st.inner, left, right, Arc::clone(&st.context))?;
+                            let smj_stream = execute_fallback_smj(
+                                &st.inner,
+                                left,
+                                right,
+                                Arc::clone(&st.context),
+                            )?;
                             st.active_stream = Some(smj_stream);
                         } else {
                             match run_or_spill_bucket(&mut st, left, right, depth).await? {
@@ -547,12 +561,6 @@ async fn run_or_spill_bucket(
                     );
                     let empty_left: SendableRecordBatchStream =
                         Box::pin(EmptyRecordBatchStream::new(Arc::clone(&st.left_schema)));
-                    let dummy_build_res = MemoryConsumer::new(format!(
-                        "SpillableHashJoinFallbackBuild[{}:{depth}]",
-                        st.partition
-                    ))
-                    .with_can_spill(true)
-                    .register(st.context.memory_pool());
                     return spill_into_buckets(
                         st,
                         buffered_batches,
@@ -560,7 +568,7 @@ async fn run_or_spill_bucket(
                         empty_left,
                         reclaimed_right,
                         depth,
-                        dummy_build_res,
+                        None,
                     )
                     .await;
                 }
@@ -577,7 +585,7 @@ async fn run_or_spill_bucket(
         left_stream,
         right_stream,
         depth,
-        build_res,
+        Some(build_res),
     )
     .await
 }
@@ -590,7 +598,7 @@ async fn spill_into_buckets(
     mut left_stream: SendableRecordBatchStream,
     mut right_stream: SendableRecordBatchStream,
     depth: usize,
-    build_res: MemoryReservation,
+    build_res: Option<MemoryReservation>,
 ) -> Result<BucketOutcome> {
     st.spill_count.add(1);
     // Complete any attached dynamic filter immediately so downstream scans never wait on a
@@ -603,7 +611,8 @@ async fn spill_into_buckets(
     }
 
     let random_state = bucket_random_state(depth);
-    let left_keys: Vec<PhysicalExprRef> = st.inner.on().iter().map(|(l, _)| Arc::clone(l)).collect();
+    let left_keys: Vec<PhysicalExprRef> =
+        st.inner.on().iter().map(|(l, _)| Arc::clone(l)).collect();
     let right_keys: Vec<PhysicalExprRef> =
         st.inner.on().iter().map(|(_, r)| Arc::clone(r)).collect();
     let join_type = *st.inner.join_type();
@@ -628,63 +637,63 @@ async fn spill_into_buckets(
                 | JoinType::RightSemi
         );
 
-    let mut build_writers = (0..NUM_SPILL_BUCKETS)
-        .map(|_| None)
-        .collect::<Vec<_>>();
+    let mut build_writers = (0..NUM_SPILL_BUCKETS).map(|_| None).collect::<Vec<_>>();
     let mut build_rows = vec![0usize; NUM_SPILL_BUCKETS];
     let mut build_null_rr = 0usize;
     let left_spill_mgr = Arc::clone(&st.left_spill_mgr);
     let right_spill_mgr = Arc::clone(&st.right_spill_mgr);
 
+    macro_rules! append_partitioned {
+        ($batch:expr, $keys:expr, $drop_nulls:expr, $null_rr:expr, $mgr:expr, $writers:expr, $rows:expr, $msg:expr) => {
+            for (b, sliced) in partition_batch(
+                $batch,
+                $keys,
+                &random_state,
+                null_equality,
+                $drop_nulls,
+                &mut $null_rr,
+            )? {
+                let count = sliced.num_rows();
+                let writer = match $writers[b].as_mut() {
+                    Some(w) => w,
+                    None => {
+                        $writers[b] = Some($mgr.create_in_progress_file($msg)?);
+                        $writers[b].as_mut().unwrap()
+                    }
+                };
+                writer.append_batch(&sliced)?;
+                $rows[b] += count;
+            }
+        };
+    }
+
     for batch in buffered_batches.drain(..) {
-        for (b, sliced) in partition_batch(
+        append_partitioned!(
             &batch,
             &left_keys,
-            &random_state,
-            null_equality,
             drop_null_build,
-            &mut build_null_rr,
-        )? {
-            let count = sliced.num_rows();
-            let writer = match build_writers[b].as_mut() {
-                Some(w) => w,
-                None => {
-                    build_writers[b] = Some(
-                        left_spill_mgr.create_in_progress_file("SpillableHashJoin build bucket")?,
-                    );
-                    build_writers[b].as_mut().unwrap()
-                }
-            };
-            writer.append_batch(&sliced)?;
-            build_rows[b] += count;
-        }
+            build_null_rr,
+            left_spill_mgr,
+            build_writers,
+            build_rows,
+            "SpillableHashJoin build bucket"
+        );
     }
     // Free buffered in-memory build reservation immediately before draining remaining stream.
     drop(buffered_batches);
     drop(build_res);
 
     if let Some(batch) = overflow_batch {
-        for (b, sliced) in partition_batch(
+        append_partitioned!(
             &batch,
             &left_keys,
-            &random_state,
-            null_equality,
             drop_null_build,
-            &mut build_null_rr,
-        )? {
-            let count = sliced.num_rows();
-            let writer = match build_writers[b].as_mut() {
-                Some(w) => w,
-                None => {
-                    build_writers[b] = Some(
-                        left_spill_mgr.create_in_progress_file("SpillableHashJoin build bucket")?,
-                    );
-                    build_writers[b].as_mut().unwrap()
-                }
-            };
-            writer.append_batch(&sliced)?;
-            build_rows[b] += count;
-        }
+            build_null_rr,
+            left_spill_mgr,
+            build_writers,
+            build_rows,
+            "SpillableHashJoin build bucket"
+        );
     }
 
     while let Some(batch_res) = left_stream.next().await {
@@ -692,27 +701,16 @@ async fn spill_into_buckets(
         if batch.num_rows() == 0 {
             continue;
         }
-        for (b, sliced) in partition_batch(
+        append_partitioned!(
             &batch,
             &left_keys,
-            &random_state,
-            null_equality,
             drop_null_build,
-            &mut build_null_rr,
-        )? {
-            let count = sliced.num_rows();
-            let writer = match build_writers[b].as_mut() {
-                Some(w) => w,
-                None => {
-                    build_writers[b] = Some(
-                        left_spill_mgr.create_in_progress_file("SpillableHashJoin build bucket")?,
-                    );
-                    build_writers[b].as_mut().unwrap()
-                }
-            };
-            writer.append_batch(&sliced)?;
-            build_rows[b] += count;
-        }
+            build_null_rr,
+            left_spill_mgr,
+            build_writers,
+            build_rows,
+            "SpillableHashJoin build bucket"
+        );
     }
 
     let mut build_files: Vec<Option<Arc<dyn SpillFile>>> = Vec::with_capacity(NUM_SPILL_BUCKETS);
@@ -723,9 +721,7 @@ async fn spill_into_buckets(
         });
     }
 
-    let mut probe_writers = (0..NUM_SPILL_BUCKETS)
-        .map(|_| None)
-        .collect::<Vec<_>>();
+    let mut probe_writers = (0..NUM_SPILL_BUCKETS).map(|_| None).collect::<Vec<_>>();
     let mut probe_rows = vec![0usize; NUM_SPILL_BUCKETS];
     let mut probe_null_rr = 0usize;
 
@@ -734,28 +730,16 @@ async fn spill_into_buckets(
         if batch.num_rows() == 0 {
             continue;
         }
-        for (b, sliced) in partition_batch(
+        append_partitioned!(
             &batch,
             &right_keys,
-            &random_state,
-            null_equality,
             drop_null_probe,
-            &mut probe_null_rr,
-        )? {
-            let count = sliced.num_rows();
-            let writer = match probe_writers[b].as_mut() {
-                Some(w) => w,
-                None => {
-                    probe_writers[b] = Some(
-                        right_spill_mgr
-                            .create_in_progress_file("SpillableHashJoin probe bucket")?,
-                    );
-                    probe_writers[b].as_mut().unwrap()
-                }
-            };
-            writer.append_batch(&sliced)?;
-            probe_rows[b] += count;
-        }
+            probe_null_rr,
+            right_spill_mgr,
+            probe_writers,
+            probe_rows,
+            "SpillableHashJoin probe bucket"
+        );
     }
 
     let mut probe_files: Vec<Option<Arc<dyn SpillFile>>> = Vec::with_capacity(NUM_SPILL_BUCKETS);
@@ -818,8 +802,8 @@ async fn spill_into_buckets(
 fn bucket_random_state(depth: usize) -> RandomState {
     // Orthogonal to DataFusion's default shuffle hash seeds, and distinct per recursion depth
     // so each spill level re-hashes cleanly.
-    let seed: u64 = 0x517c_c1b7_2722_0a95u64
-        .wrapping_add((depth as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+    let seed: u64 =
+        0x517c_c1b7_2722_0a95u64.wrapping_add((depth as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
     RandomState::with_seed(seed)
 }
 
@@ -1160,15 +1144,15 @@ mod tests {
     use datafusion::arrow::util::pretty::pretty_format_batches;
     use datafusion::common::{JoinSide, JoinType, NullEquality, Result};
     use datafusion::datasource::memory::MemorySourceConfig;
+    use datafusion::execution::TaskContext;
     use datafusion::execution::memory_pool::FairSpillPool;
     use datafusion::execution::runtime_env::RuntimeEnvBuilder;
-    use datafusion::execution::TaskContext;
     use datafusion::logical_expr::Operator;
     use datafusion::physical_expr::expressions::{BinaryExpr, Column, col};
+    use datafusion::physical_plan::ExecutionPlan;
     use datafusion::physical_plan::collect;
     use datafusion::physical_plan::joins::utils::{ColumnIndex, JoinFilter};
     use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode};
-    use datafusion::physical_plan::ExecutionPlan;
 
     use super::SpillableHashJoinExec;
 
@@ -1219,7 +1203,9 @@ mod tests {
             let k_arr = Arc::new(Int64Array::from(keys[start..end].to_vec()));
             let v_arr = Arc::new(Int64Array::from(vals[start..end].to_vec()));
             let p_arr = Arc::new(StringArray::from(
-                (start..end).map(|_| Some(pad_str.as_str())).collect::<Vec<_>>(),
+                (start..end)
+                    .map(|_| Some(pad_str.as_str()))
+                    .collect::<Vec<_>>(),
             ));
             out.push(RecordBatch::try_new(Arc::clone(schema), vec![k_arr, v_arr, p_arr]).unwrap());
             start = end;
@@ -1264,15 +1250,14 @@ mod tests {
         null_equality: NullEquality,
         fetch: Option<usize>,
     ) -> Result<Arc<HashJoinExec>> {
-        let left = MemorySourceConfig::try_new_exec(&[left_batches], Arc::clone(left_schema), None)?;
+        let left =
+            MemorySourceConfig::try_new_exec(&[left_batches], Arc::clone(left_schema), None)?;
         let right =
             MemorySourceConfig::try_new_exec(&[right_batches], Arc::clone(right_schema), None)?;
         let mut hj = HashJoinExec::try_new(
             left,
             right,
-            vec![
-                (col("l_key", left_schema)?, col("r_key", right_schema)?),
-            ],
+            vec![(col("l_key", left_schema)?, col("r_key", right_schema)?)],
             filter,
             &join_type,
             projection,
@@ -1412,7 +1397,11 @@ mod tests {
         let mut r_keys = Vec::with_capacity(1500);
         let mut r_vals = Vec::with_capacity(1500);
         for i in 0..1500i64 {
-            r_keys.push(if i % 19 == 0 { None } else { Some((i + 200) % 700) });
+            r_keys.push(if i % 19 == 0 {
+                None
+            } else {
+                Some((i + 200) % 700)
+            });
             r_vals.push(Some(i % 40));
         }
 
@@ -1456,7 +1445,10 @@ mod tests {
         ];
 
         for join_type in join_types {
-            for null_eq in [NullEquality::NullEqualsNothing, NullEquality::NullEqualsNull] {
+            for null_eq in [
+                NullEquality::NullEqualsNothing,
+                NullEquality::NullEqualsNull,
+            ] {
                 let filter = match join_type {
                     JoinType::LeftMark | JoinType::RightMark => None,
                     _ => Some(join_filter.clone()),
@@ -1680,6 +1672,97 @@ mod tests {
             spill_hj.properties().eq_properties.eq_group().to_string(),
             hj.properties().eq_properties.eq_group().to_string()
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn forced_smj_fallback_matches_hash_join_for_all_join_types() -> Result<()> {
+        use datafusion::physical_plan::common::collect as collect_stream;
+
+        let (ls, rs) = test_schemas();
+        let l_keys = vec![Some(1), Some(2), Some(2), None, Some(5)];
+        let l_vals = vec![Some(10), Some(20), Some(30), Some(40), Some(50)];
+        let r_keys = vec![Some(2), Some(3), None, Some(5), Some(5)];
+        let r_vals = vec![Some(15), Some(25), Some(35), Some(45), Some(55)];
+
+        let lb = make_batches(&ls, &l_keys, &l_vals, 8, 5);
+        let rb = make_batches(&rs, &r_keys, &r_vals, 8, 5);
+
+        let filter_schema = Arc::new(Schema::new(vec![
+            Field::new("l_val", DataType::Int64, true),
+            Field::new("r_val", DataType::Int64, true),
+        ]));
+        let join_filter = JoinFilter::new(
+            Arc::new(BinaryExpr::new(
+                Arc::new(Column::new("l_val", 0)),
+                Operator::Gt,
+                Arc::new(Column::new("r_val", 1)),
+            )),
+            vec![
+                ColumnIndex {
+                    index: 1,
+                    side: JoinSide::Left,
+                },
+                ColumnIndex {
+                    index: 1,
+                    side: JoinSide::Right,
+                },
+            ],
+            filter_schema,
+        );
+
+        for join_type in [
+            JoinType::Inner,
+            JoinType::Left,
+            JoinType::Right,
+            JoinType::Full,
+            JoinType::LeftSemi,
+            JoinType::LeftAnti,
+            JoinType::RightSemi,
+            JoinType::RightAnti,
+            JoinType::LeftMark,
+            JoinType::RightMark,
+        ] {
+            let filter = match join_type {
+                JoinType::LeftMark | JoinType::RightMark => None,
+                _ => Some(join_filter.clone()),
+            };
+            let proj = match join_type {
+                JoinType::Inner | JoinType::Left | JoinType::Right | JoinType::Full => {
+                    Some(vec![4, 0, 1, 3])
+                }
+                _ => None,
+            };
+
+            let ref_hj = build_hash_join(
+                &ls,
+                &rs,
+                lb.clone(),
+                rb.clone(),
+                join_type,
+                filter.clone(),
+                proj.clone(),
+                NullEquality::NullEqualsNothing,
+                None,
+            )?;
+            let ctx = make_context(64 * 1024 * 1024);
+            let expected = collect(
+                Arc::clone(&ref_hj) as Arc<dyn ExecutionPlan>,
+                Arc::clone(&ctx),
+            )
+            .await?;
+
+            let left_stream = ref_hj.left().execute(0, Arc::clone(&ctx))?;
+            let right_stream = ref_hj.right().execute(0, Arc::clone(&ctx))?;
+            let smj_stream = super::execute_fallback_smj(&ref_hj, left_stream, right_stream, ctx)?;
+            let actual = collect_stream(smj_stream).await?;
+
+            assert_eq!(
+                sorted_rows(&actual),
+                sorted_rows(&expected),
+                "forced SMJ fallback mismatch for join_type={join_type:?}"
+            );
+        }
         Ok(())
     }
 }
