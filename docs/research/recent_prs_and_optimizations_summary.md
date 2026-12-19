@@ -1,6 +1,6 @@
 # Sail 近期 PR 与性能优化全景深度解析（技术博客 / Kindle 阅读版）
 
-> 本文面向希望**不翻原始 `git diff` 就能彻底读懂每一项优化的设计动机、前置背景、核心代码改动、组件协作流程与实测收益**的读者，将截至 2026-12-19 在 `warrenzhu25/sail` 上完成的 17 项核心 PR 与分布式性能优化整理成一篇自洽的技术长文。每一项均经过**跨模型（Gemini 4 Neon / Gemini 4 Hydrogen / Claude Opus 5.5）逐行对照源码与 git diff 交叉验证**。
+> 本文面向希望**不翻原始 `git diff` 就能彻底读懂每一项优化的设计动机、前置背景、核心代码改动、组件协作流程与实测收益**的读者，将截至 2026-12-19 在 `warrenzhu25/sail` 上保留推进的 14 项核心 PR 与分布式性能优化整理成一篇自洽的技术长文（已移除确定不合入上游的 CRC32 帧头 / `sail-cache` TTL / Delta Lake `.files` 三项）。每一项均附带**带内联中文注释的核心代码 `diff`**，并经过跨模型（Gemini 4 Neon / Claude Opus 5.5）逐行对照源码交叉验证。
 >
 > 相关深度架构背景文档：
 > - `docs/research/shuffle_and_aqe_architecture_deep_dive.md`
@@ -72,36 +72,34 @@ SQL / Spark Connect 请求
 
 | 编号 | 主题 | 状态 | 分支 / Commit / PR | 改动规模 |
 |---|---|---|---|---|
-| **1a** | Storage Shuffle 写缓冲纳入 `MemoryPool` | **已发 PR（18/18 CI 全绿 + Copilot 🟢 Approval）** | `lakehq/sail#3323` (`10fbc61`) | 1 file, `+326 / -29` |
-| **1b** | Storage Shuffle 文件 CRC32 完整性校验帧 | **已主动关闭（按 `@linhr` 架构反馈）** | `lakehq/sail#3324` (`bfcdc50`, Closed) | 3 files, `+364 / -9` |
-| **3** | `sail-cache` 动态 Limit & TTL 热更新 | **本地独立 PR 就绪** | `pr/sail-cache-dynamic-limit-ttl-rebase` (`b1430ff`) | 6 files, `+826 / -189` |
-| **4** | `join_reorder` 支持 `SortMergeJoinExec` | **本地独立 PR 就绪** | `pr/join-reorder-smj-rebase` (`8ca6d3e`) | 3 files, `+447 / -84` |
-| **5** | Q14 分布式 Dynamic Filter 死锁修复 | **保留在 `dev`**（依赖 `dev` 动态过滤） | `377ca81` | 1 file, `+125 / -1` |
-| **6** | AQE Broadcast Join 放大门槛修复 | **保留在 `dev`**（依赖 `adaptive.rs`） | `2e97189` | 1 file, `+57 / -1` |
-| **7** | Worker 级 Storage Broadcast Cache（PR 7） | **本地独立 PR 就绪** | `pr/storage-shuffle-broadcast-cache` (`819a4e0`) | 5 files, `+629 / -5` |
-| **8** | AQE `SMJ → BHJ` 转换与 `SortExec` 消除 | **保留在 `dev`**（依赖 `adaptive.rs`） | `9206e33` / `d5048db`（99/99 TPC-DS SF100 `-21.9%`） | 1 file, `+347 / -70` |
-| **9** | Worker 级共享 `PreparedHashJoinBuild`（PR 6） | **本地独立 PR 就绪** | `pr/shared-prepared-hash-join-build` (`c3dbc62`) | 6 files, `+853 / -11` |
-| **10** | 超大 Partitioned Join 自动切 SMJ（PR 8） | **本地独立 PR 就绪** | `pr/select-large-sort-merge-join` (`305c1b6`, `dev`: `af6e483`) | 5 files, `+644 / -0` |
-| **11** | Delta Lake `.files` 元数据表（PR 5） | **本地独立 PR 就绪** | `pr/delta-files-rebase` (`acb1fa5`) | 4 files, `+921 / -7` |
-| **12** | Storage Shuffle 流式读写（Multipart + `StreamDecoder`，PR 9） | **本地独立 PR 就绪** | `pr/storage-shuffle-streaming-io` (`b6974cc`, `dev`: `aafec1e`) | 1 file, `+546 / -69` |
-| **13** | AQE Worker 级广播放大核算 + SMJ Skew 单测 | **已合入 `dev`**（依赖 `adaptive.rs`） | `1ab2eff`（17/17 单测） | 4 files, `+162 / -10` |
-| **14** | 跨 Blocking Shuffle 分布式 Semi-Join Bloom Filter 剪枝 | **已合入 `dev`**（45/45 单测 + Claude 复核 + SF1000/SF100 实测） | `ca34e67`（SF1000 `q5 -43%`/`q8 -65%`/`q9 -32%`，TPC-DS 99/99） | 19 files（含 2 个新模块） |
-| **15** | 零魔数自动内存感知：SMJ 阈值与 Worker 缓存动态预算 | **已合入 `dev`**（基于 cgroup/物理内存 + `MemoryPool` 自动推导） | `dev` | 11 files |
+| **1** | Storage Shuffle 写缓冲纳入 `MemoryPool` | **已发 PR（CI 全绿 + Copilot 🟢 Approval）** | `lakehq/sail#3323` (`10fbc61`) | 1 file, `+326 / -29` |
+| **2** | `join_reorder` 支持 `SortMergeJoinExec` | **本地独立 PR 就绪** | `pr/join-reorder-smj-rebase` (`8ca6d3e`) | 3 files, `+447 / -84` |
+| **3** | Q14 分布式 Dynamic Filter 死锁修复 | **保留在 `dev`**（依赖 `dev` 动态过滤） | `377ca81` | 1 file, `+125 / -1` |
+| **4** | AQE Broadcast Join 放大门槛修复 | **保留在 `dev`**（依赖 `adaptive.rs`） | `2e97189` | 1 file, `+57 / -1` |
+| **5** | Worker 级 Storage Broadcast Cache（PR 7） | **本地独立 PR 就绪（待 rebase 到最新 main）** | `pr/storage-shuffle-broadcast-cache` (`819a4e0`) | 5 files, `+629 / -5` |
+| **6** | AQE `SMJ → BHJ` 转换与 `SortExec` 消除 | **保留在 `dev`**（依赖 `adaptive.rs`） | `9206e33` / `d5048db`（99/99 TPC-DS SF100 `-21.9%`） | 1 file, `+347 / -70` |
+| **7** | Worker 级共享 `PreparedHashJoinBuild`（PR 6） | **本地独立 PR 就绪（已基于最新 main）** | `pr/shared-prepared-hash-join-build` (`9e9460d`) | 6 files, `+853 / -11` |
+| **8** | 超大 Partitioned Join 自动切 SMJ（PR 8） | **本地独立 PR 就绪（已基于最新 main）** | `pr/select-large-sort-merge-join` (`7602b02`, `dev`: `af6e483`) | 5 files, `+644 / -0` |
+| **9** | Storage Shuffle 流式读写（Multipart + `StreamDecoder`，PR 9） | **本地独立 PR 就绪** | `pr/storage-shuffle-streaming-io` (`6e8dfa5`, `dev`: `aafec1e`) | 1 file, `+546 / -69` |
+| **10** | AQE Worker 级广播放大核算 + SMJ Skew 单测 | **已合入 `dev`**（依赖 `adaptive.rs`） | `1ab2eff`（17/17 单测） | 4 files, `+162 / -10` |
+| **11** | 跨 Blocking Shuffle 分布式 Semi-Join Bloom Filter 剪枝 | **已合入 `dev`**（45/45 单测 + Claude 复核 + SF1000/SF100 实测） | `ca34e67`（SF1000 `q5 -43%`/`q8 -65%`/`q9 -32%`，TPC-DS 99/99） | 19 files（含 2 个新模块） |
+| **12** | 零魔数自动内存感知：SMJ 阈值与 Worker 缓存动态预算 | **已合入 `dev`**（基于 cgroup/物理内存 + `MemoryPool` 自动推导） | `dev` | 11 files |
+| **13** | `SpillableHashJoinExec`：可落盘 Grace Hash Join + SMJ 倾斜兜底 | **本地独立 PR 就绪（已基于最新 main）** | `pr/spillable-hash-join` (`563ea2c`, `dev`: `c7dcb7b`) | 11 files, `+1981` |
+| **14** | `PushLeftSemiLeftAntiThroughJoin`（攻克 SF1000 Q18 → 22/22 通关） | **本地独立 PR 就绪（已基于最新 main）** | `pr/push-down-semi-anti-join` (`f09c6d2`, `dev`: `dd3c993`) | 2 files, `+526` |
 
-### 上游可提交性分级（维护者视角需求体检，2026-12-17）
+### 上游可提交性分级（维护者视角需求体检）
 
-吸取 PR #3324 被 `@linhr` 询问 concrete use case 的经验，并对照 `lakehq/sail` Open Issues，将 7 个本地独立 PR 分支按「需求真实性 & 上游接受度」分为三档，审阅与发 PR 时按梯队筛选：
+对照 `lakehq/sail` Open Issues 与维护者公开方向，将保留的本地独立 PR 分支按「上游接受度 & 收益」分为两档：
 
-- **第一档（真实硬需求 / 直接命中上游 Issue 或维护者公开方向，优先发）**：
-  - **PR 9**（`pr/storage-shuffle-streaming-io`）：直接命中上游 **Issue #2987** + `@linhr` 在 #3324 亲口提出的 streaming shuffle 路线图；零新配置、纯标准 Arrow IPC、1 TB 峰值 RSS 降 ~37%。
+- **第一档（真实硬需求 / 高收益 / 零或极低配置成本，优先发）**：
+  - **PR 9**（`pr/storage-shuffle-streaming-io`）：直接命中上游 **Issue #2987** + `@linhr` 提出的 streaming shuffle 路线图；零新配置、纯标准 Arrow IPC、1 TB 峰值 RSS 降 ~37%。
   - **PR 7**（`pr/storage-shuffle-broadcast-cache`）：纯内部性能优化、零新配置，直接消除同 Worker 多 Task 重复 `LIST/GET`（呼应 **Issue #3083**）。
-  - **PR 6**（`pr/shared-prepared-hash-join-build`）：硬核性能优化（TPC-DS SF100 真实触发 83 次），但改动较大（+853 行），发前建议评估是否补一个简洁开关。
-- **第二档（合理补缺 / 存在设计权衡，挑着发或先讨论）**：
-  - **PR 4**（`pr/join-reorder-smj-rebase`）：修补 Sail 已有配置 `prefer_hash_join = false` 时 `join_reorder` 失效的缺口，零新配置，说服力强。
-  - **PR 8**（`pr/select-large-sort-merge-join`）：新增用户配置项且依赖静态估算（阈值敏感），维护者可能倾向由运行时 AQE 或 DataFusion HashJoin spill 解决——**建议先留本地 `dev` 或先开 Issue 讨论**。
-- **第三档（偏超前/自设需求或易与上游撞车，暂不直接发 PR）**：
-  - **PR 3**（`pr/sail-cache-dynamic-limit-ttl-rebase`）：目前尚无明确上游 Issue 或用户 `SET` 调用方要求热更新缓存，直接发 +826 行极易被问 use case——**留作本地储备**。
-  - **PR 5**（`pr/delta-files-rebase`）：上游近期密集改动 Delta Lake（`#3334`/`#3327`/`#3328`），且同时开启 `.detail`/`.history`/`.files` 三个新表名后缀，属于产品面 Feature——**建议先开 Feature Issue 确认语法再发 PR**。
+  - **PR 6**（`pr/shared-prepared-hash-join-build`）：硬核性能优化（TPC-DS SF100 真实触发 83 次），消除同 Worker 重复构建广播哈希表，已 rebase 到最新 `upstream/main` 并经 Claude 复核。
+  - **Q18 逻辑优化**（`pr/push-down-semi-anti-join`）：对标 Spark Catalyst 经典规则，2 个文件零配置，将 1 TB TPC-H Q18 从 600s 超时拉进 281s。
+- **第二档（合理补缺 / 较大架构特性，挑着发或先讨论）**：
+  - **PR 4**（`pr/join-reorder-smj-rebase`）：修补 `prefer_hash_join = false` 时 `join_reorder` 失效的缺口，零新配置。
+  - **`SpillableHashJoinExec`**（`pr/spillable-hash-join`）：1 TB Q9 峰值内存降 >10×（80 GiB OOM → 7.34 GiB 通过），上游分支默认关闭（`default: "false"`）确保零侵入。
+  - **PR 8**（`pr/select-large-sort-merge-join`）：新增用户配置项且依赖静态估算，建议留本地 `dev` 或先开 Issue 讨论。
 
 ---
 
@@ -188,104 +186,7 @@ StorageStreamManager::create_stream()
 
 ---
 
-### 2. PR #3324：Storage Shuffle 文件 CRC32 完整性校验帧（已按维护者反馈关闭）
-
-- **PR 链接**：`https://github.com/lakehq/sail/pull/3324`（**Closed**）
-- **维护者 `@linhr` 架构反馈与关闭结论（2026-12-16）**：
-  - `@linhr` 指出：内嵌自定义 CRC32 帧头会破坏标准 Arrow IPC 格式（不利于外部工具分析/监控），且会**妨碍未来支持 shuffle 文件的 streaming read/write**；数据完整性更适合放在**存储层**（例如对接 S3 原生 object metadata checksum），而非 shuffle 文件格式内部。
-  - 已回复认同并主动关闭 #3324，聚焦推进其他高收益 PR。
-- **分支 / Commit**：`pr/storage-shuffle-crc32-checksum` (`bfcdc50`, 基于 `upstream/main` `fa5bf37`)
-- **改动文件与行数**：
-  - `crates/sail-execution/src/stream/storage/core.rs`：**`+362 / -9`**（其中 ~287 行为单测，核心实现约 75 行）
-  - `crates/sail-execution/Cargo.toml`：**`+1`**（引入 `crc32fast`）
-  - `Cargo.lock`：**`+1`**
-
-#### 问题是什么 & Root Cause
-Storage Shuffle 将 Arrow IPC 数据落盘/写入对象存储后，读端直接把字节交给 `StreamReader::try_new` 解码。如果底层磁盘、网络或对象存储出现**静默位翻转（silent bit-flip）或截断**：
-1. 发生在数据载荷（如 `Int32Array` 原始数值字节）里的位翻转，Arrow IPC 解码器**完全不会报错**，会悄无声息地产生错误查询结果；
-2. 即便触发 Arrow 格式错误，它会被包装成普通的 `ArrowError`（不可重试），导致整个 Query 直接失败，而无法触发 Sail 调度器的 Stage/Task 重试机制。
-
-#### 怎么修复的
-1. 定义 12 字节完整性帧头：8 字节魔数 `b"SAILSHF1"` + 4 字节小端 CRC32（`crc32fast::hash(payload)`），紧跟完整 Arrow IPC 字节流。
-2. 写端在 `flush` 时为每个 `part-*.arrow` 加上帧头；读端读取完整对象后：
-   - 若以 `SAILSHF1` 开头：校验长度至少 12 字节且 CRC32 一致，不一致则通过 `invalid_storage_frame_error` 返回 `CommonErrorCause::Io(...)`（**可重试错误**），让调度器自动重算上游或重试拉取。
-   - **向后兼容旧文件**：若对象不以 `SAILSHF1` 开头，进一步显式检查前 4 字节是否为 Arrow IPC 合法续传标记 `[0xFF, 0xFF, 0xFF, 0xFF]`，只有合法旧格式才走 legacy 解码；0 字节空文件会被直接拒绝并报可重试 `Io` 错误（正常空流在 `commit()` 时不产生任何对象文件），防止帧头损坏或空文件被误当成旧格式静默吞掉。
-
-#### 双模型交叉验证发现了什么
-- 发现初版“不以 `SAILSHF1` 开头就当作 legacy IPC”存在漏洞：如果 `SAILSHF1` 魔数本身发生位翻转，就会绕过 CRC 校验！因此补上了 `[0xFF; 4]` 的正向 Arrow IPC 校验；
-- 抽出 `invalid_storage_frame_error` 辅助函数消除重复错误构造；
-- 补全单测断言校验失败返回的确实是 `CommonErrorCause::Io(_)` 且 `is_retryable() == true`，并同步更新了 `Cargo.lock`。
-
-#### 怎么测试的
-- `cargo test -p sail-execution stream::storage`：**7/7 passed**
-- `cargo clippy -p sail-execution --tests -- -D warnings`：**0 warnings**
-- 覆盖场景：`None / Lz4 / Zstd` 三种压缩往返、数据区单 bit 翻转（`300 -> 301`，Arrow IPC 本身会静默通过但 CRC32 捕获）、CRC 校验字段 `[8..12]` 位翻转、payload 截断、截断帧头、`< 8` 字节文件、0 字节空文件、魔数损坏、legacy 无帧头 Arrow IPC 文件兼容。
-
-#### 风险与缓解
-- **风险 1（滚动升级兼容性）**：老版本 Worker 无法读取新版本写出的带 `SAILSHF1` 帧头的文件。
-  - **缓解**：Shuffle 文件是单次 Job 生命周期内的临时数据，不存在跨集群版本共享；新版本同时兼容读老格式文件。
-- **风险 2（CPU 开销）**：每个 Shuffle 文件多做一次 CRC32 计算。
-  - **缓解**：`crc32fast` 在 x86_64/ARM64 上自动走硬件 SIMD/CRC 指令，吞吐可达 10+ GB/s，相对 Arrow IPC 编解码与网络/磁盘 I/O 开销可以忽略（< 0.5%）。
-
----
-
 ## 第二部分：本地已完成双模型交叉验证与单测、待确认发 PR
-
-### 3. PR 3：`sail-cache` 动态 Limit & TTL 热更新
-
-- **本地分支 / Commit**：`pr/sail-cache-dynamic-limit-ttl-rebase` (`b1430ff`, 基于 `upstream/main` `fa5bf37`)
-- **改动文件与行数**：
-  - `crates/sail-cache/src/dynamic.rs`：**`+488`**（新增统一泛型组件 `DynamicMokaCache`）
-  - `crates/sail-cache/src/file_listing_cache.rs`：**`+110 / -66`**
-  - `crates/sail-cache/src/file_metadata_cache.rs`：**`+74 / -45`**
-  - `crates/sail-cache/src/file_range_cache.rs`：**`+74 / -28`**
-  - `crates/sail-cache/src/file_statistics_cache.rs`：**`+79 / -50`**
-  - `crates/sail-cache/src/lib.rs`：**`+1`**
-  - 合计：6 files, **`+826 / -189`**（4 个业务 cache 的**生产代码**大幅瘦身，文件总行数净增是因为各文件补充了动态 limit/TTL 单测）
-
-#### 问题是什么 & Root Cause
-`sail-cache` 中的 4 个核心缓存（`MokaFileListingCache`、`MokaFileMetadataCache`、`MokaFileRangeCache`、`MokaFileStatisticsCache`）均基于 `moka::sync::Cache`。Moka 的 `max_capacity` 和 `time_to_live` 只能在构建时设定，无法在运行时热更新（例如用户通过 `SET` 动态调整缓存大小或 TTL 时，原先要么不生效，要么需要整机重启）。
-
-#### 修复前 vs 修复后：核心代码改动精讲
-**修复前**：4 个缓存类（Listing / Metadata / Range / Statistics）各自持有独立的 `moka::sync::Cache`，构建时把 `max_capacity` 和 `time_to_live` 写死。若要热更新，早期初版在 4 个文件里各自复制了 ~100 行加锁与迁移代码，且 `limit`、`ttl`、`cache` 分开加锁存在竞态窗口。
-
-**修复后**：抽出单一泛型引擎 `DynamicMokaCache<K, V>`（`crates/sail-cache/src/dynamic.rs`），4 个业务缓存全部瘦身为薄封装直接委托给它：
-```text
-DynamicMokaCache<K, V>
-  └─ state: RwLock<CacheState<K, V>>          ◀── 单把读写锁原子管理三者，彻底消除多锁竞态
-       ├─ limit: u64                          (0 = 禁用缓存并清空)
-       ├─ ttl: Option<Duration>               (None = 永不过期; Some(0) = 立即过期)
-       └─ cache: moka::sync::Cache<K, TimedEntry<V>>
-            └─ TimedEntry { value: V, inserted_at: Instant, weight: u32 }
-            └─ TimedExpiry(ttl): 实现 Moka Expiry trait，重建后保留每条记录的剩余 TTL
-
-常规读/写路径（get / put / contains_key）：仅拿读锁，无重建开销；读路径同步校验 inserted_at + ttl。
-热更新路径（update_cache_limit / update_cache_ttl）：
-  拿写锁 → rebuild_locked():
-    1. 过滤掉在新 ttl 下已过期的条目
-    2. 若新 limit 变小：按 inserted_at 降序选出最新的存活集，再以 .rev()（先老后新）插回新 Moka 缓存
-       （确保最新条目留在 Moka LRU 的 MRU 端，不被优先淘汰）
-    3. 原子替换 state.cache
-```
-
-#### 双模型交叉验证发现了什么
-初版（`dev` 上原始实现）4 个文件各自复制粘贴了 ~100 行锁与迁移逻辑，且双模型审出 4 个实质问题，现已全部修复：
-- **消除 4× 代码重复**：抽成共享 `DynamicMokaCache`；
-- **修复多锁竞态**：原先 `limit`、`ttl`、`cache` 分开加锁导致不一致窗口，改为单一 `RwLock<CacheState>`；
-- **修复缩容写回顺序反转 bug**：`retained` 按 `Reverse(inserted_at)`（最新在前）排序，若不加 `.rev()` 会先把最新的插进去、把较老的放在 LRU 尾端；改为 `.rev()` 后先插较早条目、后插最新条目，保证最新条目位于 MRU 端；
-- **修复 0 权重条目导致容量计算异常**：对条目 weight 做合理钳制。
-
-#### 怎么测试的
-- `cargo test -p sail-cache`：**39/39 passed**（较 `upstream/main` 新增 **10 个测试**：`dynamic.rs` 5 个 + `file_listing_cache.rs` 2 个 + 其余 3 个业务 cache 各 1 个，覆盖动态扩容/缩容、动态 TTL 缩短/延长/禁用、limit=0 禁用与恢复）
-- `cargo clippy -p sail-cache --tests -- -D warnings`：**0 warnings**
-
-#### 风险与缓解
-- **风险 1（修改 `limit` 或 `ttl` 时重建缓存的瞬时写锁）**：`update_cache_limit` 和 `update_cache_ttl` 都会获取写锁并调用 `rebuild_locked` 遍历迁移存活条目，若缓存条目数极大（数十万条）会有毫秒级 STW 停顿。
-  - **缓解**：配置更新属于极低频控制面操作；常规 `get`/`put` 只拿读锁，无重建开销。
-- **风险 2（缩容按插入时间而非访问频次筛选）**：因为 Moka 不暴露条目的最后访问时间，缩容时极老但高频访问的热点条目可能排在刚插入的冷条目之后被淘汰。
-  - **缓解**：缩容后热点条目会在下次查询自动回填，属于一次性冷启动抖动。
-
----
 
 ### 4. PR 4：`join_reorder` 支持 `SortMergeJoinExec`
 
@@ -528,6 +429,67 @@ TaskInput.replicated (Driver 生成 TaskDefinition 时标记广播输入)
                         └─ Job 结束时 TaskRunnerMessage::CloseJob → streams.close_job(job_id) 立刻释放
 ```
 
+**核心代码 Diff 精读（跨 `accessor.rs` / `handler.rs` / `storage/core.rs`）**：
+```diff
+ // crates/sail-execution/src/stream/accessor.rs
+  impl TaskStreamReader for MultiChannelTaskStreamReader {
+      self.streams.fetch_storage_stream(
+          key.task_stream_key(self.key.job_id, self.input.stage),
++         self.input.replicated, // ◀── 把 Driver 标记的广播流标志一路透传到 StorageStreamManager
+          self.schema.clone(),
+      )
+  }
+
+ // crates/sail-execution/src/task_runner/actor/handler.rs
+  pub(super) fn handle_close_job(&mut self, job_id: JobId) -> ActorAction {
+      self.extensions.local_streams.remove_streams(job_id, None);
++     if let Ok(streams) = self.extensions.storage_streams() {
++         streams.close_job(job_id); // ◀── Job 结束即刻释放该 Job 的全部广播缓存条目
++     }
+  }
+
+ // crates/sail-execution/src/stream/storage/core.rs
++ type CachedBatches = std::result::Result<Option<Arc<Vec<RecordBatch>>>, TaskStreamError>;
++ type SharedFetch = Shared<BoxFuture<'static, CachedBatches>>; // ◀── 取消隔离的 Singleflight
++
++ impl StorageBroadcastCache {
++     fn get_or_spawn(self: &Arc<Self>, key: TaskStreamKey, store: Arc<dyn ObjectStore>, prefix: Path) -> SharedFetch {
++         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
++         if let Some(existing) = state.entries.get(&key) {
++             return existing.fetch.clone(); // ◀── 命中/在途直接复用同一 Shared future（0 额外 LIST/GET）
++         }
++         let entry = Arc::new_cyclic(|weak: &Weak<BroadcastCacheEntry>| {
++             // ◀── 独立 tokio::spawn：首个 consumer 被取消（如推测执行）绝不中断兄弟 Task 的共享拉取
++             let handle = tokio::spawn(async move {
++                 let mut stream = StorageStreamManager::stream_from_storage(store, prefix);
++                 let mut batches = Vec::new();
++                 let mut total_bytes = 0usize;
++                 while let Some(batch) = stream.try_next().await? {
++                     total_bytes = total_bytes.saturating_add(batch.get_array_memory_size());
++                     if total_bytes > max_entry_bytes {
++                         return Ok::<_, TaskStreamError>((None, 0)); // ◀── 超单条 64 MiB → 负缓存，后续直读
++                     }
++                     batches.push(batch);
++                 }
++                 Ok((Some(Arc::new(batches)), total_bytes))
++             });
++             let fut: BoxFuture<'static, CachedBatches> = Box::pin(async move {
++                 match handle.await {
++                     Ok(Ok((Some(batches), bytes))) => { cache.record_size(&key_for_task, &weak, bytes); Ok(Some(batches)) }
++                     Ok(Ok((None, _))) => Ok(None),
++                     Ok(Err(err)) => { cache.remove_entry(&key_for_task, &weak); Err(err) } // ◀── 失败清理，允许重试
++                     Err(join_err) => { cache.remove_entry(&key_for_task, &weak); Err(...) }
++                 }
++             });
++             BroadcastCacheEntry { fetch: fut.shared() }
++         });
++         let fetch = entry.fetch.clone();
++         state.entries.insert(key, entry);
++         fetch
++     }
++ }
+```
+
 #### 跨模型交叉验证（Claude Opus）发现了什么
 - 抓出初版 `OnceCell::get_or_try_init` 嵌套 `tokio::spawn` 的缺陷：取消首个 consumer 会丢弃 `JoinHandle` 导致兄弟 Task 重复发起 LIST/GET —— 已重构为 `Shared<BoxFuture>`；
 - 抓出陈旧 cell 完成/失败可能误覆盖新 entry 记账的竞态 —— 已加 `Arc::ptr_eq` 身份校验；
@@ -580,6 +542,39 @@ TaskInput.replicated (Driver 生成 TaskDefinition 时标记广播输入)
 2. **Top-K 排序护栏**：`strip_pure_sorts` 只剥离 `sort.fetch().is_none()` 的纯排序，绝不误删带 `LIMIT` 的 Top-K `SortExec`；
 3. **终态排序护栏**：若处于无下游消费者的终态 Stage（`consumers.is_empty()`）且计划要求非空 `output_ordering()`（如 `SORT BY`），拒绝剥离排序；
 4. **同步解锁 SMJ Skew Join**：`find_skew_join_inputs` 复用泛化后的 `find_partitioned_join`，让倾斜的 SMJ 分区也能被拆片（Skew 路径保留 `SortExec` 确保每片依然有序）。
+
+**核心代码 Diff 精读（`crates/sail-execution/src/driver/job_scheduler/adaptive.rs`）**：
+```diff
+ // 1. 泛化 PartitionedJoin，同时识别 HashJoinExec(Partitioned) 与 SortMergeJoinExec
+-struct PartitionedHashJoin { left: usize, right: usize, join_type: JoinType }
++struct PartitionedJoin { left: usize, right: usize, join_type: JoinType, is_sort_merge: bool }
+
+-fn is_transparent(node: &Arc<dyn ExecutionPlan>) -> bool {
++fn is_transparent(node: &Arc<dyn ExecutionPlan>, allow_pure_sort: bool) -> bool {
+     node.downcast_ref::<ProjectionExec>().is_some()
+         || node.downcast_ref::<FilterExec>().is_some()
++        || (allow_pure_sort
++            && node.downcast_ref::<SortExec>().is_some_and(|sort| sort.fetch().is_none()))
++            // ◀── 仅允许穿透 fetch=None 的纯 SortExec，绝不误删带 LIMIT 的 Top-K 排序
+ }
+
+ // 2. Join 上方若存在 AggregateExec(Partial)，必须确认它不依赖输入排序
++ if let Some(agg) = node.downcast_ref::<AggregateExec>() {
++     if matches!(agg.mode(), AggregateMode::Partial)
++         && agg.required_input_ordering().iter().all(Option::is_none) // ◀── 必须是 InputOrderMode::Linear
++     { /* 允许继续向下找 Join */ }
++ }
+
+ // 3. 改写计划时把 SortMergeJoinExec 原地替换为 HashJoinExec(CollectLeft)，并剥离双侧纯 SortExec
++ if let Some(smj) = node.downcast_ref::<SortMergeJoinExec>() {
++     let left = strip_pure_sorts(Arc::clone(smj.left()))?;
++     let right = strip_pure_sorts(Arc::clone(smj.right()))?;
++     let hash_join = HashJoinExec::try_new(
++         left, right, smj.on.clone(), smj.filter.clone(),
++         &smj.join_type, None, PartitionMode::CollectLeft, smj.null_equality,
++     )?; // ◀── 完整保留 on / filter / join_type / null_equality，若小表在右再 swap_inputs
++ }
+```
 
 #### 怎么测试的
 - 单元测试（`cargo test -p sail-execution driver::job_scheduler::adaptive`：**15/15 passed**）：
@@ -636,6 +631,47 @@ DataFusion 有一个隐藏顺序不变量：一旦 `HashJoinExec` 挂载了 `Pre
   6. 调用 join.with_prepared_build(Arc::clone(&build)) 挂载后，再执行 plan.execute(partition, context)
 ```
 **跨模型复核（Claude Opus）救命修复**：初版 `PreparedTaskPlan` 只存了裸 `Vec<ShuffleReadExec>`，若任务在阶段 1 返回与阶段 2 启动之间被取消，未执行的 `ShuffleReadExec` 不会调用 `release_unexecuted()` 导致流泄漏；现已将 `PendingReads` 守卫直接移入 `PreparedTaskPlan`。
+
+**核心代码 Diff 精读（`crates/sail-execution/src/task_runner/{handler,preparation,prepared_build}.rs`）**：
+```diff
+ // crates/sail-execution/src/task_runner/actor/handler.rs
+  let stream = TaskPreparation {
+      session_id: self.session_id.clone(),
+      handle: ctx.handle().clone(),
++     prepared_builds: Arc::clone(&self.prepared_builds), // ◀── 注入 Worker 级共享哈希表缓存
+      celeborn: self.extensions.celeborn_streams.is_some(),
+  };
+  pub(super) fn handle_close_job(&mut self, job_id: JobId) -> ActorAction {
++     self.prepared_builds.close_job(job_id); // ◀── Job 结束立即释放缓存的 MemoryPool 预留
+  }
+
+ // crates/sail-execution/src/task_runner/preparation.rs
++ // ◀── 阶段 1 (spawn_blocking) 与阶段 2 (async) 之间若任务被取消，Drop 守卫确保释放未执行 ShuffleReadExec
++ struct PendingReads(Option<Vec<ShuffleReadExec>>);
++ impl Drop for PendingReads {
++     fn drop(&mut self) {
++         if let Some(reads) = self.0.take() {
++             for read in &reads { read.release_unexecuted(); }
++         }
++     }
++ }
++
+- preparation_stream(key.clone(), move |canceled| self.execute_plan(...))
++ preparation_stream_async(
++     key.clone(),
++     move |canceled| self.prepare_plan(&key, &definition, &proto, &canceled, context),
++     // ◀── 阶段 1 先完成反序列化 → collect_eligible_prepared_builds → rewrite_shuffle → trace_execution_plan
++     move |mut prepared, canceled| async move {
++         // ◀── 阶段 2 在 TracingExec 包装之后挂载 PreparedHashJoinBuild，绕开 DataFusion with_new_children 限制
++         let plan = attach_prepared_hash_builds(
++             prepared.plan, &prepared.eligible_builds, &prepared_builds, &prepared.context,
++         ).await?;
++         if canceled.is_cancelled() { return Err(ExecutionError::InternalError("task canceled".into())); }
++         let stream = plan.execute(partition, prepared.context)?;
++         Ok(release_unexecuted_on_drop(stream, prepared.reads.take()))
++     },
++ )
+```
 
 #### 测试增删明细
 - **新增测试（2 个核心单测，无删减旧测试）**：
@@ -729,47 +765,6 @@ DataFusion 有一个隐藏顺序不变量：一旦 `HashJoinExec` 挂载了 `Pre
 #### 风险与缓解
 - **风险**：依赖编译期统计估算，阈值设低会误伤可放进内存的中大 Join（放弃 HashJoin 动态过滤并引入排序开销）；且新增了用户配置项。
   - **缓解**：默认 `0`（完全关闭），零影响现有行为；建议先留本地 `dev` 或开 Issue 与维护者讨论。
-
----
-
-### 11. PR 5（本地独立 PR 就绪，建议先开 Issue 确认语法）：Delta Lake `.files` 元数据检查表
-
-- **本地独立 PR 分支 / Commit**：`pr/delta-files-rebase`（`acb1fa5`, 基于 `upstream/main` `fa5bf37`）
-#### 背景与核心代码改动精讲（不看 diff 也能懂）
-Delta Lake 把表的每次提交记录在 `_delta_log/*.json` 事务日志里，通过重放日志得到某一版本的活跃文件快照（`DeltaSnapshot`）。用户在排查小文件、数据倾斜、分区分布或审计历史版本时，经常需要像查普通 SQL 表一样直接 `SELECT * FROM my_table.files VERSION AS OF 3` 查看活跃 Parquet 文件清单，而 Sail 此前只支持 `.detail` 与 `.history` 两种元数据后缀（且都未支持 Time Travel）。
-
-**完整调用链（4 个文件如何串联）**：
-```text
-SQL: SELECT path, size, numRecords FROM my_table.files VERSION AS OF 2
-  │
-  ▼
-1. LakeRelationProvider (crates/sail-delta-lake/src/lake_source.rs)
-   注册 .detail / .history / .files 三个元数据后缀；仅 .files 声明支持 Time Travel（VERSION/TIMESTAMP AS OF）
-  │
-  ▼
-2. DeltaInspectionType & files_schema() (crates/sail-delta-lake/src/spec/inspection.rs)
-   新增枚举分支 Files，定义输出表结构：
-   [path, partitionValues, size, modificationTime, dataChange, stats, numRecords, ...]
-  │
-  ▼
-3. inspection/mod.rs
-   路由到 DeltaInspectionType::Files 分支，加载指定版本的 DeltaSnapshot
-   （同时保留 .detail / .history 显式拒绝 Time Travel 的校验）
-  │
-  ▼
-4. inspection/files.rs (新增 +58 行)
-   遍历已对账（reconciled，已排除被 Remove 的文件）的 DeltaSnapshot 活跃 Add 列表，
-   将元数据直接组装为 Arrow RecordBatch 返回给查询引擎
-```
-
-#### 跨模型复核与测试增删明细
-- **Claude 跨模型复核修复**：
-  - 将 `TableProvider` 导入移出非测试作用域（消除 `--lib` 构建 `unused_imports` 报错）；
-  - 将 `history_schema`、`detail_schema`、`DeltaInspectionType::{parse,name}` 收窄回 `pub(crate)`，不扩大公开 API。
-- **新增测试（无删减旧测试）**：
-  - `inspection_history_detail_and_files_against_local_delta_table`：搭建多版本提交本地 Delta 表，端到端验证 `.history` / `.detail` / `.files` 建表、`.files` `versionAsOf` Time Travel、`.detail`/`.history` 拒绝 Time Travel，以及 `DeltaLakeSource` 关系解析；
-  - `test_files_inspection_edge_cases`：验证空表、分区值、删除文件后 snapshot 过滤等边界。
-- **验证**：`cargo test -p sail-delta-lake inspection` **4/4 passed**；`cargo clippy --no-deps -p sail-delta-lake --lib` 与 `--tests` 双路 `-D warnings` **0 warnings**。
 
 ---
 
@@ -1271,27 +1266,17 @@ DataFusion 56.0.0 的 `HashJoinExec` 至今不支持磁盘溢写（只有 `SortE
 
 1. **PR 2（`local-process-cluster` 默认 `task_stream_memory_limit`，原 commit `3c9858f`）**
    - **原因**：`ExecutionMode::LocalProcessCluster` 仅存在于 `dev`，尚未合入 `upstream/main`，无法独立开 PR，随 `local-process-cluster` 特性一起保留在 `dev`。
-2. **PR 5（`delta-lake` `.files` 表）**：已于 2026-12-16 完成 rebase、Claude 跨模型复核与 `--lib`/`--tests` 双路 `clippy -D warnings` 验收（见第 11 节，`pr/delta-files-rebase` `acb1fa5`），已移入「本地独立 PR 就绪」队列。
 
 ---
 
 ## 第五部分：终端审阅 Diff 命令速查
 
 ```bash
-# 已发 PR 1a (#3323, 18/18 CI 全绿 + Copilot Approval)
+# 已发 PR (#3323, CI 全绿 + Copilot Approval)
 git diff upstream/main...pr/storage-shuffle-memory-pool
-
-# 已关闭 PR 1b (#3324, 按 @linhr 反馈关闭)
-git diff upstream/main...pr/storage-shuffle-crc32-checksum
-
-# 待审阅/待发 PR 3 (sail-cache 动态 limit/TTL)
-git diff upstream/main...pr/sail-cache-dynamic-limit-ttl-rebase
 
 # 待审阅/待发 PR 4 (join_reorder 支持 SMJ)
 git diff upstream/main...pr/join-reorder-smj-rebase
-
-# 待审阅/待发 PR 5 (Delta Lake .files 元数据表)
-git diff upstream/main...pr/delta-files-rebase
 
 # 待审阅/待发 PR 6 (Worker 级共享 PreparedHashJoinBuild)
 git diff upstream/main...pr/shared-prepared-hash-join-build
@@ -1305,6 +1290,12 @@ git diff upstream/main...pr/select-large-sort-merge-join
 # 待审阅/待发 PR 9 (Storage Shuffle 流式读写: Multipart + StreamDecoder)
 git diff upstream/main...pr/storage-shuffle-streaming-io
 
+# 待审阅/待发 SpillableHashJoinExec (可落盘 Grace Hash Join + SMJ 倾斜兜底)
+git diff upstream/main...pr/spillable-hash-join
+
+# 待审阅/待发 PushLeftSemiLeftAntiThroughJoin (攻克 TPC-H Q18)
+git diff upstream/main...pr/push-down-semi-anti-join
+
 # dev 上最新优化 commit
 git show 377ca81   # Q14 Dynamic Filter 死锁修复
 git show 2e97189   # AQE Broadcast Join 放大门槛修复
@@ -1312,4 +1303,5 @@ git show 9206e33   # AQE SMJ -> BHJ 转换与 SortExec 消除
 git show aafec1e   # Storage Shuffle 流式读写 (Multipart + StreamDecoder)
 git show 1ab2eff   # AQE Worker 级广播放大核算 + SMJ Skew 单测
 git show ca34e67   # 跨 Blocking Shuffle 分布式 Semi-Join Bloom Filter 剪枝
+git show dd3c9937  # PushLeftSemiLeftAntiThroughJoin (TPC-H SF1000 22/22)
 ```
