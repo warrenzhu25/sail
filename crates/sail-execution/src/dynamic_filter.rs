@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
-use datafusion::arrow::datatypes::{Schema, SchemaRef};
+use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{JoinType, NullEquality, ScalarValue};
 use datafusion::datasource::physical_plan::{FileScanConfig, FileSource, ParquetSource};
@@ -29,8 +29,9 @@ use tokio_util::sync::CancellationToken;
 
 use crate::bloom_filter::{
     BLOOM_BYTES_PER_ROW_ESTIMATE, BloomFilterPhysicalExpr, LARGE_JOIN_BLOOM_BLOCKS,
-    LARGE_PROBE_SCAN_BYTES, MAX_BLOOM_BUILD_ROWS, MAX_BLOOM_FILL_RATIO, MEDIUM_JOIN_BLOOM_BLOCKS,
-    MEDIUM_PROBE_SCAN_BYTES, SMALL_JOIN_BLOOM_BLOCKS, SplitBlockBloomFilter,
+    LARGE_PROBE_SCAN_BYTES, MAX_BLOOM_BUILD_ROWS, MAX_BLOOM_BUILD_SCAN_BYTES, MAX_BLOOM_FILL_RATIO,
+    MEDIUM_JOIN_BLOOM_BLOCKS, MEDIUM_PROBE_SCAN_BYTES, SMALL_JOIN_BLOOM_BLOCKS,
+    SplitBlockBloomFilter,
 };
 use crate::error::{ExecutionError, ExecutionResult};
 use crate::id::{JobId, TaskKey, WorkerId};
@@ -228,6 +229,132 @@ pub fn collect_stage_dynamic_filter_roles_with_counts(
     (producers, consumers)
 }
 
+fn schema_matches_columns(schema: &Schema, cols: &[(usize, String)]) -> bool {
+    cols.iter().all(|(idx, name)| {
+        schema
+            .fields()
+            .get(*idx)
+            .is_some_and(|f| f.name() == name)
+    })
+}
+
+fn find_consumer_table_schema(
+    node: &Arc<dyn ExecutionPlan>,
+    target_df: &Arc<DynamicFilterPhysicalExpr>,
+) -> Option<SchemaRef> {
+    let target_ptr = Arc::as_ptr(target_df);
+    let target_id = target_df.expression_id();
+    let mut found = None;
+    // Closures are infallible; `apply` only returns `Err` if a visitor does.
+    let _ = node.apply(|n| {
+        if let Some(ds) = n.downcast_ref::<DataSourceExec>()
+            && let Some((_, parquet)) = ds.downcast_to_file_source::<ParquetSource>()
+            && let Some(filter) = parquet.filter()
+        {
+            let mut matched = false;
+            let _ = filter.apply(|e| {
+                if let Some(df) = e.downcast_ref::<DynamicFilterPhysicalExpr>()
+                    && (std::ptr::eq(df, target_ptr)
+                        || (target_id.is_some() && df.expression_id() == target_id))
+                {
+                    matched = true;
+                    return Ok(TreeNodeRecursion::Stop);
+                }
+                Ok(TreeNodeRecursion::Continue)
+            });
+            if matched {
+                // `table_schema` includes both file columns and Hive partition columns.
+                found = Some(Arc::clone(parquet.table_schema().table_schema()));
+                return Ok(TreeNodeRecursion::Stop);
+            }
+        }
+        Ok(TreeNodeRecursion::Continue)
+    });
+    found
+}
+
+/// Resolves the Arrow `SchemaRef` that matches every `Column(name, idx)` referenced in
+/// `filter.children()` and `filter.current()`.
+///
+/// Candidate schemas are checked in priority order:
+/// 1. `producer_filter_schema(node)` (e.g. `join.right().schema()` for projected coordinates).
+/// 2. The consuming `ParquetSource`'s full `table_schema()` (file + Hive partition columns),
+///    used when DataFusion pushes a `HashJoinExec` dynamic filter down into a projected scan so
+///    the filter carries unprojected table column indices (e.g. `s_nationkey@3` while
+///    `join.right().schema()` only has 2 projected columns).
+/// 3. A padded schema synthesized from unambiguous column names in `producer_filter_schema(node)`.
+fn resolve_producer_filter_schema(
+    node: &Arc<dyn ExecutionPlan>,
+    filter: &Arc<DynamicFilterPhysicalExpr>,
+) -> SchemaRef {
+    let base = producer_filter_schema(node);
+    let mut referenced_cols: Vec<(usize, String)> = Vec::new();
+    let mut collect_cols = |expr: &Arc<dyn PhysicalExpr>| {
+        let _ = expr.apply(|e| {
+            if let Some(col) = e.downcast_ref::<Column>() {
+                referenced_cols.push((col.index(), col.name().to_string()));
+            }
+            Ok(TreeNodeRecursion::Continue)
+        });
+    };
+    for child in filter.children() {
+        collect_cols(child);
+    }
+    if let Ok(current) = filter.current() {
+        collect_cols(&current);
+    }
+
+    if schema_matches_columns(&base, &referenced_cols) {
+        return base;
+    }
+    if let Some(table_schema) = find_consumer_table_schema(node, filter)
+        && schema_matches_columns(&table_schema, &referenced_cols)
+    {
+        return table_schema;
+    }
+
+    let max_idx = referenced_cols
+        .iter()
+        .map(|(idx, _)| *idx)
+        .max()
+        .unwrap_or(0);
+    let len = base.fields().len().max(max_idx + 1);
+    let mut fields: Vec<Field> = (0..len)
+        .map(|i| {
+            base.fields()
+                .get(i)
+                .map(|f| (**f).clone())
+                .unwrap_or_else(|| Field::new(format!("__df_pad_{i}"), DataType::Null, true))
+        })
+        .collect();
+    for (idx, name) in &referenced_cols {
+        let matches: Vec<&Field> = base
+            .fields()
+            .iter()
+            .filter(|f| f.name() == name)
+            .map(|f| f.as_ref())
+            .collect();
+        match matches.as_slice() {
+            [single] => {
+                fields[*idx] = (*single).clone();
+            }
+            [] => {
+                warn!(
+                    "dynamic filter producer schema fallback could not resolve column '{name}'@{idx}; keeping base schema"
+                );
+                return base;
+            }
+            _ => {
+                warn!(
+                    "dynamic filter producer schema fallback found ambiguous column '{name}'@{idx}; keeping base schema"
+                );
+                return base;
+            }
+        }
+    }
+    Arc::new(Schema::new(fields))
+}
+
 fn producer_filter_schema(node: &Arc<dyn ExecutionPlan>) -> SchemaRef {
     if let Some(join) = node.downcast_ref::<HashJoinExec>() {
         join.right().schema()
@@ -271,7 +398,6 @@ pub fn extract_plan_dynamic_filters(
         }
         let produced = node.dynamic_expressions_produced();
         if !produced.is_empty() {
-            let schema = producer_filter_schema(node);
             for expr in produced {
                 let any: Arc<dyn std::any::Any + Send + Sync> = expr;
                 if let Ok(df) = any.downcast::<DynamicFilterPhysicalExpr>() {
@@ -280,11 +406,12 @@ pub fn extract_plan_dynamic_filters(
                         .or_else(|| df.expression_id());
                     if let Some(id) = wire_id {
                         let filter = decoded_filters.remove(&id).unwrap_or(df);
+                        let schema = resolve_producer_filter_schema(node, &filter);
                         producers.insert(
                             id,
                             ProducerDynamicFilter {
                                 filter,
-                                schema: Arc::clone(&schema),
+                                schema,
                                 await_on_eof: false,
                             },
                         );
@@ -340,7 +467,13 @@ fn stage_file_scan_bytes(plan: &Arc<dyn ExecutionPlan>) -> Option<u64> {
             found_file_scan = true;
             for group in &config.file_groups {
                 for file in group.iter() {
-                    total_bytes = total_bytes.saturating_add(file.object_meta.size);
+                    // Split files share the same `object_meta.size` across many byte-range slices;
+                    // summing `object_meta.size` directly inflates scan bytes by the split count.
+                    let bytes = match &file.range {
+                        Some(range) => range.end.saturating_sub(range.start).max(0) as u64,
+                        None => file.object_meta.size,
+                    };
+                    total_bytes = total_bytes.saturating_add(bytes);
                 }
             }
         }
@@ -834,6 +967,15 @@ pub fn plan_blocking_semi_join_filters(
                 {
                     debug!(
                         "skipping cross-blocking-shuffle Bloom filter build_stage={build_stage} (origin={build_origin_stage}) -> probe_stage={probe_stage}: estimated rows {rows} > MAX_BLOOM_BUILD_ROWS {MAX_BLOOM_BUILD_ROWS}"
+                    );
+                    continue;
+                }
+                if est_rows.is_none()
+                    && let Some(bytes) = build_scan_bytes
+                    && bytes > MAX_BLOOM_BUILD_SCAN_BYTES
+                {
+                    debug!(
+                        "skipping cross-blocking-shuffle Bloom filter build_stage={build_stage} (origin={build_origin_stage}) -> probe_stage={probe_stage}: build_scan_bytes {bytes} > MAX_BLOOM_BUILD_SCAN_BYTES {MAX_BLOOM_BUILD_SCAN_BYTES}"
                     );
                     continue;
                 }
@@ -2856,6 +2998,300 @@ mod tests {
         assert_eq!(replays2.len(), 1);
         assert!(replays2[0].1.expr.is_none());
         assert!(replays2[0].1.is_complete);
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_producer_filter_schema_pads_unprojected_column_index() -> ExecutionResult<()> {
+        use datafusion::datasource::memory::MemorySourceConfig;
+        use datafusion::physical_plan::joins::PartitionMode;
+
+        // Projected right schema has 2 columns: ["s_suppkey"@0, "s_nationkey"@1],
+        // while the pushed-down DynamicFilter references unprojected "s_nationkey"@3.
+        let left_schema = Arc::new(Schema::new(vec![Field::new(
+            "n_nationkey",
+            DataType::Int64,
+            false,
+        )]));
+        let projected_right_schema = Arc::new(Schema::new(vec![
+            Field::new("s_suppkey", DataType::Int64, false),
+            Field::new("s_nationkey", DataType::Int64, false),
+        ]));
+        let left = MemorySourceConfig::try_new_exec(&[vec![]], Arc::clone(&left_schema), None)?;
+        let right = MemorySourceConfig::try_new_exec(
+            &[vec![]],
+            Arc::clone(&projected_right_schema),
+            None,
+        )?;
+        let join: Arc<dyn ExecutionPlan> = Arc::new(HashJoinExec::try_new(
+            left,
+            right,
+            vec![(
+                col("n_nationkey", &left_schema)?,
+                col("s_nationkey", &projected_right_schema)?,
+            )],
+            None,
+            &JoinType::Inner,
+            None,
+            PartitionMode::Partitioned,
+            NullEquality::NullEqualsNothing,
+            false,
+        )?);
+
+        let unprojected_col: Arc<dyn PhysicalExpr> = Arc::new(Column::new("s_nationkey", 3));
+        let pred: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            Arc::clone(&unprojected_col),
+            Operator::Eq,
+            lit(42i64),
+        ));
+        let df = Arc::new(DynamicFilterPhysicalExpr::new(
+            vec![Arc::clone(&unprojected_col)],
+            lit(true),
+        ));
+        let ctx = TaskContext::default();
+
+        // Reproduce the original failure: old `producer_filter_schema(&join)` only has 2 columns,
+        // so type-checking / simplifying the decoded predicate referencing `s_nationkey@3` against
+        // `old_schema` fails with an out-of-bounds column index error.
+        let old_schema = producer_filter_schema(&join);
+        let old_payload =
+            encode_dynamic_filter_update(&RemoteExecutionCodec, &pred, &old_schema, true)?;
+        let (old_decoded_expr, old_decoded_schema) =
+            decode_dynamic_filter_update(&ctx, &RemoteExecutionCodec, &old_payload)?
+                .expect("old payload decodes with old schema");
+        assert!(
+            old_decoded_expr.data_type(&old_decoded_schema).is_err(),
+            "old producer_filter_schema must fail data_type validation for unprojected column index 3"
+        );
+
+        let resolved = resolve_producer_filter_schema(&join, &df);
+        assert_eq!(resolved.fields().len(), 4);
+        assert_eq!(resolved.field(3).name(), "s_nationkey");
+        assert_eq!(resolved.field(3).data_type(), &DataType::Int64);
+
+        // Encoding & decoding with the resolved schema succeeds and preserves `s_nationkey@3 = 42`.
+        let payload = encode_dynamic_filter_update(&RemoteExecutionCodec, &pred, &resolved, true)?;
+        let (decoded_expr, decoded_schema) =
+            decode_dynamic_filter_update(&ctx, &RemoteExecutionCodec, &payload)?
+                .expect("decoded predicate must be Some");
+        assert_eq!(decoded_schema.fields().len(), 4);
+        assert_eq!(decoded_expr.to_string(), pred.to_string());
+        assert_eq!(decoded_expr.data_type(&decoded_schema)?, DataType::Boolean);
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_producer_filter_schema_parquet_projected_unprojected_and_partition()
+    -> ExecutionResult<()> {
+        use datafusion::datasource::listing::PartitionedFile;
+        use datafusion::datasource::memory::MemorySourceConfig;
+        use datafusion::datasource::object_store::ObjectStoreUrl;
+        use datafusion::datasource::physical_plan::{FileGroup, FileScanConfigBuilder};
+        use datafusion::datasource::table_schema::TableSchema;
+        use datafusion::physical_plan::joins::PartitionMode;
+
+        // File schema has 4 columns + 1 Hive partition column `p_region` at index 4.
+        // Projection selects only [0: s_suppkey, 3: s_nationkey], so `join.right().schema()`
+        // is [s_suppkey@0, s_nationkey@1].
+        let file_schema = Arc::new(Schema::new(vec![
+            Field::new("s_suppkey", DataType::Int64, false),
+            Field::new("s_name", DataType::Utf8, false),
+            Field::new("s_address", DataType::Utf8, false),
+            Field::new("s_nationkey", DataType::Int64, false),
+        ]));
+        let partition_col = Arc::new(Field::new("p_region", DataType::Utf8, false));
+        let table_schema = TableSchema::builder(Arc::clone(&file_schema))
+            .with_table_partition_cols(vec![partition_col])
+            .build();
+        let left_schema = Arc::new(Schema::new(vec![Field::new(
+            "n_nationkey",
+            DataType::Int64,
+            false,
+        )]));
+
+        let build_join_with_parquet_filter =
+            |df: &Arc<DynamicFilterPhysicalExpr>| -> ExecutionResult<Arc<dyn ExecutionPlan>> {
+                let parquet = ParquetSource::new(table_schema.clone())
+                    .with_predicate(Arc::clone(df) as Arc<dyn PhysicalExpr>);
+                let config = FileScanConfigBuilder::new(
+                    ObjectStoreUrl::local_filesystem(),
+                    Arc::new(parquet),
+                )
+                .with_file_group(FileGroup::new(vec![PartitionedFile::new(
+                    "supplier.parquet",
+                    1024,
+                )]))
+                .with_projection_indices(Some(vec![0, 3]))?
+                .build();
+                let right: Arc<dyn ExecutionPlan> = DataSourceExec::from_data_source(config);
+                let left =
+                    MemorySourceConfig::try_new_exec(&[vec![]], Arc::clone(&left_schema), None)?;
+                let right_schema = right.schema();
+                let join = HashJoinExec::try_new(
+                    left,
+                    right,
+                    vec![(
+                        col("n_nationkey", &left_schema)?,
+                        col("s_nationkey", &right_schema)?,
+                    )],
+                    None,
+                    &JoinType::Inner,
+                    None,
+                    PartitionMode::Partitioned,
+                    NullEquality::NullEqualsNothing,
+                    false,
+                )?;
+                Ok(Arc::new(join))
+            };
+
+        // Case A: Projected coordinates (`s_nationkey@1`). `base` MUST win over `table_schema`
+        // (in `table_schema`, index 1 is `s_name: Utf8`, not `s_nationkey: Int64`).
+        let df_projected = Arc::new(DynamicFilterPhysicalExpr::new(
+            vec![Arc::new(Column::new("s_nationkey", 1))],
+            lit(true),
+        ));
+        let join_a = build_join_with_parquet_filter(&df_projected)?;
+        let resolved_a = resolve_producer_filter_schema(&join_a, &df_projected);
+        assert_eq!(resolved_a.fields().len(), 2);
+        assert_eq!(resolved_a.field(1).name(), "s_nationkey");
+        assert_eq!(resolved_a.field(1).data_type(), &DataType::Int64);
+
+        // Case B: Unprojected file column (`s_nationkey@3`). `table_schema` must be selected.
+        let df_unprojected = Arc::new(DynamicFilterPhysicalExpr::new(
+            vec![Arc::new(Column::new("s_nationkey", 3))],
+            lit(true),
+        ));
+        let join_b = build_join_with_parquet_filter(&df_unprojected)?;
+        let resolved_b = resolve_producer_filter_schema(&join_b, &df_unprojected);
+        assert_eq!(resolved_b.fields().len(), 5);
+        assert_eq!(resolved_b.field(3).name(), "s_nationkey");
+        assert_eq!(resolved_b.field(3).data_type(), &DataType::Int64);
+
+        // Case C: Hive partition column (`p_region@4`, beyond `file_schema().len() == 4`).
+        let df_partition = Arc::new(DynamicFilterPhysicalExpr::new(
+            vec![Arc::new(Column::new("p_region", 4))],
+            lit(true),
+        ));
+        let join_c = build_join_with_parquet_filter(&df_partition)?;
+        let resolved_c = resolve_producer_filter_schema(&join_c, &df_partition);
+        assert_eq!(resolved_c.fields().len(), 5);
+        assert_eq!(resolved_c.field(4).name(), "p_region");
+        assert_eq!(resolved_c.field(4).data_type(), &DataType::Utf8);
+
+        Ok(())
+    }
+
+    #[test]
+    fn blocking_semi_join_skips_oversized_build_scan_bytes() -> ExecutionResult<()> {
+        use datafusion::datasource::listing::PartitionedFile;
+        use datafusion::datasource::object_store::ObjectStoreUrl;
+        use datafusion::datasource::physical_plan::{FileGroup, FileScanConfigBuilder};
+        use datafusion::datasource::table_schema::TableSchema;
+        use datafusion::physical_expr::Partitioning;
+        use datafusion::physical_plan::joins::PartitionMode;
+
+        let schema = test_schema();
+        let make_parquet_scan = |file_size: u64| -> Arc<dyn ExecutionPlan> {
+            let parquet = ParquetSource::new(TableSchema::from(Arc::clone(&schema)));
+            let config = FileScanConfigBuilder::new(
+                ObjectStoreUrl::local_filesystem(),
+                Arc::new(parquet),
+            )
+            .with_file_group(FileGroup::new(vec![PartitionedFile::new(
+                "build.parquet",
+                file_size,
+            )]))
+            .build();
+            DataSourceExec::from_data_source(config)
+        };
+
+        // Probe must be larger than build so the `build_bytes > probe_bytes` guard doesn't trigger.
+        let probe_size = MAX_BLOOM_BUILD_SCAN_BYTES * 2;
+
+        // Case 1: `build_scan_bytes > MAX_BLOOM_BUILD_SCAN_BYTES` (with no row stats) -> skipped.
+        let huge_build = Arc::new(RepartitionExec::try_new(
+            make_parquet_scan(MAX_BLOOM_BUILD_SCAN_BYTES + 1),
+            Partitioning::Hash(vec![col("id", &schema)?], 2),
+        )?) as Arc<dyn ExecutionPlan>;
+        let probe1 = Arc::new(RepartitionExec::try_new(
+            make_parquet_scan(probe_size),
+            Partitioning::Hash(vec![col("id", &schema)?], 2),
+        )?) as Arc<dyn ExecutionPlan>;
+        let join_huge = Arc::new(HashJoinExec::try_new(
+            huge_build,
+            probe1,
+            vec![(col("id", &schema)?, col("id", &schema)?)],
+            None,
+            &JoinType::Inner,
+            None,
+            PartitionMode::Partitioned,
+            NullEquality::NullEqualsNothing,
+            false,
+        )?) as Arc<dyn ExecutionPlan>;
+        let mut graph_huge = JobGraph::try_new(join_huge, blocking_storage_graph_options())?;
+        assert!(
+            plan_blocking_semi_join_filters(&mut graph_huge, 0).is_empty(),
+            "build_scan_bytes above MAX_BLOOM_BUILD_SCAN_BYTES must be skipped"
+        );
+
+        // Case 2: `build_scan_bytes == MAX_BLOOM_BUILD_SCAN_BYTES` (at threshold) -> still planned.
+        let ok_build = Arc::new(RepartitionExec::try_new(
+            make_parquet_scan(MAX_BLOOM_BUILD_SCAN_BYTES),
+            Partitioning::Hash(vec![col("id", &schema)?], 2),
+        )?) as Arc<dyn ExecutionPlan>;
+        let probe2 = Arc::new(RepartitionExec::try_new(
+            make_parquet_scan(probe_size),
+            Partitioning::Hash(vec![col("id", &schema)?], 2),
+        )?) as Arc<dyn ExecutionPlan>;
+        let join_ok = Arc::new(HashJoinExec::try_new(
+            ok_build,
+            probe2,
+            vec![(col("id", &schema)?, col("id", &schema)?)],
+            None,
+            &JoinType::Inner,
+            None,
+            PartitionMode::Partitioned,
+            NullEquality::NullEqualsNothing,
+            false,
+        )?) as Arc<dyn ExecutionPlan>;
+        let mut graph_ok = JobGraph::try_new(join_ok, blocking_storage_graph_options())?;
+        assert_eq!(
+            plan_blocking_semi_join_filters(&mut graph_ok, 0).len(),
+            1,
+            "build_scan_bytes at MAX_BLOOM_BUILD_SCAN_BYTES must still be planned"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn stage_file_scan_bytes_uses_byte_range_not_full_file_size() -> ExecutionResult<()> {
+        use datafusion::datasource::listing::PartitionedFile;
+        use datafusion::datasource::object_store::ObjectStoreUrl;
+        use datafusion::datasource::physical_plan::{FileGroup, FileScanConfigBuilder};
+        use datafusion::datasource::table_schema::TableSchema;
+
+        let schema = test_schema();
+        let parquet = ParquetSource::new(TableSchema::from(Arc::clone(&schema)));
+        // A single 1 GiB file split into 4 byte-range slices of 256 MiB each must report
+        // 1 GiB total, NOT 4 GiB.
+        let full_size: u64 = 1024 * 1024 * 1024;
+        let slice_size: i64 = 256 * 1024 * 1024;
+        let slices: Vec<PartitionedFile> = (0..4)
+            .map(|i| {
+                PartitionedFile::new_with_range(
+                    "part.parquet".to_string(),
+                    full_size,
+                    i * slice_size,
+                    (i + 1) * slice_size,
+                )
+            })
+            .collect();
+        let config =
+            FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), Arc::new(parquet))
+                .with_file_group(FileGroup::new(slices))
+                .build();
+        let scan: Arc<dyn ExecutionPlan> = DataSourceExec::from_data_source(config);
+        assert_eq!(stage_file_scan_bytes(&scan), Some(full_size));
         Ok(())
     }
 }

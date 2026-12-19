@@ -38,6 +38,11 @@ pub const MAX_BLOOM_FILL_RATIO: f64 = 0.85;
 /// Above ~60M distinct keys, a 32 MiB 8-hash Split-Block Bloom Filter exceeds `MAX_BLOOM_FILL_RATIO`
 /// (0.85) and would saturate, so skipping at planning time avoids delaying the probe scan stage.
 pub const MAX_BLOOM_BUILD_ROWS: usize = 60_000_000;
+/// Heuristic maximum build-side raw Parquet scan size (16 GiB) when row statistics are absent.
+/// At `BLOOM_BYTES_PER_ROW_ESTIMATE` (64 B/row), 16 GiB corresponds to ~256M raw rows; even after
+/// moderate predicate selectivity (~25% pass rate), the build side still exceeds
+/// `MAX_BLOOM_BUILD_ROWS` (60M) and saturates a 32 MiB Bloom filter while delaying the probe scan.
+pub const MAX_BLOOM_BUILD_SCAN_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 /// Conservative Parquet bytes-per-row estimate used when build-side row statistics are absent.
 pub const BLOOM_BYTES_PER_ROW_ESTIMATE: u64 = 64;
 /// Probe scan byte thresholds for sizing join-stage Bloom filters when build scan bytes are absent.
