@@ -143,6 +143,31 @@ StorageStreamManager::create_stream()
             (abort / Drop / 任意错误均统一走 clear_buffer() 归零预留，绝不泄漏)
 ```
 
+**核心代码 Diff 精读（`crates/sail-execution/src/stream/storage/core.rs`）**：
+```diff
+ impl StorageStreamSink {
+     async fn write(&mut self, batch: RecordBatch) -> Result<()> {
+         writer.write(&batch)?;
++        // ◀── 关键：按 Vec::capacity() 而非 len() 记账，真实反映倍增扩容后的堆内存
++        if let Err(error) = self.reservation.try_resize(writer.get_ref().capacity()) {
++            self.clear_buffer(); // ◀── 失败立即清空缓冲并 free()，避免半残泄漏
++            return Err(error);
++        }
+     }
+
+     async fn flush_file(&mut self) -> Result<()> {
+         let bytes = writer.into_inner()?; // ◀── finish() 追加 IPC EOS 尾标可能触发 Vec 再次扩容
++        if let Err(error) = self.reservation.try_resize(bytes.capacity()) {
++            drop(bytes);
++            self.reservation.free();
++            return Err(error);
++        }
+         self.store.put(&path, PutPayload::from(bytes)).await?;
++        self.reservation.free(); // ◀── 落盘后归零预留
+     }
+ }
+```
+
 #### 双模型交叉验证发现了什么
 使用双模型独立 Review 后，修掉了 3 个容易漏掉的细节：
 - 原先按 `buffer.len()` 记账，低估了 `Vec` 倍增扩容的真实堆内存，改为按 `buffer.capacity()` 记账；
@@ -290,6 +315,31 @@ EliminateConstantJoin → [JoinReorder (本 PR)] → JoinSelection → SelectLar
      - `use_sort_merge_join == true` → 重建为 `SortMergeJoinExec`（尊重用户配置，不悄悄改回易 OOM 的 HashJoin）。
 - **下游怎么接力**：`PlanReconstructor` 重建出的 `SortMergeJoinExec` 暂不带 `SortExec`；流经后面的 `OffsetSafeRequirements`（包装 `EnforceDistribution` + `EnforceSorting`）时，会自动为新的 SMJ 补齐 Hash `RepartitionExec` 和双侧 `SortExec`。
 
+**核心代码 Diff 精读（`crates/sail-physical-optimizer/src/join_reorder/reconstructor.rs`）**：
+```diff
+-        let join_plan = Arc::new(HashJoinExec::try_new(
+-            left_plan, right_plan, on_conditions, join_filter,
+-            &join_type, projection.clone(), PartitionMode::Auto, null_equality, false,
+-        )?);
++        // ◀── 当 prefer_hash_join=false 时按原意重建 SortMergeJoinExec，不再偷偷改回 HashJoin
++        let join_plan: Arc<dyn ExecutionPlan> = if self.use_sort_merge_join {
++            let sort_options = vec![SortOptions::default(); on_conditions.len()];
++            let mut smj = SortMergeJoinExec::try_new(
++                left_plan, right_plan, on_conditions, join_filter,
++                join_type, sort_options, null_equality,
++            )?;
++            if let Some(proj) = projection.clone() {
++                smj = smj.with_projection(proj)?; // ◀── 严格保留列投影映射（Claude 复核 Blocker 修复）
++            }
++            Arc::new(smj)
++        } else {
++            Arc::new(HashJoinExec::try_new(
++                left_plan, right_plan, on_conditions, join_filter,
++                &join_type, projection.clone(), PartitionMode::Auto, null_equality, false,
++            )?)
++        };
+```
+
 #### 双模型交叉验证发现了什么
 双模型一致捕获了 **2 个 Blocker 级 Bug**（非常关键！）：
 - **Blocker 1（列映射错乱 / Silent Corruption）**：初版提取 `SortMergeJoinExec` 时把 `projection` 参数硬编码成了 `None`！如果子 `SortMergeJoinExec` 带有列投影重排（如 `[2, 0]`），上层 Join 的列索引会映射到完全错误的列。现已改为传递 `join_plan.projection.as_deref()`，并补充回归测试 `test_projected_child_sort_merge_join_maps_columns_correctly`。
@@ -345,6 +395,34 @@ ScalarSubqueryExec (64 分区)
 - `CrossJoinExec` / `NestedLoopJoinExec` → 沿 probe 主输入 **child 1** 继续递归改写（不碰 1 分区广播 build 分支）；
 - 其他算子保持原有严格分区匹配校验不变。
 
+**核心代码 Diff 精读（`crates/sail-execution/src/task_runner/preparation.rs`）**：
+```diff
+     if children.iter().any(|child| {
+         child.output_partitioning().partition_count() != parent_partitions
+     }) {
++        // ◀── ScalarSubqueryExec 主输入 child 0 是 64 分区，child 1..N 是 1 分区标量广播；
++        //     只沿 child 0 继续下探改写内部 HashJoinExec(Partitioned) 为单分区，彻底破除 1/64 死锁
++        if node.downcast_ref::<ScalarSubqueryExec>().is_some() && !children.is_empty() {
++            let mut new_children: Vec<_> = children.into_iter().cloned().collect();
++            new_children[0] = rewrite_single_partition_dynamic_filter_joins_for_partition(
++                partition, Arc::clone(&new_children[0]),
++            )?;
++            return Ok(node.with_new_children(new_children)?);
++        }
++        // ◀── CrossJoinExec / NestedLoopJoinExec 沿 probe 主分支 child 1 下探
++        if (node.downcast_ref::<CrossJoinExec>().is_some()
++            || node.downcast_ref::<NestedLoopJoinExec>().is_some())
++            && children.len() == 2
++        {
++            let right = rewrite_single_partition_dynamic_filter_joins_for_partition(
++                partition, Arc::clone(children[1]),
++            )?;
++            return Ok(node.with_new_children(vec![Arc::clone(children[0]), right])?);
++        }
+         return Ok(node);
+     }
+```
+
 #### 怎么测试的
 - 新增单测 `scalar_subquery_dynamic_filter_join_rewrites_to_single_partition`：**5/5 passed**；
 - TPC-DS SF100 `q14` 端到端实测（4 Worker，64 分区）：
@@ -386,6 +464,21 @@ if n == 0 || n >= partitions {
 if small_total.saturating_mul(n as u64) > options.broadcast_join_threshold_bytes {
     return false;
 }
+```
+
+**核心代码 Diff 精读（`crates/sail-execution/src/driver/job_scheduler/adaptive.rs`）**：
+```diff
+     let ranges = coalesce_partitions(large_bytes, target);
+     let n = ranges.len();
+-    if n == 0 {
++    let partitions = large_bytes.len();
++    if n == 0 || n >= partitions { // ◀── 没减少 probe 任务数就绝不原地转广播（防 64× 无效放大）
++        return false;
++    }
++    let small_total = sizes[small].iter().fold(0u64, |acc, &x| acc.saturating_add(x));
++    if small_total.saturating_mul(n as u64) > options.broadcast_join_threshold_bytes {
+         return false;
+     }
 ```
 
 #### 怎么测试的
@@ -591,6 +684,34 @@ DataFusion 有一个隐藏顺序不变量：一旦 `HashJoinExec` 挂载了 `Pre
   4. 当 `left_bytes >= threshold` 时调用 `SortMergeJoinExec::try_new(...)` 并通过 `with_projection(...)` 保留原投影列；若因特殊 `JoinFilter`/投影组合返回 `Err`（Claude 复核加固），记录 `debug!` 并优雅回退保留原 `HashJoinExec`，绝不中断规划。
 - **与第 8 节 AQE `SMJ → BHJ` 形成完整闭环**：编译期把可能 OOM 的超大 Join 保守切到可落盘的 SMJ，运行时若经过过滤发现一侧 Shuffle 实际很小，再由第 8 节的 AQE 动态切回 Broadcast HashJoin 并剥离 `SortExec`！
 
+**核心代码 Diff 精读（`crates/sail-physical-optimizer/src/sort_merge_join.rs`）**：
+```diff
++impl PhysicalOptimizerRule for SelectLargeSortMergeJoin {
++    fn optimize(&self, plan: Arc<dyn ExecutionPlan>, config: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
++        if self.threshold_bytes == 0 || config.execution.target_partitions <= 1 || !config.optimizer.repartition_joins {
++            return Ok(plan); // ◀── 禁用/单分区/禁止重分区直接跳过
++        }
++        let statistics = StatisticsContext::new_with_registry(crate::sail_statistics_registry());
++        plan.transform_up(|node| {
++            let Some(join) = node.downcast_ref::<HashJoinExec>() else { return Ok(Transformed::no(node)); };
++            // ◀── 只看 Partitioned（不碰小表 CollectLeft 广播），跳过 null_aware 与不支持的 JoinType
++            if !matches!(join.partition_mode(), PartitionMode::Partitioned)
++                || join.null_aware || !is_smj_supported_join_type(*join.join_type()) {
++                return Ok(Transformed::no(node));
++            }
++            // ◀── JoinSelection 已把较小端换到左表，只看左表（build 端）内存体积
++            let Ok(stats) = statistics.compute(join.left().as_ref(), &StatisticsArgs::new()) else { ... };
++            let Some(&left_bytes) = stats.total_byte_size.get_value() else { return Ok(Transformed::no(node)); };
++            if (left_bytes as u64) < self.threshold_bytes { return Ok(Transformed::no(node)); }
++            // ◀── 构建 SortMergeJoinExec 并保留 projection；失败则打 debug 日志优雅回退 HashJoin
++            let Ok(mut smj) = SortMergeJoinExec::try_new(...) else { return Ok(Transformed::no(node)); };
++            if let Some(proj) = join.projection.clone() { smj = smj.with_projection(proj)?; }
++            Ok(Transformed::yes(Arc::new(smj)))
++        }).data()
++    }
++}
+```
+
 #### 测试增删明细
 - **新增 5 个测试函数（覆盖 9 类边界，无删减旧测试；删除了初版无效的 `EmptyExec` 占位断言）**：
   - `converts_large_and_exact_threshold_and_preserves_projection`：验证大于阈值、精确等于阈值（`left_bytes == threshold`）均转换且保留 `projection` schema，小于阈值保持 `HashJoinExec`；
@@ -687,6 +808,35 @@ Arrow IPC `StreamWriter<Vec<u8>>` 是纯顺序追加格式（先写 Schema 消�
 ```
 **在 `dev` 上同步清理的内容（`aafec1e`）**：按 `@linhr` 在 #3324 的架构反馈，移除了阻碍流式读写的自定义 12 字节 `SAILSHF1` CRC32 帧头，回归纯标准 Arrow IPC 流；同步将 3 个旧 CRC 测试替换为下方 4 个流式读写与容错生命周期测试。
 
+**核心代码 Diff 精读（`crates/sail-execution/src/stream/storage/core.rs` 读端流式解码）**：
+```diff
+                     StorageReadState {
+                         store: Arc::clone(&store),
+                         locations: locations.into_iter(),
+-                        reader: None, // ◀── 旧版：整块 store.get().bytes() 一次性吃进 128 MiB 堆内存
++                        byte_stream: None, // ◀── 新版：异步 chunk 流
++                        decoder: StreamDecoder::new(), // ◀── Arrow 60 非阻塞增量解码器
++                        pending: Buffer::from(&[][..]),
+                     },
+                     |mut state| async move {
+                         loop {
+-                            if let Some(reader) = state.reader.as_mut() {
+-                                match reader.next() {
+-                                    Some(Ok(batch)) => return Ok(Some((batch, state))),
+-                                    None => state.reader = None,
+-                                }
++                            if let Some(byte_stream) = state.byte_stream.as_mut() {
++                                // ◀── 有完整 RecordBatch 立刻吐出，不等整个文件读完
++                                if let Some(batch) = state.decoder.decode(&mut state.pending)? {
++                                    return Ok(Some((batch, state)));
++                                }
++                                match byte_stream.next().await {
++                                    Some(Ok(chunk)) if !chunk.is_empty() => state.pending = Buffer::from(chunk), // ◀── 零拷贝
++                                    None => { state.decoder.finish()?; state.byte_stream = None; } // ◀── EOF 校验防截断
++                                }
+                             }
+```
+
 #### 测试增删明细（PR 9 `b6974cc`）
 - **保留上游全部 3 个原有测试**：`shuffle_prefix_decodes_url_path`、`stream_prefix_includes_channel`、`missing_storage_path_is_invalid`。
 - **新增 4 个流式与容错回归测试（基于自研 `ChunkedObjectStore` + `CountingUpload` 计数桩）**：
@@ -734,6 +884,20 @@ Arrow IPC `StreamWriter<Vec<u8>>` 是纯顺序追加格式（先写 Schema 消�
    }
    ```
    同时保留 `n < partitions`（必须实际减少 probe 任务数）硬门槛，既释放了更多合法的 Broadcast Join 机会，又彻底杜绝了无收益的读放大。
+
+**核心代码 Diff 精读（`crates/sail-execution/src/driver/job_scheduler/adaptive.rs`）**：
+```diff
+-    if small_total.saturating_mul(n as u64) > options.broadcast_join_threshold_bytes {
++    // ◀── 同 Worker 共享 Broadcast Cache + PreparedHashJoinBuild，放大系数从任务数 n 降为 min(n, workers)
++    let amplification = if options.broadcast_workers > 0 {
++        n.min(options.broadcast_workers)
++    } else {
++        n
++    };
++    if small_total.saturating_mul(amplification as u64) > options.broadcast_join_threshold_bytes {
+         return false;
+     }
+```
 
 #### 测试增删明细
 - **新增 2 个测试（无删减旧测试）**：
@@ -808,6 +972,39 @@ Arrow IPC `StreamWriter<Vec<u8>>` 是纯顺序追加格式（先写 Schema 消�
 6. **Protobuf 编解码**（`proto/sail/plan/physical.proto`、`proto/codec.rs`）：
    - 新增 `ExtendedPhysicalExprNode::BloomFilter`（field 9）与 `ExtendedPhysicalPlanNode::RuntimeFilterCollect`（field 86）。
 
+**核心代码 Diff 精读（Driver 端 O(1) 增量 OR 合并 & Blocking 跳过）**：
+```diff
+ // crates/sail-execution/src/dynamic_filter.rs
++ // 1. register_job(): 若 Producer 阻塞依赖 Consumer（旧版跨 Blocking 死锁/600s 超时根因），直接跳过并完成
++ if let Some(p_stage) = producer_stage
++     && consumer_stages.iter().any(|c_stage| blocking_deps[p_stage].contains(c_stage))
++ {
++     mark_stage_consumer_filter_complete(graph, &consumer_stages, filter_id);
++     continue;
++ }
++
++ // 2. report_update(): 64 个 Build 分区到达时直接按位 OR 并入单个 MergedBloomState（内存恒定 1×，而非 64×）
++ if let Some(bloom_expr) = e.downcast_ref::<BloomFilterPhysicalExpr>() {
++     match &mut state.merged_bloom {
++         Some(merged) if !merged.saturated => {
++             if merged.filter.merge(bloom_expr.filter()).is_err()
++                 || merged.filter.fill_ratio() > MAX_BLOOM_FILL_RATIO {
++                 merged.saturated = true; // ◀── 超过 85% 饱和度自动短路降级为 lit(true)，不浪费探测 CPU
++             }
++         }
++         None => { state.merged_bloom = Some(MergedBloomState::new(...)); }
++     }
++     expr = None; // ◀── 立刻释放单分区位图内存
++ }
++
++ // 3. register_consumer_target(): 按 Worker 去重，每个 Worker 只推 1 次合并后的 Bloom Filter
+- state.consumer_targets.insert(target);
+- if let Some(payload) = &state.latest_payload { replays.push((filter_id, payload.clone())); }
++ if state.consumer_targets.insert(target) && let Some(payload) = &state.latest_payload {
++     replays.push((filter_id, payload.clone()));
++ }
+```
+
 #### 跨模型 Review（Claude Opus 5.5）发现与修复
 - 修复 6 项有效问题：Probe 端禁止下推到带 `fetch()` 限行算子下方、禁止过滤多消费者共享 Scan/CTE、`JobTopology` 增加 Region 级环检测并改为遍历 `task_to_region`、LZ4 解压前置长度校验、Driver 混合谓词防御降级、Worker ACK 等待响应 `cancel`，以及魔数常量化。
 
@@ -862,6 +1059,29 @@ AppConfig::effective_cluster_memory_bytes()
      ├─ max_total_bytes = clamp(executor_mem × 5%, 64 MiB, 2 GiB)   ◀── 两缓存合计占 Executor 内存 10%
      └─ max_entry_bytes = max(max_total_bytes / 4, 16 MiB)          ◀── 单条不超过缓存总量的 25%
         例：512 MiB 容器 → 64/16 MiB；8 GiB Worker → 409/102 MiB；64 GiB Worker → 封顶 2 GiB / 512 MiB
+```
+
+**核心代码 Diff 精读（`crates/sail-common/src/config/application.rs` & `server.rs`）**：
+```diff
+ // crates/sail-common/src/config/application.rs
++ pub fn effective_sort_merge_join_threshold_bytes(&self) -> u64 {
++     const MIN_AUTO_SMJ_THRESHOLD_BYTES: u64 = 256 * 1024 * 1024;
++     if self.optimizer.sort_merge_join_threshold_bytes > 0 {
++         self.optimizer.sort_merge_join_threshold_bytes // ◀── 用户显式配置优先
++     } else {
++         (self.effective_cluster_memory_bytes() / 4).max(MIN_AUTO_SMJ_THRESHOLD_BYTES) // ◀── 默认取集群内存 25%
++     }
++ }
++
++ pub fn effective_worker_cache_budget(&self) -> (usize, usize) {
++     let raw_total = ((self.effective_executor_memory_bytes() as u128 * 5) / 100) as usize;
++     let max_total = raw_total.clamp(64 * 1024 * 1024, 2 * 1024 * 1024 * 1024); // ◀── 每缓存 5%，夹紧 [64 MiB, 2 GiB]
++     (max_total, (max_total / 4).max(16 * 1024 * 1024)) // ◀── 单条上限为总预算 25%
++ }
+
+ // crates/sail-session/src/session_factory/server.rs
+- sort_merge_join_threshold_bytes: self.config.optimizer.sort_merge_join_threshold_bytes,
++ sort_merge_join_threshold_bytes: self.config.effective_sort_merge_join_threshold_bytes(),
 ```
 
 #### 测试覆盖
