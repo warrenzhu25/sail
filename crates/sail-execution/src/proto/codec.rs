@@ -365,6 +365,7 @@ use sail_physical_plan::streaming::collector::StreamCollectorExec;
 use sail_physical_plan::streaming::filter::StreamFilterExec;
 use sail_physical_plan::streaming::limit::StreamLimitExec;
 use sail_physical_plan::streaming::source_adapter::StreamSourceAdapterExec;
+use sail_physical_plan::spillable_hash_join::SpillableHashJoinExec;
 use sail_physical_plan::tail::TailExec;
 use sail_python_udf::config::PySparkUdfConfig;
 use sail_python_udf::udf::pyspark_batch_collector::PySparkBatchCollectorUDF;
@@ -1930,6 +1931,17 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 let input =
                     try_decode_physical_plan_with_converter(ctx, self, proto_converter, &input)?;
                 Ok(Arc::new(HivePartitionWriteExec::new(input)))
+            }
+            NodeKind::SpillableHashJoin(r#gen::SpillableHashJoinExecNode { inner }) => {
+                let inner_plan =
+                    try_decode_physical_plan_with_converter(ctx, self, proto_converter, &inner)?;
+                let inner_hj = Arc::downcast::<datafusion::physical_plan::joins::HashJoinExec>(
+                    inner_plan as Arc<dyn std::any::Any + Send + Sync>,
+                )
+                .map_err(|_| {
+                    plan_datafusion_err!("SpillableHashJoinExecNode inner plan must be HashJoinExec")
+                })?;
+                Ok(Arc::new(SpillableHashJoinExec::try_new(inner_hj)?))
             }
             NodeKind::RuntimeFilterCollect(r#gen::RuntimeFilterCollectExecNode { input, specs }) => {
                 let input =
@@ -4551,6 +4563,13 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 Arc::clone(write.input()),
             )?;
             NodeKind::HivePartitionWrite(r#gen::HivePartitionWriteExecNode { input })
+        } else if let Some(join) = node.downcast_ref::<SpillableHashJoinExec>() {
+            let inner = try_encode_physical_plan_with_converter(
+                self,
+                proto_converter,
+                Arc::clone(join.inner()) as Arc<dyn ExecutionPlan>,
+            )?;
+            NodeKind::SpillableHashJoin(r#gen::SpillableHashJoinExecNode { inner })
         } else if let Some(collect) = node.downcast_ref::<RuntimeFilterCollectExec>() {
             let input = try_encode_physical_plan_with_converter(
                 self,
@@ -8420,6 +8439,45 @@ mod tests {
         assert_eq!(decoded.fetch(), 3);
         assert_eq!(decoded.schema(), schema);
         assert!(decoded.input().is::<EmptyExec>());
+        Ok(())
+    }
+
+    #[test]
+    fn test_round_trip_spillable_hash_join() -> Result<()> {
+        use datafusion::common::{JoinType, NullEquality};
+        use datafusion::physical_expr::expressions::col;
+        use datafusion::physical_plan::empty::EmptyExec;
+        use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode};
+
+        let left_schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int64, true),
+            Field::new("b", DataType::Utf8, true),
+        ]));
+        let right_schema = Arc::new(Schema::new(vec![
+            Field::new("c", DataType::Int64, true),
+            Field::new("d", DataType::Utf8, true),
+        ]));
+        let hj = Arc::new(HashJoinExec::try_new(
+            Arc::new(EmptyExec::new(Arc::clone(&left_schema))),
+            Arc::new(EmptyExec::new(Arc::clone(&right_schema))),
+            vec![(col("a", &left_schema)?, col("c", &right_schema)?)],
+            None,
+            &JoinType::Left,
+            Some(vec![0, 3]),
+            PartitionMode::Partitioned,
+            NullEquality::NullEqualsNothing,
+            false,
+        )?);
+        let plan: Arc<dyn ExecutionPlan> = Arc::new(SpillableHashJoinExec::try_new(hj)?);
+        let codec = RemoteExecutionCodec;
+        let bytes = try_encode_physical_plan(&codec, Arc::clone(&plan))?;
+        let decoded = try_decode_physical_plan(&TaskContext::default(), &codec, &bytes)?;
+        let decoded = decoded
+            .downcast_ref::<SpillableHashJoinExec>()
+            .ok_or_else(|| plan_datafusion_err!("decoded plan is not a SpillableHashJoinExec"))?;
+        assert_eq!(decoded.schema(), plan.schema());
+        assert_eq!(*decoded.join_type(), JoinType::Left);
+        assert_eq!(decoded.inner().projection.as_deref(), Some(&[0, 3][..]));
         Ok(())
     }
 

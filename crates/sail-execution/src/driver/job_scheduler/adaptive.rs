@@ -22,6 +22,7 @@ use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties, PlanProperties};
 use log::{debug, warn};
+use sail_physical_plan::spillable_hash_join::SpillableHashJoinExec;
 
 use crate::driver::actor::{AdaptiveCoalesceOptions, SkewJoinOptions};
 use crate::driver::job_scheduler::state::{
@@ -382,6 +383,14 @@ fn find_partitioned_join(
                 false,
             );
         }
+        if let Some(join) = node.downcast_ref::<SpillableHashJoinExec>() {
+            break (
+                Arc::clone(join.left()),
+                Arc::clone(join.right()),
+                *join.join_type(),
+                false,
+            );
+        }
         if let Some(join) = node.downcast_ref::<SortMergeJoinExec>() {
             break (
                 Arc::clone(join.left()),
@@ -494,7 +503,9 @@ fn rewrite_broadcast_join_plan(
                 Arc::new(properties),
             )) as Arc<dyn ExecutionPlan>));
         }
-        if let Some(hash_join) = node.downcast_ref::<HashJoinExec>()
+        if let Some(hash_join) = node
+            .downcast_ref::<HashJoinExec>()
+            .or_else(|| node.downcast_ref::<SpillableHashJoinExec>().map(|s| s.inner().as_ref()))
             && matches!(hash_join.partition_mode(), PartitionMode::Partitioned)
         {
             // Reconstruct a clean HashJoinExec without any pre-existing local dynamic

@@ -101,7 +101,12 @@ message ExtendedPhysicalPlanNode {
     StagedFileWriteExecNode staged_file_write = 84;
     AvroSinkExecNode avro_sink = 85;
     RuntimeFilterCollectExecNode runtime_filter_collect = 86;
+    SpillableHashJoinExecNode spillable_hash_join = 87;
   }
+}
+
+message SpillableHashJoinExecNode {
+  bytes inner = 1;
 }
 
 // The child is the native aggregate. Its flattened group masks lose the number of empty sets.

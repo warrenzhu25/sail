@@ -36,6 +36,7 @@ use crate::partition_sensitive::KeepPartitionSensitiveInputs;
 use crate::projection_pushdown::ContextSafeProjectionPushdown;
 use crate::select_semi_join_build_side::SelectSemiJoinBuildSide;
 use crate::sort_merge_join::SelectLargeSortMergeJoin;
+use crate::spillable_hash_join::RewriteSpillableHashJoin;
 pub use crate::statistics::sail_statistics_registry;
 use crate::window_topn::WindowTopN;
 use crate::writer_input::ResolveWriterInputs;
@@ -55,6 +56,7 @@ mod projection_pushdown;
 mod scan_partitions;
 mod select_semi_join_build_side;
 mod sort_merge_join;
+mod spillable_hash_join;
 mod statistics;
 mod window_topn;
 mod writer_input;
@@ -63,6 +65,7 @@ mod writer_input;
 pub struct PhysicalOptimizerOptions {
     pub enable_join_reorder: bool,
     pub join_reorder: JoinReorderOptions,
+    pub enable_spillable_hash_join: bool,
     pub sort_merge_join_threshold_bytes: u64,
 }
 
@@ -118,6 +121,9 @@ pub fn get_physical_optimizers(
     rules.push(Arc::new(RemoveSatisfiedKeyDistribution));
     rules.push(Arc::new(RewriteExplicitRepartition::new()));
     rules.push(Arc::new(RewriteCollectLeftHashJoin::new()));
+    if options.enable_spillable_hash_join {
+        rules.push(Arc::new(RewriteSpillableHashJoin::new()));
+    }
     rules.push(Arc::new(EnforceBarrierPartitioning::new()));
 
     rules

@@ -24,6 +24,7 @@ use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
 use datafusion_proto::physical_plan::PhysicalExtensionCodec;
 use log::{debug, warn};
 use sail_common::actor::ActorHandle;
+use sail_physical_plan::spillable_hash_join::SpillableHashJoinExec;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
@@ -356,7 +357,10 @@ fn resolve_producer_filter_schema(
 }
 
 fn producer_filter_schema(node: &Arc<dyn ExecutionPlan>) -> SchemaRef {
-    if let Some(join) = node.downcast_ref::<HashJoinExec>() {
+    if let Some(join) = node
+        .downcast_ref::<HashJoinExec>()
+        .or_else(|| node.downcast_ref::<SpillableHashJoinExec>().map(|s| s.inner().as_ref()))
+    {
         join.right().schema()
     } else if let Some(child) = node.children().first() {
         child.schema()
@@ -613,7 +617,9 @@ fn trace_column_to_stage_input(
             continue;
         }
         if allow_inner_join {
-            if let Some(hj) = plan.downcast_ref::<HashJoinExec>()
+            if let Some(hj) = plan
+                .downcast_ref::<HashJoinExec>()
+                .or_else(|| plan.downcast_ref::<SpillableHashJoinExec>().map(|s| s.inner().as_ref()))
                 && *hj.join_type() == JoinType::Inner
                 && let Some((child, child_col)) = map_inner_join_output_column(
                     hj.left(),
@@ -817,7 +823,10 @@ pub fn plan_blocking_semi_join_filters(
         let mut join_candidates: Vec<JoinCandidate> = Vec::new();
 
         let _ = stage.plan.apply(|node| {
-            if let Some(hj) = node.downcast_ref::<HashJoinExec>() {
+            if let Some(hj) = node
+                .downcast_ref::<HashJoinExec>()
+                .or_else(|| node.downcast_ref::<SpillableHashJoinExec>().map(|s| s.inner().as_ref()))
+            {
                 let safe_type = matches!(
                     hj.join_type(),
                     JoinType::Inner | JoinType::Left | JoinType::LeftSemi | JoinType::RightSemi
