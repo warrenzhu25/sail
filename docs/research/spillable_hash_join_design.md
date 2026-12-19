@@ -1,7 +1,12 @@
 # Sail `SpillableHashJoinExec`（Hybrid / Grace Hash Join Spill）详细设计文档
 
-> **状态**：Design Review（待审阅确认后分阶段实现）
+> **状态**：已实现并合入 `dev`（2026-12-19，全 10 种 `JoinType` 一次落地）
 > **目标**：在不放弃 HashJoin 平时零排序性能的前提下，彻底根治 DataFusion 56 `HashJoinExec` 在 Build 端超内存时直接 OOM 的架构短板，补齐「统计信息失准 / 无统计」场景下最后 1% 的稳定性防线。
+>
+> **实测验收结论**：
+> - **1 TB TPC-H SF1000 `q9` 单机 Local（关闭 Auto-SMJ，仅给 16 GiB `FairSpillPool`）**：此前 80 GiB 必 OOM 失败 → **368.4s 一次通过**（`rows=175`，0 OOM，0 Swap，**峰值物理内存 Max RSS 仅 7.34 GiB**，降幅 >10×，自动触发 2 级 16 路正交 Grace Hash Join Spill，2,176 次 spill 事件，0 次 SMJ 降级）。
+> - **TPC-DS SF100 全量 99q（4 Worker 集群，与 Bloom Filter + AQE 同开）**：**99/99 全部通过，与参考结果 0 行数偏差**。
+> - **单元测试**：`sail-physical-plan` 7/7（含全 10 种 `JoinType` × 双 `NullEquality` × `JoinFilter` × 投影差分测试、512 KiB 紧内存强制 Spill 对比原生 OOM、98% 单键倾斜 SMJ Fallback、多分区动态过滤安全、排序剥离与等值类保留）+ `sail-physical-optimizer` 187/187 + `sail-execution` 48/48（含 Protobuf 往返）全部通过。
 
 ---
 

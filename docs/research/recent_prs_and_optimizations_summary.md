@@ -1095,6 +1095,63 @@ AppConfig::effective_cluster_memory_bytes()
 
 ---
 
+### 16. `SpillableHashJoinExec`：可落盘 Grace Hash Join 与单键倾斜外排兜底（2026-12-19）
+
+- **状态**：已合入 `dev`（默认开启 `optimizer.enable_spillable_hash_join = true`）
+- **详细设计文档**：[spillable_hash_join_design.md](./spillable_hash_join_design.md)
+- **涉及文件**：`crates/sail-physical-plan/src/spillable_hash_join.rs`（新增）、`crates/sail-physical-optimizer/src/spillable_hash_join.rs`（新增）、`crates/sail-physical-optimizer/src/lib.rs`、`crates/sail-common/src/config/application.{rs,yaml}`、`crates/sail-session/src/session_factory/server.rs`、`crates/sail-execution/proto/sail/plan/physical.proto`、`crates/sail-execution/src/proto/codec.rs`、`crates/sail-execution/src/driver/job_scheduler/adaptive.rs`、`crates/sail-execution/src/dynamic_filter.rs`、`crates/sail-execution/src/job_graph/mod.rs`、`crates/sail-physical-plan/src/shared_cte/blocking.rs`
+
+#### 为什么做这件事？（痛点与优化前的问题）
+DataFusion 56.0.0 的 `HashJoinExec` 至今不支持磁盘溢写（只有 `SortExec` 和 `GroupedHashAggregate` 支持 Spill）。即使我们已有第 10/15 节的自动 SMJ 切换，但在统计信息缺失或严重低估的场景（或单机 Local 跑 1 TB TPC-H SF1000 `q9` 时 8 亿行 `partsupp` 建表），一旦优化器选了 `HashJoinExec` 且 Build 端超过 `FairSpillPool` 配额，任务会直接报 `ResourcesExhausted` OOM 失败（此前 SF1000 `q9` 单机给到 **80 GiB** 仍然 OOM）。
+
+#### 核心架构与优化器位置（不看 diff 也能懂）
+1. **非侵入式封装 + 放在优化器最末尾**：
+   - `RewriteSpillableHashJoin` 紧跟在 `RewriteCollectLeftHashJoin` 之后执行，因此 `JoinSelection`、`FilterPushdown`、`ContextSafeProjectionPushdown`、`HashJoinBuffering`、`EnforceDistribution`、`EnforceSorting` 等所有 DataFusion 原生规则看到的依然是标准 `HashJoinExec`，零侵入、升级 DataFusion 零冲突；
+   - 仅包装 `PartitionMode::Partitioned`、非 `null_aware` 且无上游依赖的 `output_ordering()` 的 `HashJoinExec`；并在 `PlanProperties` 中调用 `eq_props.clear_orderings()`——只清排序、完整保留 `left_key == right_key` 等值类，确保 `SanityCheckPlan` 分布校验 100% 通过。
+2. **热路径零开销 + OOM 无缝切换 Grace Hash Join**：
+   - 先用带 `.with_can_spill(true)` 的 `MemoryReservation` 缓冲当前分区的 Build 批次；若放得进内存，直接委托给单分区原生 `HashJoinExec` 跑完（0 磁盘 I/O，全 10 种 `JoinType` + `JoinFilter` + `projection` + `NullEquality` 100% 精确）；
+   - 哪怕原生 `HashJoinExec` 建表瞬间因并发抢占仍报 `Shared(ResourcesExhausted)`，借助 `ReclaimableStreamExec`（直到第一次 `poll_next` 才取走 `probe_stream`），可零损收回未消费的 Probe 流，无缝转入 Grace Hash Join Spill！
+3. **正交二级 Hash 种子 + 递归分桶 + 单键倾斜 SMJ 兜底**：
+   - 每层递归用与上游 Shuffle 正交的 `RandomState::with_seed(0x517c_c1b7... + depth * GOLDEN_RATIO)` 将 Build/Probe 拆成 `K = 16` 个桶写入 `SpillManager`（尊重 Session 压缩配置），再逐桶回读、读完立刻 drop 删除临时文件；
+   - 若递归达 `MAX_SPILL_DEPTH = 4` 或单桶占比 `> 90%`（且行数 `>= 256`）识别出极端单键倾斜，自动对该单桶退化为单分区外部 `SortExec` + `SortMergeJoinExec`（加原 `projection`），彻底杜绝死循环与 OOM。
+4. **全链路集成**：Protobuf 仅需 1 个字段 `SpillableHashJoinExecNode { bytes inner = 1 }` 复用 `HashJoinExec` 编解码；AQE `adaptive.rs`、跨 Blocking Shuffle Bloom Filter `dynamic_filter.rs`、`job_graph::reads_inputs_in_fixed_order` 与 `shared_cte::blocking` 均透明识别 `SpillableHashJoinExec`。
+
+**核心代码 Diff 精读（`SpillableHashJoinExec` 状态机 & `RewriteSpillableHashJoin`）**：
+```diff
+ // crates/sail-physical-plan/src/spillable_hash_join.rs
++ // 1. 保留等值类 (left_key == right_key) 但剥离 Probe 排序，防 Spill 破坏上游排序假设
++ let mut eq_props = inner.properties().eq_properties.clone();
++ eq_props.clear_orderings();
++
++ // 2. 多分区 Join 若带共享 DynamicFilter，直接 mark_complete() 放行，防止单分区覆写丢行
++ if partition_count > 1 && let Some(df) = self.inner.dynamic_filter_expr() {
++     let _ = df.mark_complete();
++ }
++
++ // 3. 热路径：Build 放得进 FairSpillPool（带 with_can_spill(true)）则直跑原生 HashJoinExec
++ //    若原生 HashJoinExec 建表期仍报 Shared(ResourcesExhausted)，从 ReclaimableStreamExec
++ //    收回未触碰的 probe_stream，无缝切入 Grace Hash Join Spill！
++ Some(Err(e)) if is_resources_exhausted(&e) => {
++     drop(hj_stream);
++     if let Some(reclaimed_right) = reclaimable_right.lock().ok().and_then(|mut g| g.take()) {
++         return spill_into_buckets(st, buffered_batches, None, empty_left, reclaimed_right, depth, ...).await;
++     }
++     return Err(e);
++ }
++
++ // 4. 正交二级 Hash 种子（绝不与上游 Shuffle 碰撞）+ 单键倾斜 >90% 自动退化外部 SMJ
++ let force_smj = next_depth >= MAX_SPILL_DEPTH || (is_skewed && build_rows[b] == max_bucket_rows);
+```
+
+#### 实测结果与回归验证
+- **1 TB TPC-H SF1000 `q9` 单机 Local（核心极限靶子，刻意关闭 Auto-SMJ、仅给 16 GiB `FairSpillPool`）**：
+  - **之前（原生 `HashJoinExec`）**：给 **80 GiB** 依然 OOM 失败；
+  - **现在（`SpillableHashJoinExec`）**：**368.4 s 一次稳过**（`rows=175`，0 OOM，0 Swap），**峰值物理内存 Max RSS 仅 7.34 GiB（降低超 10×！）**，自动触发 2 级 16 路正交 Grace Hash Join Spill（2,176 次 spill 事件，0 次 SMJ 降级）。
+- **TPC-DS SF100 全量 99q（4 Worker 集群，`SpillableHashJoinExec` + `BloomFilter` + `AQE` 同开）**：**99/99 全部通过，与参考结果 0 行数偏差**。
+- **单元测试 & 交叉审查**：`sail-physical-plan` 7/7（含全 10 种 `JoinType` × 双 `NullEquality` × `JoinFilter` × 投影差分测试、512 KiB 紧内存强制 Spill 对比原生 OOM、98% 单键倾斜 SMJ Fallback、`fetch` 提前截断、多分区动态过滤安全、排序剥离与等值类保留）+ `sail-physical-optimizer` 187/187 + `sail-execution` 48/48（含 Protobuf 往返）全部通过，经 Claude Opus 5.5 两轮交叉审查并逐条修复。
+
+---
+
 ## 第四部分：暂缓独立提上游 PR 的项
 
 1. **PR 2（`local-process-cluster` 默认 `task_stream_memory_limit`，原 commit `3c9858f`）**
