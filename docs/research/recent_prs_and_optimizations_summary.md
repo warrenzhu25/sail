@@ -1005,14 +1005,19 @@ Arrow IPC `StreamWriter<Vec<u8>>` 是纯顺序追加格式（先写 Schema 消�
 + }
 ```
 
-#### 跨模型 Review（Claude Opus 5.5）发现与修复
-- 修复 6 项有效问题：Probe 端禁止下推到带 `fetch()` 限行算子下方、禁止过滤多消费者共享 Scan/CTE、`JobTopology` 增加 Region 级环检测并改为遍历 `task_to_region`、LZ4 解压前置长度校验、Driver 混合谓词防御降级、Worker ACK 等待响应 `cancel`，以及魔数常量化。
+#### 跨模型 Review（Claude Opus 5.5）发现与修复 + 后续三项深度加固
+- **首轮 Review 修复 6 项有效问题**：Probe 端禁止下推到带 `fetch()` 限行算子下方、禁止过滤多消费者共享 Scan/CTE、`JobTopology` 增加 Region 级环检测并改为遍历 `task_to_region`、LZ4 解压前置长度校验、Driver 混合谓词防御降级、Worker ACK 等待响应 `cancel`，以及魔数常量化。
+- **后续三项加固（经 Claude Opus 5.5 两轮交叉审查 PASS）**：
+  1. **动态过滤 Producer Schema 越界修复（`resolve_producer_filter_schema`）**：此前 DataFusion 将 `HashJoinExec` 动态过滤下推到带投影的 `ParquetSource` 时，谓词携带未投影的表列索引（如 `s_nationkey@3`），但 `join.right().schema()` 只有投影后的 2 列，导致大量 `failed to process dynamic filter` WARN 刷屏。现按优先级匹配 `base` → 消费者 `ParquetSource::table_schema()`（含文件列 + Hive 分区列）→ 无歧义字段补齐，实测 WARN 降至 **0 条**；
+  2. **`stage_file_scan_bytes()` 分片字节范围重复累加 Bug 修复**：此前直接累加 `file.object_meta.size`，当 DataFusion 将单个大文件按 `file.range` 切成 20–300 个 byte-range split 时，扫描量被虚高 20×–300×（10 GiB `part` 被误算成 206 GiB，62 GiB `orders` 被误算成 18.8 TB），导致大表误判。现按 `file.range` 实际区间长度累加；
+  3. **`MAX_BLOOM_BUILD_SCAN_BYTES = 16 GiB` 启发式上限**：在缺少行数统计时，原始 Parquet 扫描量 > 16 GiB（按 64 B/row 约 2.68 亿行）的超大 Build 表直接规划期跳过，避免必然饱和的 Bloom Filter 拖慢 Probe 启动。
 
 #### 实测结果与回归验证
-- **单元测试**：`cargo test -p sail-execution --lib -- bloom_filter dynamic_filter topology adaptive` **45/45 passed**（新增 10 个回归与集成测试覆盖 HashJoin/SMJ、不安全 JoinType/`NullEqualsNull`、带 `fetch` Limit 防护、三表星型 Join 穿透投影、超大 Build 跳过与紧凑 Sizing、多分区按位 OR 合并/空分区/饱和短路/Worker 去重推送、不可达旧过滤器跳过、Protobuf 往返）。
-- **1 TB TPC-H SF1000 端到端实测**（4 Worker × 256 Slots，64 GiB MemoryMax，0 Swap，无 Fat LTO）：
-  - **`q5`**（`rows=5`）：**485.1 s（调优后 302.3 s；旧 DynFilter 600s 超时）→ 171.93 s**（**-64.6% / -43.1%**，反超单机 Local 214.58 s）；Shuffle 峰值落盘 **101.9 GiB → 24.8 GiB（-75.7%）**；
-  - **`q8`**（`rows=2`）：**537.8 s → 185.14–190.20 s（-64.6%，2.83×）**，反超单机 Local（209.95 s）；Shuffle 峰值落盘压至 **2.22 GiB（-97%+）**；
+- **单元测试**：`cargo test -p sail-execution --lib -- bloom_filter dynamic_filter topology adaptive` **49/49 passed**（新增 14 个回归与集成测试，覆盖 HashJoin/SMJ、不安全 JoinType/`NullEqualsNull`、带 `fetch` Limit 防护、三表星型 Join 穿透投影、超大 Build 行数/扫描量跳过与紧凑 Sizing、多分区按位 OR 合并/空分区/饱和短路/Worker 去重推送、不可达旧过滤器跳过、Parquet 投影/未投影/Hive 分区列 Schema 解析、`file.range` 分片字节统计、Protobuf 往返）。
+- **1 TB TPC-H SF1000 端到端实测**（4 Worker × 256 Slots，64 GiB MemoryMax，0 Swap，无 Fat LTO，**全程零手工 SMJ 阈值**、`SCHEMA_WARN_COUNT = 0`）：
+  - **`q3`**（`rows=10`）：**600 s 超时 → 193.0 s** 稳过（`await_on_eof` 根治 Top-K `SortExec` 挂死）；
+  - **`q5`**（`rows=5`）：**485.1 s（调优后 302.3 s；旧 DynFilter 600s 超时）→ 171.9–174.3 s**（**-64.6% / -43.1%**，反超单机 Local 214.58 s）；Shuffle 峰值落盘 **101.9 GiB → 24.8 GiB（-75.7%）**；
+  - **`q8`**（`rows=2`）：**537.8 s → 171.5 s（-68.1%，3.14×）**，反超单机 Local（209.95 s）18%+；Shuffle 峰值落盘压至 **2.22 GiB（-97%+）**；
   - **`q9`**（`rows=175`）：**537.2 s → 365.01 s（-32.1%，省 172.2 s）**，且在单机 Local 80 GiB OOM 失败的场景下 64 GiB 稳过；
   - **`q7`**（`rows=4`）：**194.84 s** 稳过。
 - **TPC-DS SF100 全量 99q 回归**：**99/99 全部通过，与 Local 行数 0 偏差**（旧 `D_storage_aqe_dyn` 仅 92/99）；Sizing 修复后 5 条多 Join 慢查询总耗时从 `180.6 s → 64.5 s`（`q24` `-84.8%`、`q50` `-66.9%`、`q16` `-66.6%`、`q17` `-61.8%`）。
