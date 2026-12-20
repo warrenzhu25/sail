@@ -73,19 +73,20 @@ SQL / Spark Connect 请求
 | 编号 | 主题 | 状态 | 分支 / Commit / PR | 改动规模 |
 |---|---|---|---|---|
 | **1** | Storage Shuffle 写缓冲纳入 `MemoryPool` | **已发 PR（CI 全绿 + Copilot 🟢 Approval）** | `lakehq/sail#3323` (`10fbc61`) | 1 file, `+326 / -29` |
-| **2** | `join_reorder` 支持 `SortMergeJoinExec` | **本地独立 PR 就绪** | `pr/join-reorder-smj-rebase` (`8ca6d3e`) | 3 files, `+447 / -84` |
+| **2** | `join_reorder` 支持 `SortMergeJoinExec` | **已基于最新 main + Claude 复核修复 + 推至 `origin` 待发** | `pr/join-reorder-smj` (`3b2240c0`) | 3 files, `+462 / -85` |
 | **3** | Q14 分布式 Dynamic Filter 死锁修复 | **保留在 `dev`**（依赖 `dev` 动态过滤） | `377ca81` | 1 file, `+125 / -1` |
 | **4** | AQE Broadcast Join 放大门槛修复 | **保留在 `dev`**（依赖 `adaptive.rs`） | `2e97189` | 1 file, `+57 / -1` |
-| **5** | Worker 级 Storage Broadcast Cache（PR 7） | **本地独立 PR 就绪（已基于最新 main）** | `pr/storage-shuffle-broadcast-cache` (`9c133d0`) | 5 files, `+629 / -5` |
+| **5** | Worker 级 Storage Broadcast Cache（PR 7） | **已发 PR（20/20 CI 全绿）** | `lakehq/sail#3375` (`9c133d0`) | 5 files, `+629 / -5` |
 | **6** | AQE `SMJ → BHJ` 转换与 `SortExec` 消除 | **保留在 `dev`**（依赖 `adaptive.rs`） | `9206e33` / `d5048db`（99/99 TPC-DS SF100 `-21.9%`） | 1 file, `+347 / -70` |
-| **7** | Worker 级共享 `PreparedHashJoinBuild`（PR 6） | **本地独立 PR 就绪（已基于最新 main）** | `pr/shared-prepared-hash-join-build` (`9e9460d`) | 6 files, `+853 / -11` |
-| **8** | 超大 Partitioned Join 自动切 SMJ（PR 8） | **本地独立 PR 就绪（已基于最新 main）** | `pr/select-large-sort-merge-join` (`7602b02`, `dev`: `af6e483`) | 5 files, `+644 / -0` |
-| **9** | Storage Shuffle 流式读写（Multipart + `StreamDecoder`，PR 9） | **本地独立 PR 就绪** | `pr/storage-shuffle-streaming-io` (`6e8dfa5`, `dev`: `aafec1e`) | 1 file, `+546 / -69` |
+| **7** | Worker 级共享 `PreparedHashJoinBuild`（PR 6） | **已基于最新 main + Claude 复核修复 + 推至 `origin` 待发** | `pr/shared-prepared-hash-join-build` (`6e039b8b`) | 6 files, `+1036 / -11` |
+| **8** | 超大 Partitioned Join 自动切 SMJ（PR 8） | **已基于最新 main + Claude 复核修复 + 推至 `origin` 待发** | `pr/select-large-sort-merge-join` (`e2bde7bb`, `dev`: `af6e483`) | 5 files, `+922 / -0` |
+| **9** | Storage Shuffle 流式读写（Multipart + `StreamDecoder`，PR 9） | **已发 PR（CI 全绿）** | `lakehq/sail#3360` (`6e8dfa5`, `dev`: `aafec1e`) | 1 file, `+546 / -69` |
 | **10** | AQE Worker 级广播放大核算 + SMJ Skew 单测 | **已合入 `dev`**（依赖 `adaptive.rs`） | `1ab2eff`（17/17 单测） | 4 files, `+162 / -10` |
 | **11** | 跨 Blocking Shuffle 分布式 Semi-Join Bloom Filter 剪枝 | **已合入 `dev`**（45/45 单测 + Claude 复核 + SF1000/SF100 实测） | `ca34e67`（SF1000 `q5 -43%`/`q8 -65%`/`q9 -32%`，TPC-DS 99/99） | 19 files（含 2 个新模块） |
 | **12** | 零魔数自动内存感知：SMJ 阈值与 Worker 缓存动态预算 | **已合入 `dev`**（基于 cgroup/物理内存 + `MemoryPool` 自动推导） | `dev` | 11 files |
-| **13** | `SpillableHashJoinExec`：可落盘 Grace Hash Join + SMJ 倾斜兜底 | **本地独立 PR 就绪（已基于最新 main）** | `pr/spillable-hash-join` (`563ea2c`, `dev`: `c7dcb7b`) | 11 files, `+1981` |
-| **14** | `PushLeftSemiLeftAntiThroughJoin`（攻克 SF1000 Q18 → 22/22 通关） | **本地独立 PR 就绪（已基于最新 main）** | `pr/push-down-semi-anti-join` (`f09c6d2`, `dev`: `dd3c993`) | 2 files, `+526` |
+| **13** | `SpillableHashJoinExec`：可落盘 Grace Hash Join + SMJ 倾斜兜底 | **已基于最新 main + Claude 复核 + 推至 `origin` 待发** | `pr/spillable-hash-join` (`563ea2c2`, `dev`: `c7dcb7b`) | 11 files, `+1981` |
+| **14** | `PushLeftSemiLeftAntiThroughJoin`（攻克 SF1000 Q18 → 22/22 通关） | **已发 PR（14/14 CI 全绿，含计划快照更新）** | `lakehq/sail#3376` (`1f6ea462`, `dev`: `dd3c993`) | 17 files（2 核心 + 15 快照） |
+| **15** | `ParquetSource` Bloom Filter 下推 + Late Materialization | **已合入 `dev`**（30/30 单测 + Claude 复核 + SF1000 实测） | `a05ec43c`（SF1000 6 查全线再提速 `7.2%～17.9%`） | 1 file, `+452 / -16` |
 
 ### 上游可提交性分级（维护者视角需求体检）
 
@@ -1405,6 +1406,105 @@ AppConfig::effective_cluster_memory_bytes()
 
 ---
 
+### 15. `ParquetSource` Bloom Filter 下推 + Late Materialization（`a05ec43c`）
+
+- **状态**：已合入 `dev`（`a05ec43c`），严格尊重用户 `parquet.pushdown_filters` 开关（关闭时零行为变化）。
+- **改动文件与行数**：`crates/sail-execution/src/dynamic_filter.rs`（`+452 / -16`）。
+
+#### 先听一个 2 分钟的故事（假设听众完全不懂 Sail / DataFusion）
+
+> **一句话定位**：把跨 Stage 的 Bloom Filter 从 Parquet 扫描**外面**（`FilterExec`）推进 Parquet 解码器**里面**（`RowFilter`），从“先把 60 亿行快递的 6 个箱子全拆开再扔掉 99.5%”变成“先只看面单列，对不上直接跳页不拆箱”。
+
+1. **改之前为什么浪费？**
+   - 原来我们的 Bloom Filter 是套在 `DataSourceExec(ParquetSource)` 外层的 `FilterExec`。
+   - 扫描 60 亿行 `lineitem` 时，Parquet 解码器会先把查询需要的 6 列（`l_partkey`, `l_quantity`, `l_extendedprice`, `l_discount`, ...）全部解压+解码成 Arrow RecordBatch，再交给外层 `FilterExec` 用 Bloom Filter 扔掉 95%～99.5% 的行——另外 5 列的解码 CPU 全白费了！
+2. **改之后怎么干的？**
+   - 当 `ParquetSource` 开启了 `pushdown_filters = true`（Late Materialization）且没有下推 `LIMIT` 时，我们通过 **`ParquetSource::projection()`** 把投影列号精确反查回原始 `table_schema` 的文件列号（彻底免疫 `AS` 别名和 Sail 内部的 `#16`/`#26` 匿名列名），然后把 `DynamicFilterPhysicalExpr` 与已有静态谓词 `AND` 塞进 `ParquetSource::with_predicate`。
+   - Arrow Parquet 解码器先仅读/解码连接键这 **1 列**跑 Bloom Filter（DataFusion 56 的 `DynamicFilterPhysicalExpr::current_cache` 自动零拷贝重映射列索引为 `@0`），生成稀疏行掩码后再只解码命中的 0.5%～5% 行的其余列。
+   - 对 `pushdown_filters = false`、带 `LIMIT` 扫描、Hive 分区列或类型不匹配自动回退到外层 `FilterExec`。
+
+#### 面试 30 秒口述版（STAR）
+> “在 1 TB TPC-H 压测中，跨 Stage Bloom Filter 原先挂在 `DataSourceExec` 外层的 `FilterExec` 上，导致 60 亿行大表的非键列全量解压解码后才被丢弃。我将其推进 `ParquetSource::with_predicate` 接入 Arrow `RowFilter` 延迟物化，并通过 `ParquetSource::projection()` 索引反查解决别名与内部匿名列（`#16`/`#26`）映射问题，同时保留 `LIMIT`/分区列/关闭开关时的安全回退。配合 `pushdown_filters + reorder_filters`，1 TB TPC-H 6 条核心大表查询全线再提速 **7.2%～17.9%**（`q9` 285.9s→255.6s、`q8` 210.3s→178.4s、`q5` 172.0s→150.5s、`q17` 109.0s→101.2s、`q6` 97.9s→80.4s），全套 22/22 最慢单条压进 **267 秒**以内。”
+
+#### 核心代码 Diff 与逐行中文解读（`crates/sail-execution/src/dynamic_filter.rs`）
+
+```diff
++fn try_push_filter_into_parquet_source(
++    plan: Arc<dyn ExecutionPlan>,
++    probe_col_idx: usize,
++    probe_col_type: &DataType,
++) -> Option<ParquetFilterPushdown> {
++    let mut pushdown_meta = None;
++    let transformed = plan
++        .transform_up(|node| {
++            if pushdown_meta.is_none()
++                && let Some(ds) = node.downcast_ref::<DataSourceExec>()
++                // ① 有下推 LIMIT 时绝不推进 ParquetSource（否则会在截断前过滤改变结果），回退外层 FilterExec
++                && ds.fetch().is_none()
++                && let Some((file_scan, parquet)) = ds.downcast_to_file_source::<ParquetSource>()
++                // ② 严格尊重用户的 pushdown_filters 开关；关闭时保持原外层 FilterExec
++                && parquet.table_parquet_options().global.pushdown_filters
++                // ③ 通过 ParquetSource::projection() 按索引反查原始文件列，免疫 AS 别名与 Sail `#16` 内部名
++                && let Some(proj_expr) = parquet
++                    .projection()
++                    .and_then(|proj| proj.iter().nth(probe_col_idx))
++                && let Some(table_col) = proj_expr.expr.downcast_ref::<Column>()
++            {
++                let table_col_idx = table_col.index();
++                let file_col_count = parquet.table_schema().file_schema().fields().len();
++                let table_schema = Arc::clone(parquet.table_schema().table_schema());
++                // ④ 确保是物理文件列（非 Hive 分区列/虚拟列）且类型完全一致
++                if table_col_idx < file_col_count
++                    && let Some(table_field) = table_schema.fields().get(table_col_idx)
++                    && table_field.data_type() == probe_col_type
++                {
++                    let key_expr: Arc<dyn PhysicalExpr> =
++                        Arc::new(Column::new(table_field.name(), table_col_idx));
++                    let dynamic_filter = Arc::new(DynamicFilterPhysicalExpr::new(
++                        vec![Arc::clone(&key_expr)],
++                        lit(true),
++                    ));
++                    if let Some(filter_id) = dynamic_filter.expression_id() {
++                        // ⑤ 与已有静态谓词 AND 合并（绝不覆盖原有 WHERE 过滤条件！）
++                        let new_predicate: Arc<dyn PhysicalExpr> = match parquet.filter() {
++                            Some(existing) => Arc::new(BinaryExpr::new(
++                                existing,
++                                Operator::And,
++                                Arc::clone(&dynamic_filter) as Arc<dyn PhysicalExpr>,
++                            )),
++                            None => Arc::clone(&dynamic_filter) as Arc<dyn PhysicalExpr>,
++                        };
++                        let mut new_file_scan = file_scan.clone();
++                        new_file_scan.file_source = Arc::new(parquet.with_predicate(new_predicate));
++                        let new_ds = DataSourceExec::from_data_source(new_file_scan);
++                        pushdown_meta = Some((key_expr, table_schema, dynamic_filter, filter_id));
++                        return Ok(Transformed::yes(new_ds));
++                    }
++                }
++            }
++            Ok(Transformed::no(node))
++        })
++        .ok()?;
++    let (probe_key_expr, probe_schema, dynamic_filter, filter_id) = pushdown_meta?;
++    Some(ParquetFilterPushdown { plan: transformed.data, probe_key_expr, probe_schema, dynamic_filter, filter_id })
++}
+```
+
+#### 1 TB TPC-H SF1000 实测对比（`SAIL_PARQUET__PUSHDOWN_FILTERS=true SAIL_PARQUET__REORDER_FILTERS=true`）
+
+| Query | 之前（外层 `FilterExec`） | 现在（`ParquetSource` RowFilter + Late Mat） | 变化 |
+| :--- | ---: | ---: | ---: |
+| **q6** | 97.9 s | **80.4 s** (`rows=1`) | **-17.5 s (-17.9%)** |
+| **q8** | 210.3 s | **178.4 s** (`rows=2`) | **-31.9 s (-15.2%)** |
+| **q5** | 172.0 s | **150.5 s** (`rows=5`) | **-21.5 s (-12.5%)** |
+| **q9** | 285.9 s | **255.6 s** (`rows=175`) | **-30.3 s (-10.6%)** |
+| **q3** | 205.8 s | **185.0 s** (`rows=10`) | **-20.8 s (-10.1%)** |
+| **q17** | 109.0 s | **101.2 s** (`rows=1`) | **-7.8 s (-7.2%，较最初 230s 快 2.27×)** |
+
+- 15/15 条跨 Stage Bloom Filter 全部命中 `parquet_pushdown=true`（含 `q17` 的 `#16 -> #26/#1` 内部匿名列），Driver 峰值 RSS 仅 **2.39 GiB**。
+
+---
+
 ## 第四部分：暂缓独立提上游 PR 的项
 
 1. **PR 2（`local-process-cluster` 默认 `task_stream_memory_limit`，原 commit `3c9858f`）**
@@ -1418,25 +1518,25 @@ AppConfig::effective_cluster_memory_bytes()
 # 已发 PR (#3323, CI 全绿 + Copilot Approval)
 git diff upstream/main...pr/storage-shuffle-memory-pool
 
-# 待审阅/待发 PR 4 (join_reorder 支持 SMJ)
-git diff upstream/main...pr/join-reorder-smj-rebase
+# 待审阅/待发 PR 4 (join_reorder 支持 SMJ，已基于最新 main + Claude 复核)
+git diff upstream/main...pr/join-reorder-smj
 
-# 待审阅/待发 PR 6 (Worker 级共享 PreparedHashJoinBuild)
+# 待审阅/待发 PR 6 (Worker 级共享 PreparedHashJoinBuild，已基于最新 main + Claude 复核)
 git diff upstream/main...pr/shared-prepared-hash-join-build
 
-# 待审阅/待发 PR 7 (Worker 级 Storage Broadcast Cache)
+# 已发 PR (#3375, 20/20 CI 全绿: Worker 级 Storage Broadcast Cache)
 git diff upstream/main...pr/storage-shuffle-broadcast-cache
 
-# 待审阅/待发 PR 8 (超大 Partitioned Join 自动切 SMJ)
+# 待审阅/待发 PR 8 (超大 Partitioned Join 自动切 SMJ，已基于最新 main + Claude 复核)
 git diff upstream/main...pr/select-large-sort-merge-join
 
-# 待审阅/待发 PR 9 (Storage Shuffle 流式读写: Multipart + StreamDecoder)
+# 已发 PR (#3360, CI 全绿: Storage Shuffle 流式读写)
 git diff upstream/main...pr/storage-shuffle-streaming-io
 
-# 待审阅/待发 SpillableHashJoinExec (可落盘 Grace Hash Join + SMJ 倾斜兜底)
+# 待审阅/待发 SpillableHashJoinExec (可落盘 Grace Hash Join + SMJ 倾斜兜底，已 Claude 复核)
 git diff upstream/main...pr/spillable-hash-join
 
-# 待审阅/待发 PushLeftSemiLeftAntiThroughJoin (攻克 TPC-H Q18)
+# 已发 PR (#3376, 14/14 CI 全绿: PushLeftSemiLeftAntiThroughJoin)
 git diff upstream/main...pr/push-down-semi-anti-join
 
 # dev 上最新优化 commit
@@ -1447,4 +1547,5 @@ git show aafec1e   # Storage Shuffle 流式读写 (Multipart + StreamDecoder)
 git show 1ab2eff   # AQE Worker 级广播放大核算 + SMJ Skew 单测
 git show ca34e67   # 跨 Blocking Shuffle 分布式 Semi-Join Bloom Filter 剪枝
 git show dd3c9937  # PushLeftSemiLeftAntiThroughJoin (TPC-H SF1000 22/22)
+git show a05ec43c  # ParquetSource Bloom Filter 下推 + Late Materialization
 ```

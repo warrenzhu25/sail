@@ -180,20 +180,28 @@ Sail 原本在每个 Task 启动前有一段“巡检改写”代码，专门沿
 4. **第四击（Bloom 穿透 `LeftSemi`：`q21` 279.6s → 266.7s）**：
    - 在 `q21` 里，4% 选择性的 `supplier('ARGENTINA')` 因为隔着 `LeftSemiJoin(l1, l2)` 没能剪枝 `l1`。允许 Bloom Filter 穿透 `LeftSemi` / `LeftAnti` 落到左输入 `l1` 上后，`l1` 在进入半连接前即缩小 25×，`q21` 再提速 13s。
 
+5. **第五击（把 Bloom Filter 推入 `ParquetSource` `RowFilter` 实现延迟物化：`q3/q5/q6/q8/q9/q17` 再集体提速 7%～18%！）**：
+   - 原本我们的 Bloom Filter 是套在 `DataSourceExec` 外层的一层 `FilterExec`——这就好比**先把 60 亿行快递的 6 个箱子全拆开（解压+解码全部列），最后才看面单把 99.5% 扔掉**。
+   - 当用户开启 Parquet 延迟物化（`parquet.pushdown_filters = true` + `parquet.reorder_filters = true`）时，我们通过 `ParquetSource::projection()` 把连接键精确映射回原始表列号（彻底免疫 `AS` 别名和 Sail 内部的 `#16`/`#26` 匿名列名），将 Bloom Filter 直接与静态谓词 `AND` 塞进 `ParquetSource` 的 `RowFilter`：
+     - **先看面单**：Arrow 解码器先只读、只解码连接键这 1 列跑 Bloom Filter；
+     - **按需拆箱**：其余 5 列只解码真正命中的 0.5%～5% 的行（整页未命中还能直接跳页！）。
+   - 实测 1 TB TPC-H 6 条核心大表扫描查询全线再降 7.2%～17.9%：**`q9` 285.9s → 255.6s**、**`q8` 210.3s → 178.4s**、**`q5` 172.0s → 150.5s**、**`q3` 205.8s → 185.0s**、**`q17` 109.0s → 101.2s**、**`q6` 97.9s → 80.4s**——全套 22 条查询**最慢单条全部压进 267 秒以内**！
+
 ---
 
 ## 尾声：1 TB 终极成绩单与 5 条硬核调优心法
 
-经过这六幕环环相扣的实战演进，在 **4 Worker × 256 Slots、64 GiB 物理内存硬限、0 Swap、零手工 SMJ 阈值**下，Sail 交出了 **1 TB TPC-H SF1000 全量 22/22（100% 通过，全线跑进 286 秒内！）** 的硬核成绩单：
+经过这六幕环环相扣的实战演进，在 **4 Worker × 256 Slots、64 GiB 物理内存硬限、0 Swap、零手工 SMJ 阈值**下，Sail 交出了 **1 TB TPC-H SF1000 全量 22/22（100% 通过，全线跑进 267 秒内！）** 的硬核成绩单：
 
-| 明星查询 | 初始状态 | 最终耗时 | 累计提升 | 关键破局技术 |
+| 明星查询 | 初始状态 | 最终耗时 *(含 Late Mat)* | 累计提升 | 关键破局技术 |
 | :--- | ---: | ---: | :--- | :--- |
 | **`q18`** | **600s 超时** | **`192.7 s`** | **超时 → 3 分钟（省 >407s）** | `PushLeftSemiLeftAntiThroughJoin` + `HAVING` 免 SMJ 豁免 |
-| **`q3`** | **600s 超时** | **`193.0 s`** | **超时 → 3 分钟** | 跨 Blocking Bloom Filter + `await_on_eof` 根治 Top-K 挂死 |
-| **`q8`** | 537.8 s | **`171.5 s`** | **3.14×（写盘 -97%）** | 跨 Blocking 256-bit Split-Block Bloom Filter |
-| **`q5`** | 485.1 s | **`171.9 s`** | **2.82×（写盘 -76%）** | Multipart 流式 Shuffle + 跨 Blocking Bloom Filter |
-| **`q9`** | 537.2 s *(单机 80G OOM)* | **`285.9 s`** | **1.88×（峰值内存降 >10×）** | `SpillableHashJoinExec` + 传递 Bloom 剪枝 47 GiB `partsupp` |
-| **`q17`** | 230.0 s | **`109.0 s`** | **2.11×（-52.6%）** | Bloom Filter 穿透 `GROUP BY` 聚合与 `RightSemiJoin` |
+| **`q3`** | **600s 超时** | **`185.0 s`** | **超时 → 3 分钟** | 跨 Blocking Bloom Filter + `ParquetSource` 延迟物化 + `await_on_eof` |
+| **`q8`** | 537.8 s | **`178.4 s`** | **3.01×（写盘 -97%）** | 跨 Blocking Split-Block Bloom Filter + `ParquetSource` 延迟物化 |
+| **`q5`** | 485.1 s | **`150.5 s`** | **3.22×（写盘 -76%）** | Multipart 流式 Shuffle + 跨 Blocking Bloom Filter + 延迟物化 |
+| **`q9`** | 537.2 s *(单机 80G OOM)* | **`255.6 s`** | **2.10×（峰值内存降 >10×）** | `SpillableHashJoinExec` + 传递 Bloom 剪枝 `partsupp` + 延迟物化 |
+| **`q17`** | 230.0 s | **`101.2 s`** | **2.27×（-56.0%）** | Bloom Filter 穿透 `GROUP BY` 聚合 + `ParquetSource` 延迟物化 |
+| **`q6`** | 97.9 s | **`80.4 s`** | **-17.9%** | `parquet.pushdown_filters` + `reorder_filters` 延迟物化 |
 | **`q21`** | 279.6 s | **`266.7 s`** | **-12.9 s** | Bloom Filter 穿透 `LeftSemiJoin` 25× 剪枝 `l1` |
 | **TPC-DS SF100 (99q)** | 92/99 (`q14` 死锁) | **99 / 99（0 偏差）** | **总耗时再降 8.5%** | 死锁修复 + Broadcast Cache + Shared Build + 选择性半连接下推 |
 
