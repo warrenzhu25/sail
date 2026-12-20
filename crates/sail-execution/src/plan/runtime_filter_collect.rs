@@ -8,10 +8,11 @@ use std::task::{Context, Poll};
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::tree_node::TreeNodeRecursion;
-use datafusion::common::{Result, internal_err};
+use datafusion::common::{Result, ScalarValue, internal_err};
 use datafusion::execution::TaskContext;
+use datafusion::logical_expr::Operator;
 use datafusion::physical_expr::PhysicalExpr;
-use datafusion::physical_expr::expressions::{DynamicFilterPhysicalExpr, lit};
+use datafusion::physical_expr::expressions::{BinaryExpr, DynamicFilterPhysicalExpr, lit};
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties, RecordBatchStream,
     SendableRecordBatchStream,
@@ -19,7 +20,8 @@ use datafusion::physical_plan::{
 use futures::Stream;
 
 use crate::bloom_filter::{
-    BloomFilterPhysicalExpr, MAX_BLOOM_FILL_RATIO, SplitBlockBloomFilter,
+    BloomFilterPhysicalExpr, MAX_BLOOM_FILL_RATIO, SplitBlockBloomFilter, array_min_max,
+    build_bounds_expr, cast_scalar_bounds, merge_scalar_bounds,
 };
 
 /// Specification for a single runtime Bloom filter collected by [`RuntimeFilterCollectExec`].
@@ -143,6 +145,8 @@ impl ExecutionPlan for RuntimeFilterCollectExec {
             .map(|spec| SpecCollector {
                 spec: spec.clone(),
                 bloom: SplitBlockBloomFilter::new(spec.num_blocks),
+                bounds: None,
+                bounds_valid: true,
                 inserted_rows: 0,
                 aborted: false,
             })
@@ -158,6 +162,8 @@ impl ExecutionPlan for RuntimeFilterCollectExec {
 struct SpecCollector {
     spec: RuntimeFilterSpec,
     bloom: SplitBlockBloomFilter,
+    bounds: Option<(ScalarValue, ScalarValue)>,
+    bounds_valid: bool,
     inserted_rows: usize,
     aborted: bool,
 }
@@ -172,6 +178,19 @@ impl SpecCollector {
         match self.bloom.insert_array(array.as_ref())? {
             Some(n) => {
                 self.inserted_rows = self.inserted_rows.saturating_add(n);
+                if self.bounds_valid && n > 0 {
+                    if let Some((min_v, max_v)) = array_min_max(array.as_ref()) {
+                        if !merge_scalar_bounds(&mut self.bounds, min_v, max_v) {
+                            self.bounds_valid = false;
+                            self.bounds = None;
+                        }
+                    } else {
+                        // Missing bounds for a non-null batch (e.g. oversized string): disable
+                        // bounds completely so we never emit a partial/unsound range.
+                        self.bounds_valid = false;
+                        self.bounds = None;
+                    }
+                }
             }
             None => {
                 self.aborted = true;
@@ -191,15 +210,35 @@ impl SpecCollector {
             self.spec.dynamic_filter.mark_complete();
             return;
         }
+        let bounds_expr = if self.bounds_valid {
+            self.bounds.and_then(|(lo, hi)| {
+                let target_type = self
+                    .spec
+                    .probe_key_expr
+                    .data_type(&self.spec.probe_schema)
+                    .ok()?;
+                let (lo, hi) = cast_scalar_bounds(lo, hi, &target_type)?;
+                Some(build_bounds_expr(&self.spec.probe_key_expr, lo, hi))
+            })
+        } else {
+            None
+        };
         if self.bloom.fill_ratio() > MAX_BLOOM_FILL_RATIO {
+            // A saturated Bloom filter implies very high key cardinality whose [min, max] range
+            // typically spans the entire table; short-circuit to `lit(true)` so Parquet skips
+            // `RowFilter` overhead on billions of rows (e.g. TPC-H Q21 `l2`).
             let _ = self.spec.dynamic_filter.update(lit(true));
             self.spec.dynamic_filter.mark_complete();
             return;
         }
-        let expr: Arc<dyn PhysicalExpr> = Arc::new(BloomFilterPhysicalExpr::new(
+        let bloom_expr: Arc<dyn PhysicalExpr> = Arc::new(BloomFilterPhysicalExpr::new(
             Arc::clone(&self.spec.probe_key_expr),
             Arc::new(self.bloom),
         ));
+        let expr: Arc<dyn PhysicalExpr> = match bounds_expr {
+            Some(bounds) => Arc::new(BinaryExpr::new(bounds, Operator::And, bloom_expr)),
+            None => bloom_expr,
+        };
         let _ = self.spec.dynamic_filter.update(expr);
         self.spec.dynamic_filter.mark_complete();
     }

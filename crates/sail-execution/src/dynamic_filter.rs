@@ -33,7 +33,7 @@ use crate::bloom_filter::{
     BLOOM_BYTES_PER_ROW_ESTIMATE, BloomFilterPhysicalExpr, LARGE_JOIN_BLOOM_BLOCKS,
     LARGE_PROBE_SCAN_BYTES, MAX_BLOOM_BUILD_ROWS, MAX_BLOOM_BUILD_SCAN_BYTES, MAX_BLOOM_FILL_RATIO,
     MEDIUM_JOIN_BLOOM_BLOCKS, MEDIUM_PROBE_SCAN_BYTES, SMALL_JOIN_BLOOM_BLOCKS,
-    SplitBlockBloomFilter,
+    SplitBlockBloomFilter, build_bounds_expr, cast_scalar_bounds, merge_scalar_bounds,
 };
 use crate::error::{ExecutionError, ExecutionResult};
 use crate::id::{JobId, TaskKey, WorkerId};
@@ -440,8 +440,73 @@ struct ProducerReport {
 struct MergedBloomState {
     probe_expr: Arc<dyn PhysicalExpr>,
     schema: SchemaRef,
-    filter: SplitBlockBloomFilter,
-    saturated: bool,
+    filter: Option<SplitBlockBloomFilter>,
+    bounds: Option<(ScalarValue, ScalarValue)>,
+    bounds_valid: bool,
+    bloom_saturated: bool,
+}
+
+type RuntimeFilterParts = (
+    Arc<dyn PhysicalExpr>,
+    Option<(ScalarValue, ScalarValue)>,
+    Option<Arc<SplitBlockBloomFilter>>,
+);
+
+/// Extracts `(key, min, max)` from the canonical range predicate `key >= min AND key <= max`.
+fn extract_bounds_expr(
+    expr: &Arc<dyn PhysicalExpr>,
+) -> Option<(Arc<dyn PhysicalExpr>, ScalarValue, ScalarValue)> {
+    let and = expr.downcast_ref::<BinaryExpr>()?;
+    if *and.op() != Operator::And {
+        return None;
+    }
+    let ge = and.left().downcast_ref::<BinaryExpr>()?;
+    let le = and.right().downcast_ref::<BinaryExpr>()?;
+    if *ge.op() != Operator::GtEq || *le.op() != Operator::LtEq {
+        return None;
+    }
+    if ge.left() != le.left() {
+        return None;
+    }
+    let lo = ge.right().downcast_ref::<Literal>()?.value().clone();
+    let hi = le.right().downcast_ref::<Literal>()?.value().clone();
+    if lo.is_null() || hi.is_null() {
+        return None;
+    }
+    Some((Arc::clone(ge.left()), lo, hi))
+}
+
+/// Decomposes a runtime filter expression produced by [`RuntimeFilterCollectExec`] into its
+/// `(probe_expr, bounds, bloom)` components:
+/// - `(key >= min AND key <= max) AND BloomFilter(key)`
+/// - `BloomFilter(key)`
+/// - `key >= min AND key <= max`
+fn decompose_runtime_filter_expr(expr: &Arc<dyn PhysicalExpr>) -> Option<RuntimeFilterParts> {
+    if let Some(bloom) = expr.downcast_ref::<BloomFilterPhysicalExpr>() {
+        return Some((
+            Arc::clone(bloom.expr()),
+            None,
+            Some(Arc::clone(bloom.filter())),
+        ));
+    }
+    if let Some(and) = expr.downcast_ref::<BinaryExpr>()
+        && *and.op() == Operator::And
+        && let Some(bloom) = and.right().downcast_ref::<BloomFilterPhysicalExpr>()
+    {
+        let (key, lo, hi) = extract_bounds_expr(and.left())?;
+        if &key == bloom.expr() {
+            return Some((
+                Arc::clone(bloom.expr()),
+                Some((lo, hi)),
+                Some(Arc::clone(bloom.filter())),
+            ));
+        }
+        return None;
+    }
+    if let Some((key, lo, hi)) = extract_bounds_expr(expr) {
+        return Some((key, Some((lo, hi)), None));
+    }
+    None
 }
 
 #[derive(Debug)]
@@ -1122,9 +1187,16 @@ pub fn plan_blocking_semi_join_filters(
             }) {
                 let safe_type = matches!(
                     hj.join_type(),
-                    JoinType::Inner | JoinType::Left | JoinType::LeftSemi | JoinType::RightSemi
+                    JoinType::Inner
+                        | JoinType::Left
+                        | JoinType::LeftSemi
+                        | JoinType::LeftAnti
+                        | JoinType::RightSemi
                 );
-                if safe_type && hj.null_equality() == NullEquality::NullEqualsNothing {
+                if safe_type
+                    && hj.null_equality() == NullEquality::NullEqualsNothing
+                    && !hj.null_aware
+                {
                     join_candidates.push((
                         Arc::clone(hj.left()),
                         Arc::clone(hj.right()),
@@ -1148,7 +1220,11 @@ pub fn plan_blocking_semi_join_filters(
             } else if let Some(smj) = node.downcast_ref::<SortMergeJoinExec>() {
                 let safe_type = matches!(
                     smj.join_type(),
-                    JoinType::Inner | JoinType::Left | JoinType::LeftSemi | JoinType::RightSemi
+                    JoinType::Inner
+                        | JoinType::Left
+                        | JoinType::LeftSemi
+                        | JoinType::LeftAnti
+                        | JoinType::RightSemi
                 );
                 if safe_type && smj.null_equality == NullEquality::NullEqualsNothing {
                     join_candidates.push((
@@ -1649,28 +1725,65 @@ impl DynamicFilterCoordinator {
         };
         let short_circuit_true = expr.as_ref().is_some_and(is_literal_true);
 
-        // Incremental bitwise-OR merge for `BloomFilterPhysicalExpr` reports so driver memory
-        // stays O(1 * filter_size) instead of O(num_partitions * filter_size).
+        // Incremental O(1)-memory merge for runtime filters (`BloomFilterPhysicalExpr` and/or
+        // canonical `key >= min AND key <= max` bounds) so driver memory stays O(1 * filter_size)
+        // instead of O(num_partitions * filter_size).
         if let (Some(e), Some(s)) = (&expr, &schema)
-            && let Some(bloom_expr) = e.downcast_ref::<BloomFilterPhysicalExpr>()
+            && let Some((probe_expr, part_bounds, part_bloom)) = decompose_runtime_filter_expr(e)
         {
             match &mut state.merged_bloom {
                 Some(merged) => {
-                    if !merged.saturated
-                        && (merged.filter.merge(bloom_expr.filter()).is_err()
-                            || merged.filter.fill_ratio() > MAX_BLOOM_FILL_RATIO)
-                    {
-                        merged.saturated = true;
+                    if merged.probe_expr != probe_expr {
+                        merged.bloom_saturated = true;
+                        merged.filter = None;
+                        merged.bounds_valid = false;
+                        merged.bounds = None;
+                    } else {
+                        if !merged.bloom_saturated {
+                            match (merged.filter.as_mut(), part_bloom) {
+                                (Some(dst), Some(src)) => {
+                                    if dst.merge(src.as_ref()).is_err()
+                                        || dst.fill_ratio() > MAX_BLOOM_FILL_RATIO
+                                    {
+                                        merged.bloom_saturated = true;
+                                        merged.filter = None;
+                                    }
+                                }
+                                _ => {
+                                    merged.bloom_saturated = true;
+                                    merged.filter = None;
+                                }
+                            }
+                        }
+                        if merged.bounds_valid {
+                            if let Some((lo, hi)) = part_bounds {
+                                if !merge_scalar_bounds(&mut merged.bounds, lo, hi) {
+                                    merged.bounds_valid = false;
+                                    merged.bounds = None;
+                                }
+                            } else {
+                                merged.bounds_valid = false;
+                                merged.bounds = None;
+                            }
+                        }
                     }
                 }
                 None => {
-                    let filter = (**bloom_expr.filter()).clone();
-                    let saturated = filter.fill_ratio() > MAX_BLOOM_FILL_RATIO;
+                    let mut filter = part_bloom.map(|b| (*b).clone());
+                    let bloom_saturated = filter
+                        .as_ref()
+                        .is_none_or(|f| f.fill_ratio() > MAX_BLOOM_FILL_RATIO);
+                    if bloom_saturated {
+                        filter = None;
+                    }
+                    let bounds_valid = part_bounds.is_some();
                     state.merged_bloom = Some(MergedBloomState {
-                        probe_expr: Arc::clone(bloom_expr.expr()),
+                        probe_expr,
                         schema: Arc::clone(s),
                         filter,
-                        saturated,
+                        bounds: part_bounds,
+                        bounds_valid,
+                        bloom_saturated,
                     });
                 }
             }
@@ -1679,12 +1792,21 @@ impl DynamicFilterCoordinator {
         } else if let Some(merged) = &mut state.merged_bloom
             && expr.as_ref().is_some_and(|e| !is_literal_false(e))
         {
-            // Defensively fall back to no-op if a partition reported a non-false, non-Bloom
-            // predicate alongside Bloom reports so we never silently over-filter.
-            merged.saturated = true;
+            // Defensively fall back to no-op if a partition reported a non-false, non-runtime
+            // predicate alongside runtime-filter reports so we never silently over-filter.
+            merged.bloom_saturated = true;
+            merged.filter = None;
+            merged.bounds_valid = false;
+            merged.bounds = None;
         }
 
-        let bloom_saturated = state.merged_bloom.as_ref().is_some_and(|m| m.saturated);
+        // Short-circuit immediately when Bloom saturates: high-cardinality saturated builds
+        // almost always span the full key domain, so emitting bounds-only would force Arrow
+        // `RowFilter` evaluation over billions of rows with ~0% pruning (e.g. TPC-H Q21 `l2`).
+        let bloom_saturated = state
+            .merged_bloom
+            .as_ref()
+            .is_some_and(|m| m.bloom_saturated);
         state.producer_reports.insert(
             partition,
             ProducerReport {
@@ -1712,16 +1834,53 @@ impl DynamicFilterCoordinator {
             state.merged_bloom = None;
             DynamicFilterUpdatePayload::noop_complete()
         } else if let Some(merged) = state.merged_bloom.take() {
-            if merged.saturated || merged.filter.fill_ratio() > MAX_BLOOM_FILL_RATIO {
-                DynamicFilterUpdatePayload::noop_complete()
-            } else if merged.filter.is_empty() {
-                encode_dynamic_filter_update(codec, &lit(false), &merged.schema, true)?
+            let bounds_expr = if merged.bounds_valid {
+                merged.bounds.and_then(|(lo, hi)| {
+                    let target_type = merged.probe_expr.data_type(&merged.schema).ok()?;
+                    let (lo, hi) = cast_scalar_bounds(lo, hi, &target_type)?;
+                    Some(build_bounds_expr(&merged.probe_expr, lo, hi))
+                })
             } else {
-                let bloom_expr: Arc<dyn PhysicalExpr> = Arc::new(BloomFilterPhysicalExpr::new(
-                    merged.probe_expr,
-                    Arc::new(merged.filter),
-                ));
-                encode_dynamic_filter_update(codec, &bloom_expr, &merged.schema, true)?
+                None
+            };
+            let bloom_saturated = merged.bloom_saturated
+                || merged
+                    .filter
+                    .as_ref()
+                    .is_some_and(|f| f.fill_ratio() > MAX_BLOOM_FILL_RATIO);
+            let bloom_expr: Option<Arc<dyn PhysicalExpr>> = if !bloom_saturated {
+                merged.filter.and_then(|f| {
+                    if f.is_empty() {
+                        None
+                    } else {
+                        Some(Arc::new(BloomFilterPhysicalExpr::new(
+                            Arc::clone(&merged.probe_expr),
+                            Arc::new(f),
+                        )) as Arc<dyn PhysicalExpr>)
+                    }
+                })
+            } else {
+                None
+            };
+            match (bounds_expr, bloom_expr) {
+                (Some(bounds), Some(bloom)) => {
+                    let combined: Arc<dyn PhysicalExpr> =
+                        Arc::new(BinaryExpr::new(bounds, Operator::And, bloom));
+                    encode_dynamic_filter_update(codec, &combined, &merged.schema, true)?
+                }
+                (Some(bounds), None) => {
+                    encode_dynamic_filter_update(codec, &bounds, &merged.schema, true)?
+                }
+                (None, Some(bloom)) => {
+                    encode_dynamic_filter_update(codec, &bloom, &merged.schema, true)?
+                }
+                (None, None) => {
+                    if bloom_saturated {
+                        DynamicFilterUpdatePayload::noop_complete()
+                    } else {
+                        encode_dynamic_filter_update(codec, &lit(false), &merged.schema, true)?
+                    }
+                }
             }
         } else {
             let schema = state
@@ -2793,7 +2952,7 @@ mod tests {
             (JoinType::Right, NullEquality::NullEqualsNothing),
             (JoinType::Full, NullEquality::NullEqualsNothing),
             (JoinType::RightAnti, NullEquality::NullEqualsNothing),
-            (JoinType::LeftAnti, NullEquality::NullEqualsNothing),
+            (JoinType::LeftAnti, NullEquality::NullEqualsNull),
             (JoinType::Inner, NullEquality::NullEqualsNull),
         ] {
             let plan = make_blocking_join_plan(jt, ne, false)?;
@@ -3024,10 +3183,13 @@ mod tests {
         assert!(producer.filter.is_complete());
 
         let current = producer.filter.current()?;
-        assert!(
-            current.downcast_ref::<BloomFilterPhysicalExpr>().is_some(),
-            "expected BloomFilterPhysicalExpr, got {current}"
+        let (_, bounds, bloom) = decompose_runtime_filter_expr(&current)
+            .expect("expected (bounds AND BloomFilterPhysicalExpr)");
+        assert_eq!(
+            bounds,
+            Some((ScalarValue::Int64(Some(7)), ScalarValue::Int64(Some(100))))
         );
+        assert!(bloom.is_some());
         let probe = RecordBatch::try_new(
             Arc::clone(&schema),
             vec![Arc::new(Int64Array::from(vec![7, 8, 42, 99, 100]))],
@@ -4390,10 +4552,9 @@ mod tests {
 
         assert!(consumer_df.is_complete());
         let current = consumer_df.current()?;
-        assert!(
-            current.downcast_ref::<BloomFilterPhysicalExpr>().is_some(),
-            "expected decoded ParquetSource consumer to hold BloomFilterPhysicalExpr, got {current}"
-        );
+        let (_, _, bloom) = decompose_runtime_filter_expr(&current)
+            .expect("expected decoded ParquetSource consumer to hold BloomFilterPhysicalExpr");
+        assert!(bloom.is_some());
         Ok(())
     }
 
@@ -4446,6 +4607,471 @@ mod tests {
         ) as Arc<dyn ExecutionPlan>;
         assert!(trace_column_to_data_source(&limited_scan, 0).is_some());
         assert!(try_push_filter_into_parquet_source(limited_scan, 0, &DataType::Int64).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn plan_blocking_semi_join_filters_supports_non_null_aware_left_anti_only()
+    -> ExecutionResult<()> {
+        use crate::job_graph::JobGraph;
+        use datafusion::datasource::memory::MemorySourceConfig;
+        use datafusion::physical_plan::Partitioning;
+        use datafusion::physical_plan::joins::PartitionMode;
+        use datafusion::physical_plan::repartition::RepartitionExec;
+
+        let build_schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, true)]));
+        let probe_schema = Arc::new(Schema::new(vec![Field::new("b", DataType::Int64, true)]));
+
+        let make_plan =
+            |mode: PartitionMode, null_aware: bool| -> ExecutionResult<Arc<dyn ExecutionPlan>> {
+                let left_src =
+                    MemorySourceConfig::try_new_exec(&[vec![]], Arc::clone(&build_schema), None)?;
+                let right_src =
+                    MemorySourceConfig::try_new_exec(&[vec![]], Arc::clone(&probe_schema), None)?;
+                let (left, right): (Arc<dyn ExecutionPlan>, Arc<dyn ExecutionPlan>) = match mode {
+                    PartitionMode::CollectLeft => (
+                        Arc::new(CoalescePartitionsExec::new(left_src)),
+                        Arc::new(RepartitionExec::try_new(
+                            right_src,
+                            Partitioning::RoundRobinBatch(4),
+                        )?),
+                    ),
+                    PartitionMode::Partitioned => (
+                        Arc::new(RepartitionExec::try_new(
+                            left_src,
+                            Partitioning::Hash(vec![Arc::new(Column::new("a", 0))], 4),
+                        )?),
+                        Arc::new(RepartitionExec::try_new(
+                            right_src,
+                            Partitioning::Hash(vec![Arc::new(Column::new("b", 0))], 4),
+                        )?),
+                    ),
+                    PartitionMode::Auto => unreachable!(),
+                };
+                let join = Arc::new(HashJoinExec::try_new(
+                    left,
+                    right,
+                    vec![(
+                        Arc::new(Column::new("a", 0)) as Arc<dyn PhysicalExpr>,
+                        Arc::new(Column::new("b", 0)) as Arc<dyn PhysicalExpr>,
+                    )],
+                    None,
+                    &JoinType::LeftAnti,
+                    None,
+                    mode,
+                    NullEquality::NullEqualsNothing,
+                    null_aware,
+                )?);
+                Ok(join)
+            };
+
+        // 1. Non-null-aware LeftAnti (Partitioned & CollectLeft) -> must plan Bloom filter L -> R.
+        for mode in [PartitionMode::Partitioned, PartitionMode::CollectLeft] {
+            let mut graph =
+                JobGraph::try_new(make_plan(mode, false)?, blocking_storage_graph_options())?;
+            let edges = plan_blocking_semi_join_filters(&mut graph, 0);
+            assert_eq!(
+                edges.len(),
+                1,
+                "non-null-aware LeftAnti ({mode:?}) should plan a cross-blocking Bloom filter"
+            );
+        }
+
+        // 2. Null-aware LeftAnti (same CollectLeft shape, differing only in `null_aware = true`)
+        //    -> must NOT drop NULLs from R.
+        let mut graph_na = JobGraph::try_new(
+            make_plan(PartitionMode::CollectLeft, true)?,
+            blocking_storage_graph_options(),
+        )?;
+        let edges_na = plan_blocking_semi_join_filters(&mut graph_na, 0);
+        assert!(
+            edges_na.is_empty(),
+            "null-aware LeftAnti must skip cross-blocking Bloom filter"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn coordinator_merges_bounds_and_bloom_and_falls_back_to_bounds_on_saturation()
+    -> ExecutionResult<()> {
+        use datafusion::arrow::array::Int64Array;
+
+        let ctx = TaskContext::default();
+        let codec = RemoteExecutionCodec;
+        let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
+        let key: Arc<dyn PhysicalExpr> = Arc::new(Column::new("k", 0));
+
+        // 1. Two partitions reporting (bounds AND bloom) -> merged global [10, 500] AND merged bloom.
+        let mut b0 = SplitBlockBloomFilter::new(64);
+        b0.insert_array(&Int64Array::from(vec![10, 20]))?;
+        let expr0: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            build_bounds_expr(
+                &key,
+                ScalarValue::Int64(Some(10)),
+                ScalarValue::Int64(Some(20)),
+            ),
+            Operator::And,
+            Arc::new(BloomFilterPhysicalExpr::new(Arc::clone(&key), Arc::new(b0))),
+        ));
+        let mut b1 = SplitBlockBloomFilter::new(64);
+        b1.insert_array(&Int64Array::from(vec![400, 500]))?;
+        let expr1: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            build_bounds_expr(
+                &key,
+                ScalarValue::Int64(Some(400)),
+                ScalarValue::Int64(Some(500)),
+            ),
+            Operator::And,
+            Arc::new(BloomFilterPhysicalExpr::new(Arc::clone(&key), Arc::new(b1))),
+        ));
+
+        let mut coord = DynamicFilterCoordinator::new(0);
+        coord.register_filter(JobId::from(1), 42, Some(0), 2, HashSet::from([1]));
+        coord.register_consumer_target(
+            JobId::from(1),
+            1,
+            DynamicFilterTarget::Worker(WorkerId::from(1)),
+        );
+
+        let p0 = encode_dynamic_filter_update(&codec, &expr0, &schema, true)?;
+        let p1 = encode_dynamic_filter_update(&codec, &expr1, &schema, true)?;
+        assert!(
+            coord
+                .report_update(JobId::from(1), 0, 0, 0, 42, p0, &ctx, &codec)?
+                .is_empty()
+        );
+        let sent = coord.report_update(JobId::from(1), 0, 1, 0, 42, p1, &ctx, &codec)?;
+        assert_eq!(sent.len(), 1);
+        let (merged_expr, _) = decode_dynamic_filter_update(&ctx, &codec, &sent[0].1)?.unwrap();
+        let (_, bounds, bloom) = decompose_runtime_filter_expr(&merged_expr).unwrap();
+        assert_eq!(
+            bounds,
+            Some((ScalarValue::Int64(Some(10)), ScalarValue::Int64(Some(500))))
+        );
+        assert!(bloom.is_some());
+
+        // 2. When Bloom saturates (partition 0 sends bounds-only without Bloom),
+        //    coordinator short-circuits immediately to `noop_complete()` so Parquet avoids
+        //    non-selective `RowFilter` overhead on saturated high-cardinality builds (e.g. Q21).
+        let bounds_only_0 = build_bounds_expr(
+            &key,
+            ScalarValue::Int64(Some(10)),
+            ScalarValue::Int64(Some(20)),
+        );
+        let mut coord2 = DynamicFilterCoordinator::new(0);
+        coord2.register_filter(JobId::from(2), 43, Some(0), 2, HashSet::from([1]));
+        coord2.register_consumer_target(
+            JobId::from(2),
+            1,
+            DynamicFilterTarget::Worker(WorkerId::from(1)),
+        );
+
+        let q0 = encode_dynamic_filter_update(&codec, &bounds_only_0, &schema, true)?;
+        let sent2 = coord2.report_update(JobId::from(2), 0, 0, 0, 43, q0, &ctx, &codec)?;
+        assert_eq!(sent2.len(), 1);
+        assert_eq!(sent2[0].1, DynamicFilterUpdatePayload::noop_complete());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn parquet_row_group_pruning_with_dynamic_min_max_and_bloom() -> ExecutionResult<()> {
+        use datafusion::arrow::array::Int64Array;
+        use datafusion::arrow::record_batch::RecordBatch;
+        use datafusion::datasource::listing::PartitionedFile;
+        use datafusion::datasource::object_store::ObjectStoreUrl;
+        use datafusion::datasource::physical_plan::FileScanConfigBuilder;
+        use datafusion::parquet::arrow::ArrowWriter;
+        use futures::TryStreamExt;
+
+        let file_path = std::env::temp_dir().join(format!(
+            "sail_rg_prune_{}_{}.parquet",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Int64, false),
+            Field::new("v", DataType::Int64, false),
+        ]));
+        // Write two disjoint RowGroups: RG0 has k in [1..=10], RG1 has k in [1001..=1010].
+        let file = std::fs::File::create(&file_path).unwrap();
+        let mut writer = ArrowWriter::try_new(file, Arc::clone(&schema), None).unwrap();
+        let rg0 = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from((1..=10).collect::<Vec<i64>>())),
+                Arc::new(Int64Array::from((101..=110).collect::<Vec<i64>>())),
+            ],
+        )
+        .unwrap();
+        let rg1 = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from((1001..=1010).collect::<Vec<i64>>())),
+                Arc::new(Int64Array::from((2001..=2010).collect::<Vec<i64>>())),
+            ],
+        )
+        .unwrap();
+        writer.write(&rg0).unwrap();
+        writer.flush().unwrap();
+        writer.write(&rg1).unwrap();
+        writer.close().unwrap();
+
+        let file_size = std::fs::metadata(&file_path).unwrap().len();
+        let parquet = Arc::new(ParquetSource::new(Arc::clone(&schema)).with_pushdown_filters(true));
+        let scan_cfg = FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), parquet)
+            .with_file(PartitionedFile::new(
+                file_path.to_string_lossy().into_owned(),
+                file_size,
+            ))
+            .build();
+        let ds = DataSourceExec::from_data_source(scan_cfg) as Arc<dyn ExecutionPlan>;
+        let pushed = try_push_filter_into_parquet_source(ds, 0, &DataType::Int64)
+            .expect("ParquetSource pushdown should succeed");
+
+        // Update dynamic filter with bounds [1003, 1007] AND Bloom({1003, 1007}).
+        let mut bloom = SplitBlockBloomFilter::new(64);
+        bloom.insert_array(&Int64Array::from(vec![1003, 1007]))?;
+        let bounds = build_bounds_expr(
+            &pushed.probe_key_expr,
+            ScalarValue::Int64(Some(1003)),
+            ScalarValue::Int64(Some(1007)),
+        );
+        let combined: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            bounds,
+            Operator::And,
+            Arc::new(BloomFilterPhysicalExpr::new(
+                Arc::clone(&pushed.probe_key_expr),
+                Arc::new(bloom),
+            )),
+        ));
+        pushed.dynamic_filter.update(combined)?;
+        pushed.dynamic_filter.mark_complete();
+
+        let ctx = Arc::new(TaskContext::default());
+        let batches: Vec<RecordBatch> = pushed.plan.execute(0, ctx)?.try_collect().await?;
+        let mut keys: Vec<i64> = Vec::new();
+        for b in &batches {
+            let col = b.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+            keys.extend(col.values().iter().copied());
+        }
+        assert_eq!(keys, vec![1003, 1007]);
+
+        // Verify RG0 was actually pruned at Parquet RowGroup metadata level!
+        use datafusion::physical_plan::metrics::MetricValue;
+        let metrics = pushed.plan.metrics().expect("metrics present");
+        let pruned_rgs: usize = metrics
+            .iter()
+            .filter_map(|m| match m.value() {
+                MetricValue::PruningMetrics {
+                    name,
+                    pruning_metrics,
+                } if name == "row_groups_pruned_statistics" => Some(pruning_metrics.pruned()),
+                _ => None,
+            })
+            .sum();
+        assert!(
+            pruned_rgs >= 1,
+            "expected at least 1 RowGroup pruned by dynamic Min/Max statistics, got {pruned_rgs}"
+        );
+        let _ = std::fs::remove_file(&file_path);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn runtime_filter_collect_casts_utf8_to_utf8view_and_disables_oversized_string_bounds()
+    -> ExecutionResult<()> {
+        use datafusion::arrow::array::{BooleanArray, StringArray, StringViewArray};
+        use datafusion::arrow::record_batch::RecordBatch;
+        use datafusion::datasource::memory::MemorySourceConfig;
+        use futures::TryStreamExt;
+
+        let ctx = Arc::new(TaskContext::default());
+        let build_schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Utf8, false)]));
+        let probe_schema = Arc::new(Schema::new(vec![Field::new(
+            "k",
+            DataType::Utf8View,
+            false,
+        )]));
+        let probe_key: Arc<dyn PhysicalExpr> = Arc::new(Column::new("k", 0));
+
+        // 1. Build Utf8 -> Probe Utf8View: bounds must cast to Utf8View and evaluate cleanly.
+        let batch = RecordBatch::try_new(
+            Arc::clone(&build_schema),
+            vec![Arc::new(StringArray::from(vec!["beta", "delta"]))],
+        )
+        .unwrap();
+        let src =
+            MemorySourceConfig::try_new_exec(&[vec![batch]], Arc::clone(&build_schema), None)?;
+        let df = Arc::new(DynamicFilterPhysicalExpr::new(
+            vec![Arc::clone(&probe_key)],
+            lit(true),
+        ));
+        let collect = Arc::new(RuntimeFilterCollectExec::new(
+            src,
+            vec![RuntimeFilterSpec {
+                filter_id: 1,
+                dynamic_filter: Arc::clone(&df),
+                build_key_expr: Arc::new(Column::new("k", 0)),
+                probe_key_expr: Arc::clone(&probe_key),
+                probe_schema: Arc::clone(&probe_schema),
+                num_blocks: 64,
+            }],
+        ));
+        let _: Vec<RecordBatch> = collect.execute(0, Arc::clone(&ctx))?.try_collect().await?;
+        let current = df.current()?;
+        let (_, bounds, bloom) = decompose_runtime_filter_expr(&current).unwrap();
+        assert_eq!(
+            bounds,
+            Some((
+                ScalarValue::Utf8View(Some("beta".to_string())),
+                ScalarValue::Utf8View(Some("delta".to_string())),
+            ))
+        );
+        assert!(bloom.is_some());
+        let probe_batch = RecordBatch::try_new(
+            Arc::clone(&probe_schema),
+            vec![Arc::new(StringViewArray::from(vec![
+                "alpha", "beta", "gamma", "delta", "epsilon",
+            ]))],
+        )
+        .unwrap();
+        let mask = current.evaluate(&probe_batch)?.into_array(5)?;
+        let mask = mask.as_any().downcast_ref::<BooleanArray>().unwrap();
+        assert!(!mask.value(0));
+        assert!(mask.value(1));
+        assert!(!mask.value(2));
+        assert!(mask.value(3));
+        assert!(!mask.value(4));
+
+        // 2. Oversized string (>1024B) in a second batch disables bounds completely while keeping Bloom.
+        let b1 = RecordBatch::try_new(
+            Arc::clone(&build_schema),
+            vec![Arc::new(StringArray::from(vec!["short"]))],
+        )
+        .unwrap();
+        let big = "z".repeat(2048);
+        let b2 = RecordBatch::try_new(
+            Arc::clone(&build_schema),
+            vec![Arc::new(StringArray::from(vec![big.as_str()]))],
+        )
+        .unwrap();
+        let src2 =
+            MemorySourceConfig::try_new_exec(&[vec![b1, b2]], Arc::clone(&build_schema), None)?;
+        let df2 = Arc::new(DynamicFilterPhysicalExpr::new(
+            vec![Arc::clone(&probe_key)],
+            lit(true),
+        ));
+        let collect2 = Arc::new(RuntimeFilterCollectExec::new(
+            src2,
+            vec![RuntimeFilterSpec {
+                filter_id: 2,
+                dynamic_filter: Arc::clone(&df2),
+                build_key_expr: Arc::new(Column::new("k", 0)),
+                probe_key_expr: Arc::clone(&probe_key),
+                probe_schema: Arc::clone(&probe_schema),
+                num_blocks: 64,
+            }],
+        ));
+        let _: Vec<RecordBatch> = collect2.execute(0, Arc::clone(&ctx))?.try_collect().await?;
+        let current2 = df2.current()?;
+        let (_, bounds2, bloom2) = decompose_runtime_filter_expr(&current2).unwrap();
+        assert!(bounds2.is_none(), "oversized string must disable bounds");
+        assert!(bloom2.is_some(), "Bloom filter must still be emitted");
+        Ok(())
+    }
+
+    #[test]
+    fn coordinator_invalidates_mismatched_bound_types_and_preserves_bounds_across_empty_partition()
+    -> ExecutionResult<()> {
+        let ctx = TaskContext::default();
+        let codec = RemoteExecutionCodec;
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "k",
+            DataType::Utf8View,
+            false,
+        )]));
+        let key: Arc<dyn PhysicalExpr> = Arc::new(Column::new("k", 0));
+
+        // 1. Mismatched bound types (Utf8 vs Utf8View) -> bounds invalidated -> Bloom-only emitted.
+        let mut coord = DynamicFilterCoordinator::new(0);
+        coord.register_filter(JobId::from(10), 1, Some(0), 2, HashSet::from([1]));
+        coord.register_consumer_target(
+            JobId::from(10),
+            1,
+            DynamicFilterTarget::Worker(WorkerId::from(1)),
+        );
+        let mut bf0 = SplitBlockBloomFilter::new(64);
+        bf0.insert_array(&datafusion::arrow::array::StringArray::from(vec!["a"]))?;
+        let mut bf1 = SplitBlockBloomFilter::new(64);
+        bf1.insert_array(&datafusion::arrow::array::StringViewArray::from(vec!["z"]))?;
+        let e0: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            build_bounds_expr(
+                &key,
+                ScalarValue::Utf8(Some("a".to_string())),
+                ScalarValue::Utf8(Some("c".to_string())),
+            ),
+            Operator::And,
+            Arc::new(BloomFilterPhysicalExpr::new(
+                Arc::clone(&key),
+                Arc::new(bf0),
+            )),
+        ));
+        let e1: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            build_bounds_expr(
+                &key,
+                ScalarValue::Utf8View(Some("x".to_string())),
+                ScalarValue::Utf8View(Some("z".to_string())),
+            ),
+            Operator::And,
+            Arc::new(BloomFilterPhysicalExpr::new(
+                Arc::clone(&key),
+                Arc::new(bf1),
+            )),
+        ));
+        let p0 = encode_dynamic_filter_update(&codec, &e0, &schema, true)?;
+        let p1 = encode_dynamic_filter_update(&codec, &e1, &schema, true)?;
+        assert!(
+            coord
+                .report_update(JobId::from(10), 0, 0, 0, 1, p0, &ctx, &codec)?
+                .is_empty()
+        );
+        let sent = coord.report_update(JobId::from(10), 0, 1, 0, 1, p1, &ctx, &codec)?;
+        assert_eq!(sent.len(), 1);
+        let (decoded0, _) = decode_dynamic_filter_update(&ctx, &codec, &sent[0].1)?.unwrap();
+        let (_, bounds0, bloom0) = decompose_runtime_filter_expr(&decoded0).unwrap();
+        assert!(bounds0.is_none(), "mismatched bound types must drop bounds");
+        assert!(bloom0.is_some(), "Bloom filter must still be emitted");
+
+        // 2. Empty partition (`lit(false)`) alongside a bounded+Bloom partition preserves both.
+        let mut coord2 = DynamicFilterCoordinator::new(0);
+        coord2.register_filter(JobId::from(11), 2, Some(0), 2, HashSet::from([1]));
+        coord2.register_consumer_target(
+            JobId::from(11),
+            1,
+            DynamicFilterTarget::Worker(WorkerId::from(1)),
+        );
+        let q0 = encode_dynamic_filter_update(&codec, &e1, &schema, true)?;
+        let q1 = encode_dynamic_filter_update(&codec, &lit(false), &schema, true)?;
+        assert!(
+            coord2
+                .report_update(JobId::from(11), 0, 0, 0, 2, q0, &ctx, &codec)?
+                .is_empty()
+        );
+        let sent2 = coord2.report_update(JobId::from(11), 0, 1, 0, 2, q1, &ctx, &codec)?;
+        assert_eq!(sent2.len(), 1);
+        let (decoded, _) = decode_dynamic_filter_update(&ctx, &codec, &sent2[0].1)?.unwrap();
+        let (_, bounds, bloom) = decompose_runtime_filter_expr(&decoded).unwrap();
+        assert_eq!(
+            bounds,
+            Some((
+                ScalarValue::Utf8View(Some("x".to_string())),
+                ScalarValue::Utf8View(Some("z".to_string())),
+            ))
+        );
+        assert!(bloom.is_some());
         Ok(())
     }
 }

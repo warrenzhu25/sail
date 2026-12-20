@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use datafusion::optimizer::decorrelate_predicate_subquery::DecorrelatePredicateSubquery;
 use datafusion::optimizer::optimize_projections::OptimizeProjections;
+use datafusion::optimizer::push_down_filter::PushDownFilter;
 use datafusion::optimizer::push_down_limit::PushDownLimit as DataFusionPushDownLimit;
 use datafusion::optimizer::scalar_subquery_to_join::ScalarSubqueryToJoin;
 use datafusion::optimizer::{Analyzer, AnalyzerRule, Optimizer, OptimizerRule};
@@ -105,6 +106,13 @@ pub fn default_optimizer_rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
             custom.push(Arc::new(correlated_limit::DecorrelateLimit));
             custom.push(Arc::new(RestorePredicateSubqueryCastKeys));
             custom.push(rule);
+            continue;
+        }
+        if rule.name() == PushDownFilter::new().name() {
+            custom.push(rule);
+            // Run after `PushDownFilter` so sibling table filters (e.g. `nation('ARGENTINA')`
+            // and `orders('F')` in TPC-H Q21) are already attached to their scan subtrees before
+            // `PushLeftSemiLeftAntiThroughJoin` evaluates its filtered-sibling selectivity guard.
             custom.push(Arc::new(PushLeftSemiLeftAntiThroughJoin));
             continue;
         }
@@ -177,6 +185,22 @@ mod tests {
             position("decorrelate_limit") < position(DecorrelatePredicateSubquery::new().name())
         );
         assert!(position("decorrelate_limit") < position(ScalarSubqueryToJoin::new().name()));
+    }
+
+    #[test]
+    fn default_optimizer_rules_push_semi_anti_after_push_down_filter() {
+        let names = default_optimizer_rules()
+            .iter()
+            .map(|rule| rule.name().to_string())
+            .collect::<Vec<_>>();
+        let position = |name: &str| names.iter().position(|n| n == name);
+        let push_down_filter_pos = position(PushDownFilter::new().name())
+            .expect("PushDownFilter must be present in default_optimizer_rules");
+        assert_eq!(
+            position(PushLeftSemiLeftAntiThroughJoin.name()),
+            Some(push_down_filter_pos + 1),
+            "{names:?}"
+        );
     }
 
     #[test]

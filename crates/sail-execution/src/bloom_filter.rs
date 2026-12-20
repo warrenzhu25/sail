@@ -8,10 +8,15 @@ use datafusion::arrow::array::{
     Array, BooleanArray, BooleanBufferBuilder, Date32Array, Date64Array, Int32Array, Int64Array,
     LargeStringArray, StringArray, StringViewArray, UInt32Array, UInt64Array,
 };
+use datafusion::arrow::compute::{
+    max, max_string, max_string_view, min, min_string, min_string_view,
+};
 use datafusion::arrow::datatypes::{DataType, Schema};
 use datafusion::arrow::record_batch::RecordBatch;
-use datafusion::common::{DataFusionError, Result, internal_err};
+use datafusion::common::{DataFusionError, Result, ScalarValue, internal_err};
+use datafusion::logical_expr::Operator;
 use datafusion::physical_expr::PhysicalExpr;
+use datafusion::physical_expr::expressions::{BinaryExpr, Literal};
 use datafusion::physical_plan::ColumnarValue;
 
 /// Parquet/Impala Split-Block Bloom Filter odd salt constants (Putze et al. 2009).
@@ -102,7 +107,8 @@ impl SplitBlockBloomFilter {
         match estimated_rows {
             Some(rows) => {
                 // 10 bits/key / 256 bits/block
-                let blocks = ((rows as u128).saturating_mul(10) / 256).max(MIN_BLOOM_BLOCKS as u128);
+                let blocks =
+                    ((rows as u128).saturating_mul(10) / 256).max(MIN_BLOOM_BLOCKS as u128);
                 let blocks = (blocks as usize).min(MAX_BLOOM_BLOCKS);
                 blocks.next_power_of_two().min(MAX_BLOOM_BLOCKS)
             }
@@ -201,12 +207,9 @@ impl SplitBlockBloomFilter {
                 compressed.len()
             );
         }
-        let declared_len = u32::from_le_bytes([
-            compressed[0],
-            compressed[1],
-            compressed[2],
-            compressed[3],
-        ]) as usize;
+        let declared_len =
+            u32::from_le_bytes([compressed[0], compressed[1], compressed[2], compressed[3]])
+                as usize;
         if declared_len != expected_bytes {
             return internal_err!(
                 "SplitBlockBloomFilter declared uncompressed length mismatch: expected {expected_bytes}, got {declared_len}"
@@ -404,7 +407,9 @@ impl SplitBlockBloomFilter {
                     }
                 } else {
                     for v in arr.iter() {
-                        builder.append(v.is_some_and(|x| self.contains_hash(hash_u64(x as i64 as u64))));
+                        builder.append(
+                            v.is_some_and(|x| self.contains_hash(hash_u64(x as i64 as u64))),
+                        );
                     }
                 }
             }
@@ -464,7 +469,9 @@ impl SplitBlockBloomFilter {
                     }
                 } else {
                     for v in arr.iter() {
-                        builder.append(v.is_some_and(|x| self.contains_hash(hash_u64(x as i64 as u64))));
+                        builder.append(
+                            v.is_some_and(|x| self.contains_hash(hash_u64(x as i64 as u64))),
+                        );
                     }
                 }
             }
@@ -612,6 +619,162 @@ impl PhysicalExpr for BloomFilterPhysicalExpr {
     }
 }
 
+/// Maximum UTF-8 byte length for string Min/Max runtime filter bounds to avoid bloating RPCs.
+const MAX_STRING_BOUND_BYTES: usize = 1024;
+
+/// Computes the non-null `(min, max)` scalar bounds of `array` for types supported by
+/// [`SplitBlockBloomFilter`], enabling Parquet RowGroup and PageIndex pruning alongside
+/// row-level Bloom filtering. Returns `None` if `array` has no non-null values or the type
+/// is unsupported (or string bounds exceed [`MAX_STRING_BOUND_BYTES`]).
+pub fn array_min_max(array: &dyn Array) -> Option<(ScalarValue, ScalarValue)> {
+    if array.null_count() == array.len() {
+        return None;
+    }
+    match array.data_type() {
+        DataType::Int32 => {
+            let arr = array.as_any().downcast_ref::<Int32Array>()?;
+            Some((ScalarValue::Int32(min(arr)), ScalarValue::Int32(max(arr))))
+        }
+        DataType::Int64 => {
+            let arr = array.as_any().downcast_ref::<Int64Array>()?;
+            Some((ScalarValue::Int64(min(arr)), ScalarValue::Int64(max(arr))))
+        }
+        DataType::UInt32 => {
+            let arr = array.as_any().downcast_ref::<UInt32Array>()?;
+            Some((ScalarValue::UInt32(min(arr)), ScalarValue::UInt32(max(arr))))
+        }
+        DataType::UInt64 => {
+            let arr = array.as_any().downcast_ref::<UInt64Array>()?;
+            Some((ScalarValue::UInt64(min(arr)), ScalarValue::UInt64(max(arr))))
+        }
+        DataType::Date32 => {
+            let arr = array.as_any().downcast_ref::<Date32Array>()?;
+            Some((ScalarValue::Date32(min(arr)), ScalarValue::Date32(max(arr))))
+        }
+        DataType::Date64 => {
+            let arr = array.as_any().downcast_ref::<Date64Array>()?;
+            Some((ScalarValue::Date64(min(arr)), ScalarValue::Date64(max(arr))))
+        }
+        DataType::Utf8 => {
+            let arr = array.as_any().downcast_ref::<StringArray>()?;
+            let lo = min_string(arr)?;
+            let hi = max_string(arr)?;
+            if lo.len() > MAX_STRING_BOUND_BYTES || hi.len() > MAX_STRING_BOUND_BYTES {
+                return None;
+            }
+            Some((
+                ScalarValue::Utf8(Some(lo.to_string())),
+                ScalarValue::Utf8(Some(hi.to_string())),
+            ))
+        }
+        DataType::LargeUtf8 => {
+            let arr = array.as_any().downcast_ref::<LargeStringArray>()?;
+            let lo = min_string(arr)?;
+            let hi = max_string(arr)?;
+            if lo.len() > MAX_STRING_BOUND_BYTES || hi.len() > MAX_STRING_BOUND_BYTES {
+                return None;
+            }
+            Some((
+                ScalarValue::LargeUtf8(Some(lo.to_string())),
+                ScalarValue::LargeUtf8(Some(hi.to_string())),
+            ))
+        }
+        DataType::Utf8View => {
+            let arr = array.as_any().downcast_ref::<StringViewArray>()?;
+            let lo = min_string_view(arr)?;
+            let hi = max_string_view(arr)?;
+            if lo.len() > MAX_STRING_BOUND_BYTES || hi.len() > MAX_STRING_BOUND_BYTES {
+                return None;
+            }
+            Some((
+                ScalarValue::Utf8View(Some(lo.to_string())),
+                ScalarValue::Utf8View(Some(hi.to_string())),
+            ))
+        }
+        _ => None,
+    }
+}
+
+/// Merges `(min_val, max_val)` into `current` by taking the element-wise minimum and maximum.
+/// Returns `false` if `min_val` or `max_val` is incomparable with `current` (e.g., mismatched
+/// scalar types), in which case callers must invalidate bounds so a narrower range is never
+/// emitted.
+#[must_use]
+pub fn merge_scalar_bounds(
+    current: &mut Option<(ScalarValue, ScalarValue)>,
+    min_val: ScalarValue,
+    max_val: ScalarValue,
+) -> bool {
+    if min_val.is_null() || max_val.is_null() {
+        return false;
+    }
+    match current {
+        Some((cur_min, cur_max)) => {
+            let Some(min_ord) = min_val.partial_cmp(cur_min) else {
+                return false;
+            };
+            let Some(max_ord) = max_val.partial_cmp(cur_max) else {
+                return false;
+            };
+            if min_ord == std::cmp::Ordering::Less {
+                *cur_min = min_val;
+            }
+            if max_ord == std::cmp::Ordering::Greater {
+                *cur_max = max_val;
+            }
+            true
+        }
+        None => {
+            *current = Some((min_val, max_val));
+            true
+        }
+    }
+}
+
+/// Casts `(min_val, max_val)` to `target_type` if needed, returning `None` if casting fails or
+/// produces a null scalar.
+pub fn cast_scalar_bounds(
+    min_val: ScalarValue,
+    max_val: ScalarValue,
+    target_type: &DataType,
+) -> Option<(ScalarValue, ScalarValue)> {
+    let lo = if min_val.data_type() == *target_type {
+        min_val
+    } else {
+        min_val.cast_to(target_type).ok()?
+    };
+    let hi = if max_val.data_type() == *target_type {
+        max_val
+    } else {
+        max_val.cast_to(target_type).ok()?
+    };
+    if lo.is_null() || hi.is_null() {
+        return None;
+    }
+    Some((lo, hi))
+}
+
+/// Constructs the canonical range predicate `key >= min_val AND key <= max_val` recognized by
+/// DataFusion's `PruningPredicate` for Parquet RowGroup/PageIndex pruning and by
+/// `DynamicFilterCoordinator` for O(1) multi-partition min/max merging.
+pub fn build_bounds_expr(
+    key: &Arc<dyn PhysicalExpr>,
+    min_val: ScalarValue,
+    max_val: ScalarValue,
+) -> Arc<dyn PhysicalExpr> {
+    let ge: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+        Arc::clone(key),
+        Operator::GtEq,
+        Arc::new(Literal::new(min_val)),
+    ));
+    let le: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+        Arc::clone(key),
+        Operator::LtEq,
+        Arc::new(Literal::new(max_val)),
+    ));
+    Arc::new(BinaryExpr::new(ge, Operator::And, le))
+}
+
 #[cfg(test)]
 #[expect(clippy::unwrap_used)]
 mod tests {
@@ -673,5 +836,62 @@ mod tests {
         assert!(!bools.value(2));
         assert!(bools.value(3));
         Ok(())
+    }
+
+    #[test]
+    fn array_min_max_and_merge_handle_edge_cases_and_type_mismatches() {
+        // Empty and all-null arrays return None.
+        let empty = Int64Array::from(Vec::<i64>::new());
+        assert_eq!(array_min_max(&empty), None);
+        let all_null = Int64Array::from(vec![None, None]);
+        assert_eq!(array_min_max(&all_null), None);
+
+        // Oversized string (>1024B) returns None so we never bloat RPCs or emit partial bounds.
+        let big = "x".repeat(MAX_STRING_BOUND_BYTES + 1);
+        let big_arr = StringArray::from(vec![Some("a"), Some(big.as_str())]);
+        assert_eq!(array_min_max(&big_arr), None);
+
+        // Utf8View and LargeUtf8 succeed.
+        let view_arr = StringViewArray::from(vec![Some("zeta"), None, Some("alpha")]);
+        assert_eq!(
+            array_min_max(&view_arr),
+            Some((
+                ScalarValue::Utf8View(Some("alpha".to_string())),
+                ScalarValue::Utf8View(Some("zeta".to_string())),
+            ))
+        );
+        let large_arr = LargeStringArray::from(vec![Some("b"), Some("a")]);
+        assert_eq!(
+            array_min_max(&large_arr),
+            Some((
+                ScalarValue::LargeUtf8(Some("a".to_string())),
+                ScalarValue::LargeUtf8(Some("b".to_string())),
+            ))
+        );
+
+        // Mismatched scalar types (Utf8 vs Utf8View) return false from merge_scalar_bounds.
+        let mut bounds = Some((
+            ScalarValue::Utf8(Some("a".to_string())),
+            ScalarValue::Utf8(Some("m".to_string())),
+        ));
+        assert!(!merge_scalar_bounds(
+            &mut bounds,
+            ScalarValue::Utf8View(Some("n".to_string())),
+            ScalarValue::Utf8View(Some("z".to_string())),
+        ));
+
+        // cast_scalar_bounds casts Utf8 -> Utf8View cleanly.
+        let cast = cast_scalar_bounds(
+            ScalarValue::Utf8(Some("a".to_string())),
+            ScalarValue::Utf8(Some("z".to_string())),
+            &DataType::Utf8View,
+        );
+        assert_eq!(
+            cast,
+            Some((
+                ScalarValue::Utf8View(Some("a".to_string())),
+                ScalarValue::Utf8View(Some("z".to_string())),
+            ))
+        );
     }
 }

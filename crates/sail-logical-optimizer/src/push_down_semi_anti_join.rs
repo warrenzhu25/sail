@@ -627,4 +627,56 @@ mod tests {
         assert_eq!(pushed_agg.join_type, JoinType::LeftSemi);
         Ok(())
     }
+
+    #[test]
+    fn full_pipeline_pushes_filters_before_semi_join_pushdown_guard() -> Result<()> {
+        // Regression for TPC-H Q21: the sibling filter (`n_name = 1`) starts ABOVE `LeftSemi`.
+        // Running `PushLeftSemiLeftAntiThroughJoin` after `PushDownFilter` ensures `n_name = 1`
+        // is already pushed onto `nation` before the filtered-sibling guard runs, so `l1 ⋉ l2`
+        // is NOT pushed underneath `nation` and `supplier`.
+        let supplier = scan("supplier", &["s_suppkey", "s_nationkey"])?;
+        let l1 = scan("l1", &["l1_orderkey", "l1_suppkey"])?;
+        let nation = scan("nation", &["n_nationkey", "n_name"])?;
+        let l2 = scan("l2", &["l2_orderkey", "l2_suppkey"])?;
+
+        let s_l1 = LogicalPlanBuilder::from(supplier)
+            .join(
+                l1,
+                JoinType::Inner,
+                (vec!["s_suppkey"], vec!["l1_suppkey"]),
+                None,
+            )?
+            .build()?;
+        let s_l1_n = LogicalPlanBuilder::from(s_l1)
+            .join(
+                nation,
+                JoinType::Inner,
+                (vec!["s_nationkey"], vec!["n_nationkey"]),
+                None,
+            )?
+            .build()?;
+        let plan = LogicalPlanBuilder::from(s_l1_n)
+            .join_with_expr_keys(
+                l2,
+                JoinType::LeftSemi,
+                (vec![col("l1_orderkey")], vec![col("l2_orderkey")]),
+                Some(col("l2_suppkey").not_eq(col("l1_suppkey"))),
+            )?
+            .filter(col("n_name").eq(lit(1_i64)))?
+            .build()?;
+
+        let optimizer =
+            datafusion::optimizer::Optimizer::with_rules(crate::default_optimizer_rules());
+        let config = OptimizerContext::new();
+        let optimized = optimizer.optimize(plan, &config, |_, _| {})?;
+
+        let top = as_join(&optimized)?;
+        assert_eq!(
+            top.join_type,
+            JoinType::LeftSemi,
+            "full optimizer pipeline must push `n_name = 1` first so `LeftSemi(l1, l2)` stays above `nation`:\n{}",
+            optimized.display_indent()
+        );
+        Ok(())
+    }
 }
