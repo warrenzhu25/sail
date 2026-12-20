@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
@@ -231,12 +231,8 @@ pub fn collect_stage_dynamic_filter_roles_with_counts(
 }
 
 fn schema_matches_columns(schema: &Schema, cols: &[(usize, String)]) -> bool {
-    cols.iter().all(|(idx, name)| {
-        schema
-            .fields()
-            .get(*idx)
-            .is_some_and(|f| f.name() == name)
-    })
+    cols.iter()
+        .all(|(idx, name)| schema.fields().get(*idx).is_some_and(|f| f.name() == name))
 }
 
 fn find_consumer_table_schema(
@@ -357,10 +353,10 @@ fn resolve_producer_filter_schema(
 }
 
 fn producer_filter_schema(node: &Arc<dyn ExecutionPlan>) -> SchemaRef {
-    if let Some(join) = node
-        .downcast_ref::<HashJoinExec>()
-        .or_else(|| node.downcast_ref::<SpillableHashJoinExec>().map(|s| s.inner().as_ref()))
-    {
+    if let Some(join) = node.downcast_ref::<HashJoinExec>().or_else(|| {
+        node.downcast_ref::<SpillableHashJoinExec>()
+            .map(|s| s.inner().as_ref())
+    }) {
         join.right().schema()
     } else if let Some(child) = node.children().first() {
         child.schema()
@@ -617,10 +613,10 @@ fn trace_column_to_stage_input(
             continue;
         }
         if allow_inner_join {
-            if let Some(hj) = plan
-                .downcast_ref::<HashJoinExec>()
-                .or_else(|| plan.downcast_ref::<SpillableHashJoinExec>().map(|s| s.inner().as_ref()))
-                && *hj.join_type() == JoinType::Inner
+            if let Some(hj) = plan.downcast_ref::<HashJoinExec>().or_else(|| {
+                plan.downcast_ref::<SpillableHashJoinExec>()
+                    .map(|s| s.inner().as_ref())
+            }) && *hj.join_type() == JoinType::Inner
                 && let Some((child, child_col)) = map_inner_join_output_column(
                     hj.left(),
                     hj.right(),
@@ -729,11 +725,7 @@ fn wrap_data_source_with_filter(
     wrapped.then_some(transformed.data)
 }
 
-fn add_transitive_dependency(
-    deps: &mut [HashSet<usize>],
-    upstream: usize,
-    downstream: usize,
-) {
+fn add_transitive_dependency(deps: &mut [HashSet<usize>], upstream: usize, downstream: usize) {
     let mut upstream_ancestors: Vec<usize> = deps[upstream].iter().copied().collect();
     upstream_ancestors.push(upstream);
     for (d, dep_set) in deps.iter_mut().enumerate() {
@@ -779,6 +771,147 @@ fn resolve_through_passthrough_stages(
     Some((stage_idx, col_idx))
 }
 
+/// Collects `(blocking_build_stage, build_col_idx)` candidates starting at `(raw_build_stage,
+/// build_col_idx)` and walking upstream across pass-through stages and `Inner` equijoins
+/// (`NullEqualsNothing`).
+///
+/// This enables transitive Bloom filter propagation in multi-way star/snowflake joins: e.g. in
+/// TPC-H Q9 (`partsupp ⋈ (part ⋈ lineitem)` on `ps_partkey = l_partkey` where `p_partkey = l_partkey`),
+/// `part`'s filtered blocking stage is discovered as an equijoin-equivalent build source for
+/// `l_partkey`, allowing `part`'s Bloom filter to prune both `lineitem` AND `partsupp`.
+fn collect_equivalent_build_sources(
+    graph: &JobGraph,
+    raw_build_stage: usize,
+    build_col_idx: usize,
+) -> Vec<(usize, usize)> {
+    let mut results: Vec<(usize, usize)> = Vec::new();
+    let mut visited: HashSet<(usize, usize)> = HashSet::new();
+    let mut queue: VecDeque<(usize, usize)> = VecDeque::new();
+    queue.push_back((raw_build_stage, build_col_idx));
+
+    while let Some((stage_idx, col_idx)) = queue.pop_front() {
+        if !visited.insert((stage_idx, col_idx)) {
+            continue;
+        }
+        let stage = &graph.stages()[stage_idx];
+        if !matches!(stage.mode, OutputMode::Pipelined) {
+            results.push((stage_idx, col_idx));
+        }
+
+        // Walk down through single-child transparent operators inside this stage.
+        let mut plan = &stage.plan;
+        let mut cur_col = col_idx;
+        loop {
+            if let Some(input) = plan.downcast_ref::<StageInputExec<usize>>() {
+                if let Some(up) = stage.inputs.get(*input.input()).map(|i| i.stage) {
+                    queue.push_back((up, cur_col));
+                }
+                break;
+            }
+            if let Some(proj) = plan.downcast_ref::<ProjectionExec>() {
+                let Some(expr) = proj.expr().get(cur_col) else {
+                    break;
+                };
+                let Some(col) = expr.expr.downcast_ref::<Column>() else {
+                    break;
+                };
+                cur_col = col.index();
+                plan = proj.input();
+                continue;
+            }
+            // Extract Inner join (HashJoinExec / SpillableHashJoinExec / SortMergeJoinExec)
+            // with NullEqualsNothing so equijoin key columns are strictly value-equivalent.
+            let inner_join = if let Some(hj) = plan.downcast_ref::<HashJoinExec>().or_else(|| {
+                plan.downcast_ref::<SpillableHashJoinExec>()
+                    .map(|s| s.inner().as_ref())
+            }) && *hj.join_type() == JoinType::Inner
+                && hj.null_equality() == NullEquality::NullEqualsNothing
+            {
+                Some((hj.left(), hj.right(), hj.on(), hj.projection.as_deref()))
+            } else if let Some(smj) = plan.downcast_ref::<SortMergeJoinExec>()
+                && smj.join_type == JoinType::Inner
+                && smj.null_equality == NullEquality::NullEqualsNothing
+            {
+                Some((
+                    &smj.left,
+                    &smj.right,
+                    smj.on.as_slice(),
+                    smj.projection.as_deref(),
+                ))
+            } else {
+                None
+            };
+            if let Some((left, right, on, projection)) = inner_join {
+                let pre_proj_idx = match projection {
+                    Some(proj) => match proj.get(cur_col) {
+                        Some(&idx) => idx,
+                        None => break,
+                    },
+                    None => cur_col,
+                };
+                let left_cols = left.schema().fields().len();
+                let (from_left, child_col) = if pre_proj_idx < left_cols {
+                    (true, pre_proj_idx)
+                } else if pre_proj_idx - left_cols < right.schema().fields().len() {
+                    (false, pre_proj_idx - left_cols)
+                } else {
+                    break;
+                };
+
+                // 1. Follow the direct child's input stage.
+                let direct_child = if from_left { left } else { right };
+                if let Some((input_idx, up_col)) =
+                    trace_column_to_stage_input(direct_child, child_col, false)
+                    && let Some(up_stage) = stage.inputs.get(input_idx).map(|i| i.stage)
+                {
+                    queue.push_back((up_stage, up_col));
+                }
+
+                // 2. Follow any equijoin-equivalent partner column on the opposite child.
+                for (on_l, on_r) in on {
+                    let (Some(l_col), Some(r_col)) =
+                        (on_l.downcast_ref::<Column>(), on_r.downcast_ref::<Column>())
+                    else {
+                        continue;
+                    };
+                    if from_left && l_col.index() == child_col {
+                        if let Some((input_idx, up_col)) =
+                            trace_column_to_stage_input(right, r_col.index(), false)
+                            && let Some(up_stage) = stage.inputs.get(input_idx).map(|i| i.stage)
+                        {
+                            queue.push_back((up_stage, up_col));
+                        }
+                    } else if !from_left
+                        && r_col.index() == child_col
+                        && let Some((input_idx, up_col)) =
+                            trace_column_to_stage_input(left, l_col.index(), false)
+                        && let Some(up_stage) = stage.inputs.get(input_idx).map(|i| i.stage)
+                    {
+                        queue.push_back((up_stage, up_col));
+                    }
+                }
+                break;
+            }
+            // Note: `FilterExec` is intentionally NOT traversed here so we do not weaken a
+            // selective filtered stage by replacing it with its unfiltered upstream input.
+            if plan.downcast_ref::<CoalescePartitionsExec>().is_some()
+                || plan.downcast_ref::<RepartitionExec>().is_some()
+                || plan.downcast_ref::<SortExec>().is_some()
+                || plan.downcast_ref::<RuntimeFilterCollectExec>().is_some()
+            {
+                let children = plan.children();
+                if children.len() == 1 {
+                    plan = children[0];
+                    continue;
+                }
+            }
+            break;
+        }
+    }
+
+    results
+}
+
 /// Plans cross-blocking-shuffle Semi-Join Bloom Filter pushdowns on `graph`.
 ///
 /// For each blocking join (`HashJoinExec` or `SortMergeJoinExec`) whose build stage `A` and
@@ -816,17 +949,23 @@ pub fn plan_blocking_semi_join_filters(
     let mut extra_edges: Vec<(usize, usize)> = Vec::new();
 
     type JoinOnPairs = Vec<(Arc<dyn PhysicalExpr>, Arc<dyn PhysicalExpr>)>;
-    type JoinCandidate = (Arc<dyn ExecutionPlan>, Arc<dyn ExecutionPlan>, JoinOnPairs);
+    // `(left_child, right_child, on_pairs, is_swapped)`
+    type JoinCandidate = (
+        Arc<dyn ExecutionPlan>,
+        Arc<dyn ExecutionPlan>,
+        JoinOnPairs,
+        bool,
+    );
 
     for join_stage_idx in 0..num_stages {
         let stage = &graph.stages()[join_stage_idx];
         let mut join_candidates: Vec<JoinCandidate> = Vec::new();
 
         let _ = stage.plan.apply(|node| {
-            if let Some(hj) = node
-                .downcast_ref::<HashJoinExec>()
-                .or_else(|| node.downcast_ref::<SpillableHashJoinExec>().map(|s| s.inner().as_ref()))
-            {
+            if let Some(hj) = node.downcast_ref::<HashJoinExec>().or_else(|| {
+                node.downcast_ref::<SpillableHashJoinExec>()
+                    .map(|s| s.inner().as_ref())
+            }) {
                 let safe_type = matches!(
                     hj.join_type(),
                     JoinType::Inner | JoinType::Left | JoinType::LeftSemi | JoinType::RightSemi
@@ -836,7 +975,21 @@ pub fn plan_blocking_semi_join_filters(
                         Arc::clone(hj.left()),
                         Arc::clone(hj.right()),
                         hj.on().to_vec(),
+                        false,
                     ));
+                    if *hj.join_type() == JoinType::Inner {
+                        let swapped_on = hj
+                            .on()
+                            .iter()
+                            .map(|(l, r)| (Arc::clone(r), Arc::clone(l)))
+                            .collect();
+                        join_candidates.push((
+                            Arc::clone(hj.right()),
+                            Arc::clone(hj.left()),
+                            swapped_on,
+                            true,
+                        ));
+                    }
                 }
             } else if let Some(smj) = node.downcast_ref::<SortMergeJoinExec>() {
                 let safe_type = matches!(
@@ -848,13 +1001,27 @@ pub fn plan_blocking_semi_join_filters(
                         Arc::clone(&smj.left),
                         Arc::clone(&smj.right),
                         smj.on.clone(),
+                        false,
                     ));
+                    if smj.join_type == JoinType::Inner {
+                        let swapped_on = smj
+                            .on
+                            .iter()
+                            .map(|(l, r)| (Arc::clone(r), Arc::clone(l)))
+                            .collect();
+                        join_candidates.push((
+                            Arc::clone(&smj.right),
+                            Arc::clone(&smj.left),
+                            swapped_on,
+                            true,
+                        ));
+                    }
                 }
             }
             Ok(TreeNodeRecursion::Continue)
         });
 
-        for (left_child, right_child, on_pairs) in join_candidates {
+        for (left_child, right_child, on_pairs, is_swapped) in join_candidates {
             for (left_key, right_key) in on_pairs {
                 let Some(left_col) = left_key.downcast_ref::<Column>() else {
                     continue;
@@ -893,13 +1060,9 @@ pub fn plan_blocking_semi_join_filters(
                 {
                     continue;
                 }
-                // Keep `build_stage` at the blocking stage boundary so Region(probe_stage) waits
-                // cleanly for the entire blocking build region to finish; step `probe_stage` across
-                // Storage Shuffle pass-through merge stages to reach the DataSourceExec scan stage.
-                let build_stage = raw_build_stage;
-                // Require every stage on the probe path (from `raw_probe_stage` down to the
-                // target `DataSourceExec` scan stage) to have exactly 1 consumer so filtering
-                // never drops rows for a shared CTE or sibling consumer.
+                // Step `probe_stage` across Storage Shuffle pass-through merge stages to reach the
+                // DataSourceExec scan stage. Require every stage on the probe path to have exactly
+                // 1 consumer so filtering never drops rows for a shared CTE or sibling consumer.
                 let Some((probe_stage, probe_out_col_idx)) = resolve_through_passthrough_stages(
                     graph,
                     raw_probe_stage,
@@ -909,37 +1072,9 @@ pub fn plan_blocking_semi_join_filters(
                 ) else {
                     continue;
                 };
-                if build_stage == probe_stage {
-                    continue;
-                }
-                // Acyclicity check: build_stage must not depend on probe_stage.
-                if deps[build_stage].contains(&probe_stage) {
-                    continue;
-                }
                 // Probe stage must meet scan byte threshold (when min_scan_bytes > 0).
                 let probe_scan_bytes = stage_file_scan_bytes(&graph.stages()[probe_stage].plan);
-                if min_scan_bytes > 0
-                    && probe_scan_bytes.is_none_or(|b| b < min_scan_bytes)
-                {
-                    continue;
-                }
-                // Resolve `raw_build_stage` through pass-through merge stages to inspect the
-                // underlying producer stage's scan size and cardinality statistics (merge stages
-                // wrap `StageInputExec` which reports no file scan and `Precision::Absent`).
-                let (build_origin_stage, _) = resolve_through_passthrough_stages(
-                    graph,
-                    raw_build_stage,
-                    build_col_idx,
-                    false,
-                    None,
-                )
-                .unwrap_or((raw_build_stage, build_col_idx));
-                let build_scan_bytes =
-                    stage_file_scan_bytes(&graph.stages()[build_origin_stage].plan);
-                // Guard against pushing from a larger build scan into a smaller probe scan.
-                if let (Some(build_bytes), Some(probe_bytes)) = (build_scan_bytes, probe_scan_bytes)
-                    && build_bytes > probe_bytes
-                {
+                if min_scan_bytes > 0 && probe_scan_bytes.is_none_or(|b| b < min_scan_bytes) {
                     continue;
                 }
                 // Trace probe key column down to the leaf DataSourceExec in probe_stage.
@@ -949,78 +1084,129 @@ pub fn plan_blocking_semi_join_filters(
                 ) else {
                     continue;
                 };
-                let build_schema = graph.stages()[build_stage].plan.schema();
-                let Some(build_field) = build_schema.fields().get(build_col_idx) else {
-                    continue;
-                };
                 let Some(probe_field) = probe_schema.fields().get(probe_col_idx) else {
                     continue;
                 };
-                if build_field.data_type() != probe_field.data_type()
-                    || !SplitBlockBloomFilter::supports_data_type(build_field.data_type())
-                {
-                    continue;
-                }
-                if !seen_keys.insert((build_stage, probe_stage, build_col_idx, probe_col_idx)) {
-                    continue;
-                }
 
-                #[expect(deprecated)]
-                let est_rows = graph.stages()[build_origin_stage]
-                    .plan
-                    .partition_statistics(None)
-                    .ok()
-                    .and_then(|s| s.num_rows.get_value().copied());
-                if let Some(rows) = est_rows
-                    && rows > MAX_BLOOM_BUILD_ROWS
+                // Try `raw_build_stage` FIRST (the exact, most selective key set). Only fall back
+                // to upstream equijoin-equivalent blocking build stages (e.g. `part` when
+                // `raw_build_stage` is `part ⋈ lineitem` and `lineitem` exceeds the size guard)
+                // if earlier candidates are skipped.
+                let build_sources =
+                    collect_equivalent_build_sources(graph, raw_build_stage, build_col_idx);
+                for (source_idx, (build_stage, build_col_idx)) in
+                    build_sources.into_iter().enumerate()
                 {
-                    debug!(
-                        "skipping cross-blocking-shuffle Bloom filter build_stage={build_stage} (origin={build_origin_stage}) -> probe_stage={probe_stage}: estimated rows {rows} > MAX_BLOOM_BUILD_ROWS {MAX_BLOOM_BUILD_ROWS}"
-                    );
-                    continue;
-                }
-                if est_rows.is_none()
-                    && let Some(bytes) = build_scan_bytes
-                    && bytes > MAX_BLOOM_BUILD_SCAN_BYTES
-                {
-                    debug!(
-                        "skipping cross-blocking-shuffle Bloom filter build_stage={build_stage} (origin={build_origin_stage}) -> probe_stage={probe_stage}: build_scan_bytes {bytes} > MAX_BLOOM_BUILD_SCAN_BYTES {MAX_BLOOM_BUILD_SCAN_BYTES}"
-                    );
-                    continue;
-                }
-                let num_blocks = match est_rows {
-                    Some(rows) => SplitBlockBloomFilter::num_blocks_for_rows(Some(rows)),
-                    None => match build_scan_bytes {
-                        Some(bytes) => {
-                            let approx_rows = (bytes / BLOOM_BYTES_PER_ROW_ESTIMATE)
-                                .min(MAX_BLOOM_BUILD_ROWS as u64)
-                                as usize;
-                            SplitBlockBloomFilter::num_blocks_for_rows(Some(approx_rows))
-                        }
-                        None => match probe_scan_bytes {
-                            Some(bytes) if bytes >= LARGE_PROBE_SCAN_BYTES => {
-                                LARGE_JOIN_BLOOM_BLOCKS
+                    if build_stage == probe_stage {
+                        continue;
+                    }
+                    // Acyclicity check: build_stage must not depend on probe_stage.
+                    if deps[build_stage].contains(&probe_stage) {
+                        continue;
+                    }
+                    let is_transitive_or_swapped = is_swapped || source_idx > 0;
+                    // For forward direct builds (`!is_transitive_or_swapped`), preserve exact
+                    // prior behavior (`allow_inner_join = false`) so multi-stage selective joins
+                    // (e.g. Q18's `customer ⋈ (orders ⋉ sub)`) are judged on their own stage.
+                    // For swapped / transitive candidates, resolve through Inner joins AND require
+                    // a concrete bounded scan size (`build_scan_bytes.is_some()`) so an expensive
+                    // opaque multi-stage join (e.g. Q21's `s ⋈ (l1 ⋉ l2)`) never serializes an
+                    // independent parallel scan (`orders`) behind it.
+                    let (build_origin_stage, _) = resolve_through_passthrough_stages(
+                        graph,
+                        build_stage,
+                        build_col_idx,
+                        is_transitive_or_swapped,
+                        None,
+                    )
+                    .unwrap_or((build_stage, build_col_idx));
+                    let build_scan_bytes =
+                        stage_file_scan_bytes(&graph.stages()[build_origin_stage].plan);
+                    if is_transitive_or_swapped && build_scan_bytes.is_none() {
+                        continue;
+                    }
+                    // Guard against pushing from a larger build scan into a smaller probe scan.
+                    if let (Some(build_bytes), Some(probe_bytes)) =
+                        (build_scan_bytes, probe_scan_bytes)
+                        && build_bytes > probe_bytes
+                    {
+                        continue;
+                    }
+                    let build_schema = graph.stages()[build_stage].plan.schema();
+                    let Some(build_field) = build_schema.fields().get(build_col_idx) else {
+                        continue;
+                    };
+                    if build_field.data_type() != probe_field.data_type()
+                        || !SplitBlockBloomFilter::supports_data_type(build_field.data_type())
+                    {
+                        continue;
+                    }
+
+                    #[expect(deprecated)]
+                    let est_rows = graph.stages()[build_origin_stage]
+                        .plan
+                        .partition_statistics(None)
+                        .ok()
+                        .and_then(|s| s.num_rows.get_value().copied());
+                    if let Some(rows) = est_rows
+                        && rows > MAX_BLOOM_BUILD_ROWS
+                    {
+                        debug!(
+                            "skipping cross-blocking-shuffle Bloom filter build_stage={build_stage} (origin={build_origin_stage}) -> probe_stage={probe_stage}: estimated rows {rows} > MAX_BLOOM_BUILD_ROWS {MAX_BLOOM_BUILD_ROWS}"
+                        );
+                        continue;
+                    }
+                    if est_rows.is_none()
+                        && let Some(bytes) = build_scan_bytes
+                        && bytes > MAX_BLOOM_BUILD_SCAN_BYTES
+                    {
+                        debug!(
+                            "skipping cross-blocking-shuffle Bloom filter build_stage={build_stage} (origin={build_origin_stage}) -> probe_stage={probe_stage}: build_scan_bytes {bytes} > MAX_BLOOM_BUILD_SCAN_BYTES {MAX_BLOOM_BUILD_SCAN_BYTES}"
+                        );
+                        continue;
+                    }
+                    // Check `seen_keys` AFTER all guards pass, and `break` if already planned so
+                    // we never fall through to a weaker upstream source.
+                    if !seen_keys.insert((build_stage, probe_stage, build_col_idx, probe_col_idx)) {
+                        break;
+                    }
+                    let num_blocks = match est_rows {
+                        Some(rows) => SplitBlockBloomFilter::num_blocks_for_rows(Some(rows)),
+                        None => match build_scan_bytes {
+                            Some(bytes) => {
+                                let approx_rows = (bytes / BLOOM_BYTES_PER_ROW_ESTIMATE)
+                                    .min(MAX_BLOOM_BUILD_ROWS as u64)
+                                    as usize;
+                                SplitBlockBloomFilter::num_blocks_for_rows(Some(approx_rows))
                             }
-                            Some(bytes) if bytes >= MEDIUM_PROBE_SCAN_BYTES => {
-                                MEDIUM_JOIN_BLOOM_BLOCKS
-                            }
-                            _ => SMALL_JOIN_BLOOM_BLOCKS,
+                            None => match probe_scan_bytes {
+                                Some(bytes) if bytes >= LARGE_PROBE_SCAN_BYTES => {
+                                    LARGE_JOIN_BLOOM_BLOCKS
+                                }
+                                Some(bytes) if bytes >= MEDIUM_PROBE_SCAN_BYTES => {
+                                    MEDIUM_JOIN_BLOOM_BLOCKS
+                                }
+                                _ => SMALL_JOIN_BLOOM_BLOCKS,
+                            },
                         },
-                    },
-                };
+                    };
 
-                add_transitive_dependency(&mut deps, build_stage, probe_stage);
-                if !extra_edges.contains(&(build_stage, probe_stage)) {
-                    extra_edges.push((build_stage, probe_stage));
+                    add_transitive_dependency(&mut deps, build_stage, probe_stage);
+                    if !extra_edges.contains(&(build_stage, probe_stage)) {
+                        extra_edges.push((build_stage, probe_stage));
+                    }
+                    candidates.push(Candidate {
+                        build_stage,
+                        probe_stage,
+                        build_col_idx,
+                        probe_col_idx,
+                        probe_schema: Arc::clone(&probe_schema),
+                        num_blocks,
+                    });
+                    // Stop after accepting the most selective (first passing) build source for
+                    // this join key so we do not add redundant weaker upstream filters.
+                    break;
                 }
-                candidates.push(Candidate {
-                    build_stage,
-                    probe_stage,
-                    build_col_idx,
-                    probe_col_idx,
-                    probe_schema,
-                    num_blocks,
-                });
             }
         }
     }
@@ -1147,8 +1333,8 @@ impl DynamicFilterCoordinator {
                 continue;
             }
             // Only coordinate filters that cross stage boundaries or have multiple producers.
-            let is_cross_stage = producer_stage
-                .is_none_or(|p| consumer_stages.iter().any(|&c| c != p));
+            let is_cross_stage =
+                producer_stage.is_none_or(|p| consumer_stages.iter().any(|&c| c != p));
             if is_cross_stage || expected_producers > 1 {
                 let scan_bytes = consumer_scan_bytes(graph, &consumer_stages);
                 if self.min_scan_bytes > 0 && scan_bytes < self.min_scan_bytes {
@@ -1322,10 +1508,7 @@ impl DynamicFilterCoordinator {
             merged.saturated = true;
         }
 
-        let bloom_saturated = state
-            .merged_bloom
-            .as_ref()
-            .is_some_and(|m| m.saturated);
+        let bloom_saturated = state.merged_bloom.as_ref().is_some_and(|m| m.saturated);
         state.producer_reports.insert(
             partition,
             ProducerReport {
@@ -1593,58 +1776,59 @@ pub async fn watch_producer_dynamic_filter(
         key.job_id, key.stage, key.partition
     );
 
-    let send_report = |is_complete: bool| -> Option<(TaskRunnerMessage, Option<oneshot::Receiver<()>>)> {
-        let payload = if filter.snapshot_generation() > 1 {
-            match filter.current() {
-                Ok(expr) => {
-                    match encode_dynamic_filter_update(&codec, &expr, &schema, is_complete) {
-                        Ok(payload) => payload,
-                        Err(e) => {
-                            warn!(
-                                "failed to encode dynamic filter {filter_id} update for job {}: {e}",
-                                key.job_id
-                            );
-                            if is_complete {
-                                DynamicFilterUpdatePayload::noop_complete()
-                            } else {
-                                return None;
+    let send_report =
+        |is_complete: bool| -> Option<(TaskRunnerMessage, Option<oneshot::Receiver<()>>)> {
+            let payload = if filter.snapshot_generation() > 1 {
+                match filter.current() {
+                    Ok(expr) => {
+                        match encode_dynamic_filter_update(&codec, &expr, &schema, is_complete) {
+                            Ok(payload) => payload,
+                            Err(e) => {
+                                warn!(
+                                    "failed to encode dynamic filter {filter_id} update for job {}: {e}",
+                                    key.job_id
+                                );
+                                if is_complete {
+                                    DynamicFilterUpdatePayload::noop_complete()
+                                } else {
+                                    return None;
+                                }
                             }
                         }
                     }
-                }
-                Err(e) => {
-                    warn!(
-                        "failed to snapshot dynamic filter {filter_id} for job {}: {e}",
-                        key.job_id
-                    );
-                    if is_complete {
-                        DynamicFilterUpdatePayload::noop_complete()
-                    } else {
-                        return None;
+                    Err(e) => {
+                        warn!(
+                            "failed to snapshot dynamic filter {filter_id} for job {}: {e}",
+                            key.job_id
+                        );
+                        if is_complete {
+                            DynamicFilterUpdatePayload::noop_complete()
+                        } else {
+                            return None;
+                        }
                     }
                 }
-            }
-        } else if is_complete {
-            DynamicFilterUpdatePayload::noop_complete()
-        } else {
-            return None;
+            } else if is_complete {
+                DynamicFilterUpdatePayload::noop_complete()
+            } else {
+                return None;
+            };
+            let (ack_tx, ack_rx) = if is_complete {
+                let (tx, rx) = oneshot::channel();
+                (Some(tx), Some(rx))
+            } else {
+                (None, None)
+            };
+            Some((
+                TaskRunnerMessage::ReportDynamicFilterUpdate {
+                    key: key.clone(),
+                    filter_id,
+                    payload,
+                    ack: ack_tx,
+                },
+                ack_rx,
+            ))
         };
-        let (ack_tx, ack_rx) = if is_complete {
-            let (tx, rx) = oneshot::channel();
-            (Some(tx), Some(rx))
-        } else {
-            (None, None)
-        };
-        Some((
-            TaskRunnerMessage::ReportDynamicFilterUpdate {
-                key: key.clone(),
-                filter_id,
-                payload,
-                ack: ack_tx,
-            },
-            ack_rx,
-        ))
-    };
 
     // Check if an update or completion already occurred before the watcher started.
     if filter.is_complete() {
@@ -1765,8 +1949,7 @@ mod tests {
         let predicate = eq_expr(&schema, 42);
         producer.update(Arc::clone(&predicate))?;
         producer.mark_complete();
-        let payload =
-            encode_dynamic_filter_update(&codec, &producer.current()?, &schema, true)?;
+        let payload = encode_dynamic_filter_update(&codec, &producer.current()?, &schema, true)?;
 
         let pushes =
             coordinator.report_update(job_id, 0, 0, 0, filter_id, payload, &ctx, &codec)?;
@@ -1891,7 +2074,10 @@ mod tests {
         let schema = test_schema();
         let p = eq_expr(&schema, 7);
         assert_eq!(
-            format!("{:?}", combine_predicates_or(vec![lit(false), Arc::clone(&p)])),
+            format!(
+                "{:?}",
+                combine_predicates_or(vec![lit(false), Arc::clone(&p)])
+            ),
             format!("{:?}", p)
         );
         assert_eq!(
@@ -1899,7 +2085,10 @@ mod tests {
             format!("{:?}", lit(false))
         );
         assert_eq!(
-            format!("{:?}", combine_predicates_or(vec![Arc::clone(&p), lit(true)])),
+            format!(
+                "{:?}",
+                combine_predicates_or(vec![Arc::clone(&p), lit(true)])
+            ),
             format!("{:?}", lit(true))
         );
         Ok(())
@@ -1946,7 +2135,13 @@ mod tests {
         assert!(notifications[0].2.expr.is_none());
 
         // Applying the cancellation completion unblocks the consumer with `true` (no-op).
-        registry.apply_remote_update(job_id, filter_id, notifications[0].2.clone(), &ctx, &codec)?;
+        registry.apply_remote_update(
+            job_id,
+            filter_id,
+            notifications[0].2.clone(),
+            &ctx,
+            &codec,
+        )?;
         tokio::time::timeout(Duration::from_secs(2), waiter)
             .await
             .map_err(|_| ExecutionError::InternalError("consumer hung after cleanup".into()))?
@@ -2056,7 +2251,12 @@ mod tests {
         let groups: Vec<FileGroup> = file_sizes
             .iter()
             .enumerate()
-            .map(|(i, &size)| FileGroup::new(vec![PartitionedFile::new(format!("part-{i}.parquet"), size)]))
+            .map(|(i, &size)| {
+                FileGroup::new(vec![PartitionedFile::new(
+                    format!("part-{i}.parquet"),
+                    size,
+                )])
+            })
             .collect();
         let file_scan =
             FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), parquet_source)
@@ -2103,7 +2303,10 @@ mod tests {
         let payload = encode_dynamic_filter_update(&codec, &eq_expr(&schema, 1), &schema, true)?;
         let pushes =
             coordinator.report_update(job_id, 1, 0, 0, filter_id, payload, &ctx, &codec)?;
-        assert!(pushes.is_empty(), "skipped filter must produce 0 RPC pushes");
+        assert!(
+            pushes.is_empty(),
+            "skipped filter must produce 0 RPC pushes"
+        );
         Ok(())
     }
 
@@ -2197,7 +2400,11 @@ mod tests {
         }
 
         impl DisplayAs for MockProducerExec {
-            fn fmt_as(&self, _t: DisplayFormatType, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            fn fmt_as(
+                &self,
+                _t: DisplayFormatType,
+                f: &mut std::fmt::Formatter,
+            ) -> std::fmt::Result {
                 write!(f, "MockProducerExec")
             }
         }
@@ -2297,10 +2504,8 @@ mod tests {
         use datafusion::physical_plan::repartition::RepartitionExec;
 
         let schema = test_schema();
-        let build_src =
-            MemorySourceConfig::try_new_exec(&[vec![]], Arc::clone(&schema), None)?;
-        let probe_src =
-            MemorySourceConfig::try_new_exec(&[vec![]], Arc::clone(&schema), None)?;
+        let build_src = MemorySourceConfig::try_new_exec(&[vec![]], Arc::clone(&schema), None)?;
+        let probe_src = MemorySourceConfig::try_new_exec(&[vec![]], Arc::clone(&schema), None)?;
         let build = Arc::new(RepartitionExec::try_new(
             build_src,
             Partitioning::Hash(vec![col("id", &schema)?], 2),
@@ -2344,11 +2549,8 @@ mod tests {
         use crate::driver::job_scheduler::JobTopology;
 
         for use_smj in [false, true] {
-            let plan = make_blocking_join_plan(
-                JoinType::Inner,
-                NullEquality::NullEqualsNothing,
-                use_smj,
-            )?;
+            let plan =
+                make_blocking_join_plan(JoinType::Inner, NullEquality::NullEqualsNothing, use_smj)?;
             let mut graph = JobGraph::try_new(plan, blocking_storage_graph_options())?;
             let extra_deps = plan_blocking_semi_join_filters(&mut graph, 0);
             assert_eq!(
@@ -2602,11 +2804,8 @@ mod tests {
             vec![Arc::new(Int64Array::from(vec![7, 42, 100]))],
         )
         .unwrap();
-        let input = MemorySourceConfig::try_new_exec(
-            &[vec![build_batch]],
-            Arc::clone(&schema),
-            None,
-        )?;
+        let input =
+            MemorySourceConfig::try_new_exec(&[vec![build_batch]], Arc::clone(&schema), None)?;
         let df = Arc::new(DynamicFilterPhysicalExpr::new(
             vec![col("id", &schema)?],
             lit(true),
@@ -2792,7 +2991,8 @@ mod tests {
                 &self,
                 _f: &mut dyn FnMut(
                     &Arc<dyn PhysicalExpr>,
-                ) -> datafusion::common::Result<TreeNodeRecursion>,
+                )
+                    -> datafusion::common::Result<TreeNodeRecursion>,
             ) -> datafusion::common::Result<TreeNodeRecursion> {
                 Ok(TreeNodeRecursion::Continue)
             }
@@ -2928,9 +3128,39 @@ mod tests {
             false,
         )?) as Arc<dyn ExecutionPlan>;
         let mut graph = JobGraph::try_new(join, blocking_storage_graph_options())?;
+        let probe_topk_stage = graph
+            .stages()
+            .iter()
+            .position(|s| {
+                let mut has_fetch_sort = false;
+                let _ = s.plan.apply(|n| {
+                    if n.downcast_ref::<SortExec>()
+                        .is_some_and(|sort| sort.fetch().is_some())
+                    {
+                        has_fetch_sort = true;
+                    }
+                    Ok(TreeNodeRecursion::Continue)
+                });
+                has_fetch_sort
+            })
+            .ok_or_else(|| ExecutionError::InternalError("missing probe topk stage".into()))?;
+        // Collect probe_topk_stage and all its upstream ancestors to verify nothing on the
+        // TopK probe path receives a Bloom filter.
+        let mut topk_and_ancestors: HashSet<usize> = HashSet::from([probe_topk_stage]);
+        let mut stack = vec![probe_topk_stage];
+        while let Some(s) = stack.pop() {
+            for input in &graph.stages()[s].inputs {
+                if topk_and_ancestors.insert(input.stage) {
+                    stack.push(input.stage);
+                }
+            }
+        }
+        let edges = plan_blocking_semi_join_filters(&mut graph, 0);
         assert!(
-            plan_blocking_semi_join_filters(&mut graph, 0).is_empty(),
-            "must NOT push filter underneath SortExec(fetch=Some(10)) on probe side"
+            edges
+                .iter()
+                .all(|(_, target)| !topk_and_ancestors.contains(target)),
+            "must NOT push filter underneath SortExec(fetch=Some(10)) or its ancestors: {edges:?}"
         );
         Ok(())
     }
@@ -3027,11 +3257,8 @@ mod tests {
             Field::new("s_nationkey", DataType::Int64, false),
         ]));
         let left = MemorySourceConfig::try_new_exec(&[vec![]], Arc::clone(&left_schema), None)?;
-        let right = MemorySourceConfig::try_new_exec(
-            &[vec![]],
-            Arc::clone(&projected_right_schema),
-            None,
-        )?;
+        let right =
+            MemorySourceConfig::try_new_exec(&[vec![]], Arc::clone(&projected_right_schema), None)?;
         let join: Arc<dyn ExecutionPlan> = Arc::new(HashJoinExec::try_new(
             left,
             right,
@@ -3202,15 +3429,13 @@ mod tests {
         let schema = test_schema();
         let make_parquet_scan = |file_size: u64| -> Arc<dyn ExecutionPlan> {
             let parquet = ParquetSource::new(TableSchema::from(Arc::clone(&schema)));
-            let config = FileScanConfigBuilder::new(
-                ObjectStoreUrl::local_filesystem(),
-                Arc::new(parquet),
-            )
-            .with_file_group(FileGroup::new(vec![PartitionedFile::new(
-                "build.parquet",
-                file_size,
-            )]))
-            .build();
+            let config =
+                FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), Arc::new(parquet))
+                    .with_file_group(FileGroup::new(vec![PartitionedFile::new(
+                        "build.parquet",
+                        file_size,
+                    )]))
+                    .build();
             DataSourceExec::from_data_source(config)
         };
 
@@ -3301,6 +3526,129 @@ mod tests {
                 .build();
         let scan: Arc<dyn ExecutionPlan> = DataSourceExec::from_data_source(config);
         assert_eq!(stage_file_scan_bytes(&scan), Some(full_size));
+        Ok(())
+    }
+
+    #[test]
+    fn blocking_semi_join_propagates_bloom_filter_transitively_to_sibling_join_table()
+    -> ExecutionResult<()> {
+        use datafusion::datasource::listing::PartitionedFile;
+        use datafusion::datasource::object_store::ObjectStoreUrl;
+        use datafusion::datasource::physical_plan::{FileGroup, FileScanConfigBuilder};
+        use datafusion::datasource::table_schema::TableSchema;
+        use datafusion::physical_expr::Partitioning;
+        use datafusion::physical_plan::joins::PartitionMode;
+
+        // Simulates TPC-H Q9: partsupp(40 GiB) ⋈ (part(1 GiB) ⋈ lineitem(100 GiB))
+        // on ps_partkey = l_partkey where p_partkey = l_partkey.
+        // `part`'s blocking stage must emit Bloom filters to BOTH `lineitem` AND `partsupp`,
+        // without adding a redundant serialized edge from `part ⋈ lineitem` -> `partsupp`.
+        let make_scan = |col_name: &str, bytes: u64| -> (SchemaRef, Arc<dyn ExecutionPlan>) {
+            let schema = Arc::new(Schema::new(vec![Field::new(
+                col_name,
+                DataType::Int64,
+                false,
+            )]));
+            let parquet = ParquetSource::new(TableSchema::from(Arc::clone(&schema)));
+            let file = PartitionedFile::new(format!("{col_name}.parquet"), bytes);
+            let config =
+                FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), Arc::new(parquet))
+                    .with_file_group(FileGroup::new(vec![file]))
+                    .build();
+            (schema, DataSourceExec::from_data_source(config))
+        };
+
+        let gib = 1024_u64 * 1024 * 1024;
+        let (part_schema, part_scan) = make_scan("p_partkey", gib);
+        let (li_schema, li_scan) = make_scan("l_partkey", 100 * gib);
+        let (ps_schema, ps_scan) = make_scan("ps_partkey", 40 * gib);
+
+        let part_rep = Arc::new(RepartitionExec::try_new(
+            part_scan,
+            Partitioning::Hash(vec![col("p_partkey", &part_schema)?], 2),
+        )?) as Arc<dyn ExecutionPlan>;
+        let li_rep = Arc::new(RepartitionExec::try_new(
+            li_scan,
+            Partitioning::Hash(vec![col("l_partkey", &li_schema)?], 2),
+        )?) as Arc<dyn ExecutionPlan>;
+        // Inner join `part ⋈ lineitem`, projecting only `l_partkey` (index 1).
+        let part_li = Arc::new(HashJoinExec::try_new(
+            part_rep,
+            li_rep,
+            vec![(
+                col("p_partkey", &part_schema)?,
+                col("l_partkey", &li_schema)?,
+            )],
+            None,
+            &JoinType::Inner,
+            Some(vec![1]),
+            PartitionMode::Partitioned,
+            NullEquality::NullEqualsNothing,
+            false,
+        )?) as Arc<dyn ExecutionPlan>;
+        let part_li_schema = part_li.schema();
+        let part_li_rep = Arc::new(RepartitionExec::try_new(
+            part_li,
+            Partitioning::Hash(vec![col("l_partkey", &part_li_schema)?], 2),
+        )?) as Arc<dyn ExecutionPlan>;
+
+        let ps_rep = Arc::new(RepartitionExec::try_new(
+            ps_scan,
+            Partitioning::Hash(vec![col("ps_partkey", &ps_schema)?], 2),
+        )?) as Arc<dyn ExecutionPlan>;
+
+        // Outer join: `partsupp` (left, 40 GiB) ⋈ `(part ⋈ lineitem)` (right).
+        let top_join = Arc::new(HashJoinExec::try_new(
+            ps_rep,
+            part_li_rep,
+            vec![(
+                col("ps_partkey", &ps_schema)?,
+                col("l_partkey", &part_li_schema)?,
+            )],
+            None,
+            &JoinType::Inner,
+            None,
+            PartitionMode::Partitioned,
+            NullEquality::NullEqualsNothing,
+            false,
+        )?) as Arc<dyn ExecutionPlan>;
+
+        let mut graph = JobGraph::try_new(top_join, blocking_storage_graph_options())?;
+        let extra_edges = plan_blocking_semi_join_filters(&mut graph, 0);
+
+        // Identify the `part` blocking merge stage, `lineitem` scan stage, and `partsupp` scan stage.
+        let find_scan_stage = |col_name: &str| {
+            graph
+                .stages()
+                .iter()
+                .position(|s| {
+                    stage_file_scan_bytes(&s.plan).is_some()
+                        && s.plan.schema().index_of(col_name).is_ok()
+                })
+                .ok_or_else(|| ExecutionError::InternalError(format!("missing scan {col_name}")))
+        };
+        let li_stage = find_scan_stage("l_partkey")?;
+        let ps_stage = find_scan_stage("ps_partkey")?;
+        let part_scan_stage = find_scan_stage("p_partkey")?;
+        let part_blocking_stage = graph
+            .stages()
+            .iter()
+            .position(|s| s.inputs.iter().any(|i| i.stage == part_scan_stage))
+            .ok_or_else(|| ExecutionError::InternalError("missing part blocking stage".into()))?;
+
+        assert!(
+            extra_edges.contains(&(part_blocking_stage, li_stage)),
+            "expected direct Bloom edge part({part_blocking_stage}) -> lineitem({li_stage}), got {extra_edges:?}"
+        );
+        assert!(
+            extra_edges.contains(&(part_blocking_stage, ps_stage)),
+            "expected transitive Bloom edge part({part_blocking_stage}) -> partsupp({ps_stage}), got {extra_edges:?}"
+        );
+        assert_eq!(
+            extra_edges.len(),
+            2,
+            "must NOT add redundant serialized edge from intermediate join stage -> partsupp: {extra_edges:?}"
+        );
         Ok(())
     }
 }
