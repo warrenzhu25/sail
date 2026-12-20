@@ -1391,14 +1391,14 @@ AppConfig::effective_cluster_memory_bytes()
 | **q4** | 90.3 s | PASS | **q15** | 164.3 s | PASS |
 | **q5** | 179.3 s | PASS | **q16** | 86.7 s | PASS |
 | **q6** | 97.9 s | PASS | **q17** | 230.0 s | PASS |
-| **q7** | 188.8 s | PASS | **q18** | **281.4 s** *(原 600s TIMEOUT!)* | **PASS** |
+| **q7** | 188.8 s | PASS | **q18** | **192.7 s** *(原 600s 超时 → 281.4s → 192.7s!)* | **PASS** |
 | **q8** | 210.3 s | PASS | **q19** | 112.9 s | PASS |
-| **q9** | **306.5 s** *(传递 Bloom 剪枝 47 GiB `partsupp`，原 342.4 s)* | **PASS** | **q20** | 137.8 s | PASS |
+| **q9** | **285.9 s** *(原 537.2s → 342.4s → 306.5s → 285.9s!)* | **PASS** | **q20** | 137.8 s | PASS |
 | **q10** | 153.7 s | PASS | **q21** | 279.6 s | PASS |
 | **q11** | 35.6 s | PASS | **q22** | 25.2 s | PASS |
 
-- **q18 专项指标**：**600 s TIMEOUT → 281.4 s（`rows=100`）**，总 Shuffle 体积仅 **4.6 MiB**、Spill 体积仅 **100 KiB**！
-- **q9 传递 Bloom Filter 加速**：在 `dynamic_filter.rs` 补充跨上游 `Inner` 等值连接的传递 Bloom Filter 传播（`part` 经 `p_partkey = l_partkey = ps_partkey` 同时剪枝 `lineitem` 与 47 GiB `partsupp`，且反向/传递候选严格要求有界扫描大小防串行化回归），实测 SF1000 **`q9` 342.4 s → 306.5 s（-36 s / -10.5%，`rows=175`）**。
+- **q18 专项指标**：**600 s TIMEOUT → 281.4 s → 192.7 s（`rows=100`，累计省 >407 s！）**，结合 `SpillableHashJoin` 感知的自动 SMJ 阈值（`3× cluster_mem`）与 `HAVING` 聚合侧免强制 SMJ 豁免，彻底省掉 `stage 6` 对 78 GiB `orders` 的外部排序！
+- **q9 专项指标**：**537.2 s → 342.4 s → 306.5 s（传递 Bloom 剪枝 47 GiB `partsupp`）→ 285.9 s（`SpillableHashJoin` 内存直跑免排序，`rows=175`，累计提速 -46.8%！）**，同时 `q21`（~180 GiB 未剪枝 Build 侧）继续保留外部 SMJ 稳在 **279.6 s**。
 - **TPC-DS SF100 全量 99q 回归**：**99/99 全部通过，0 行数偏差，总耗时 585.17 s → 535.26 s（-8.5%，净省 50 s）**；其中 `q24` -87.2%（76.3 s → 9.7 s）、`q84` -91.8%（11.3 s → 0.32 s），并通过选择性护栏消除了大表自连接查询 `q16`/`q94`/`q95` 的回退。
 - **单测 & 交叉审查**：`sail-logical-optimizer` 118/118 + `sail-execution::dynamic_filter` 30/30 全部通过，`clippy -- -D warnings` 0 告警，经 Claude Opus 5.5 交叉审查并逐条修复。
 
