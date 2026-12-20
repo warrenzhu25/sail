@@ -768,6 +768,93 @@ fn trace_column_to_data_source(
     }
 }
 
+/// Result of pushing a dynamic filter directly into a `ParquetSource` predicate.
+struct ParquetFilterPushdown {
+    plan: Arc<dyn ExecutionPlan>,
+    probe_key_expr: Arc<dyn PhysicalExpr>,
+    probe_schema: SchemaRef,
+    dynamic_filter: Arc<DynamicFilterPhysicalExpr>,
+    filter_id: u64,
+}
+
+/// Attempts to push a new `DynamicFilterPhysicalExpr` directly into the leaf `ParquetSource`'s
+/// predicate (conjuncted with any existing predicate) so Arrow's Parquet decoder may evaluate it
+/// as a `RowFilter` with late materialization.
+///
+/// Maps `probe_col_idx` (an index in the `DataSourceExec`'s projected output schema) through
+/// `ParquetSource::projection()` to its exact `table_schema` column index rather than matching
+/// by column name, so aliasing projections or renamed columns never mis-target another column.
+///
+/// Returns `None` (falling back to an outer `FilterExec`) if the scan is not a `ParquetSource`,
+/// `pushdown_filters` is disabled, the scan has a pushed-down `limit` (`fetch`), the projected
+/// expression is not a plain `Column`, the target column is a Hive partition or virtual column,
+/// or the column type does not match `probe_col_type`.
+fn try_push_filter_into_parquet_source(
+    plan: Arc<dyn ExecutionPlan>,
+    probe_col_idx: usize,
+    probe_col_type: &DataType,
+) -> Option<ParquetFilterPushdown> {
+    let mut pushdown_meta: Option<(
+        Arc<dyn PhysicalExpr>,
+        SchemaRef,
+        Arc<DynamicFilterPhysicalExpr>,
+        u64,
+    )> = None;
+    let transformed = plan
+        .transform_up(|node| {
+            if pushdown_meta.is_none()
+                && let Some(ds) = node.downcast_ref::<DataSourceExec>()
+                && ds.fetch().is_none()
+                && let Some((file_scan, parquet)) = ds.downcast_to_file_source::<ParquetSource>()
+                && parquet.table_parquet_options().global.pushdown_filters
+                && let Some(proj_expr) = parquet
+                    .projection()
+                    .and_then(|proj| proj.iter().nth(probe_col_idx))
+                && let Some(table_col) = proj_expr.expr.downcast_ref::<Column>()
+            {
+                let table_col_idx = table_col.index();
+                let file_col_count = parquet.table_schema().file_schema().fields().len();
+                let table_schema = Arc::clone(parquet.table_schema().table_schema());
+                if table_col_idx < file_col_count
+                    && let Some(table_field) = table_schema.fields().get(table_col_idx)
+                    && table_field.data_type() == probe_col_type
+                {
+                    let key_expr: Arc<dyn PhysicalExpr> =
+                        Arc::new(Column::new(table_field.name(), table_col_idx));
+                    let dynamic_filter = Arc::new(DynamicFilterPhysicalExpr::new(
+                        vec![Arc::clone(&key_expr)],
+                        lit(true),
+                    ));
+                    if let Some(filter_id) = dynamic_filter.expression_id() {
+                        let new_predicate: Arc<dyn PhysicalExpr> = match parquet.filter() {
+                            Some(existing) => Arc::new(BinaryExpr::new(
+                                existing,
+                                Operator::And,
+                                Arc::clone(&dynamic_filter) as Arc<dyn PhysicalExpr>,
+                            )),
+                            None => Arc::clone(&dynamic_filter) as Arc<dyn PhysicalExpr>,
+                        };
+                        let mut new_file_scan = file_scan.clone();
+                        new_file_scan.file_source = Arc::new(parquet.with_predicate(new_predicate));
+                        let new_ds = DataSourceExec::from_data_source(new_file_scan);
+                        pushdown_meta = Some((key_expr, table_schema, dynamic_filter, filter_id));
+                        return Ok(Transformed::yes(new_ds));
+                    }
+                }
+            }
+            Ok(Transformed::no(node))
+        })
+        .ok()?;
+    let (probe_key_expr, probe_schema, dynamic_filter, filter_id) = pushdown_meta?;
+    Some(ParquetFilterPushdown {
+        plan: transformed.data,
+        probe_key_expr,
+        probe_schema,
+        dynamic_filter,
+        filter_id,
+    })
+}
+
 /// Wraps the leaf `DataSourceExec` in `plan` with a `FilterExec` applying `dynamic_filter`.
 fn wrap_data_source_with_filter(
     plan: Arc<dyn ExecutionPlan>,
@@ -1287,21 +1374,43 @@ pub fn plan_blocking_semi_join_filters(
 
     for c in candidates {
         let probe_col_name = c.probe_schema.field(c.probe_col_idx).name().clone();
-        let probe_key_expr: Arc<dyn PhysicalExpr> =
-            Arc::new(Column::new(&probe_col_name, c.probe_col_idx));
-        let dynamic_filter = Arc::new(DynamicFilterPhysicalExpr::new(
-            vec![Arc::clone(&probe_key_expr)],
-            lit(true),
-        ));
-        let Some(filter_id) = dynamic_filter.expression_id() else {
-            continue;
-        };
-
+        let probe_col_type = c.probe_schema.field(c.probe_col_idx).data_type().clone();
         let probe_plan = Arc::clone(&graph.stages()[c.probe_stage].plan);
-        let Some(new_probe_plan) =
-            wrap_data_source_with_filter(probe_plan, Arc::clone(&dynamic_filter))
-        else {
-            continue;
+
+        let (
+            probe_key_expr,
+            probe_schema,
+            dynamic_filter,
+            filter_id,
+            new_probe_plan,
+            pushed_to_parquet,
+        ) = if let Some(pushed) = try_push_filter_into_parquet_source(
+            Arc::clone(&probe_plan),
+            c.probe_col_idx,
+            &probe_col_type,
+        ) {
+            (
+                pushed.probe_key_expr,
+                pushed.probe_schema,
+                pushed.dynamic_filter,
+                pushed.filter_id,
+                pushed.plan,
+                true,
+            )
+        } else {
+            let key_expr: Arc<dyn PhysicalExpr> =
+                Arc::new(Column::new(&probe_col_name, c.probe_col_idx));
+            let df = Arc::new(DynamicFilterPhysicalExpr::new(
+                vec![Arc::clone(&key_expr)],
+                lit(true),
+            ));
+            let Some(filter_id) = df.expression_id() else {
+                continue;
+            };
+            let Some(plan) = wrap_data_source_with_filter(probe_plan, Arc::clone(&df)) else {
+                continue;
+            };
+            (key_expr, c.probe_schema, df, filter_id, plan, false)
         };
         graph.set_stage_plan(c.probe_stage, new_probe_plan);
 
@@ -1311,7 +1420,7 @@ pub fn plan_blocking_semi_join_filters(
             Arc::new(Column::new(&build_col_name, c.build_col_idx));
 
         debug!(
-            "planned cross-blocking-shuffle Bloom filter {filter_id}: build_stage={}({}) -> probe_stage={}({}), blocks={}",
+            "planned cross-blocking-shuffle Bloom filter {filter_id}: build_stage={}({}) -> probe_stage={}({}), blocks={}, parquet_pushdown={pushed_to_parquet}",
             c.build_stage, build_col_name, c.probe_stage, probe_col_name, c.num_blocks
         );
         active_edges.insert((c.build_stage, c.probe_stage));
@@ -1323,7 +1432,7 @@ pub fn plan_blocking_semi_join_filters(
                 dynamic_filter,
                 build_key_expr,
                 probe_key_expr,
-                probe_schema: c.probe_schema,
+                probe_schema,
                 num_blocks: c.num_blocks,
             });
     }
@@ -4010,6 +4119,333 @@ mod tests {
             extra_edges.contains(&(sup_blocking_stage, l1_stage)),
             "expected Bloom edge supplier({sup_blocking_stage}) -> l1({l1_stage}) through LeftSemiJoin: {extra_edges:?}"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn bloom_filter_pushed_into_parquet_source_filters_projected_scan_end_to_end()
+    -> ExecutionResult<()> {
+        use datafusion::arrow::array::{Int64Array, RecordBatch, StringArray};
+        use datafusion::datasource::listing::PartitionedFile;
+        use datafusion::datasource::object_store::ObjectStoreUrl;
+        use datafusion::datasource::physical_plan::{FileGroup, FileScanConfigBuilder};
+        use datafusion::parquet::arrow::ArrowWriter;
+        use datafusion::physical_plan::collect;
+
+        struct TempFileGuard(std::path::PathBuf);
+        impl Drop for TempFileGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+
+        // Table schema has 3 columns; join key `k` is at table index 2, while scan projects
+        // only `[2, 1]` so `k` is at projected index 0. Static predicate filters `v >= 10`.
+        let table_schema = Arc::new(Schema::new(vec![
+            Field::new("pad", DataType::Utf8, false),
+            Field::new("v", DataType::Int64, false),
+            Field::new("k", DataType::Int64, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&table_schema),
+            vec![
+                Arc::new(StringArray::from(vec!["a", "b", "c", "d", "e"])),
+                Arc::new(Int64Array::from(vec![5, 10, 20, 30, 40])),
+                Arc::new(Int64Array::from(vec![100, 200, 300, 400, 500])),
+            ],
+        )
+        .map_err(|e| ExecutionError::InternalError(e.to_string()))?;
+
+        let guard = TempFileGuard(std::env::temp_dir().join(format!(
+            "sail_bloom_parquet_pushdown_{}.parquet",
+            uuid::Uuid::new_v4()
+        )));
+        {
+            let file = std::fs::File::create(&guard.0)
+                .map_err(|e| ExecutionError::InternalError(e.to_string()))?;
+            let mut writer = ArrowWriter::try_new(file, Arc::clone(&table_schema), None)
+                .map_err(|e| ExecutionError::InternalError(e.to_string()))?;
+            writer
+                .write(&batch)
+                .map_err(|e| ExecutionError::InternalError(e.to_string()))?;
+            writer
+                .close()
+                .map_err(|e| ExecutionError::InternalError(e.to_string()))?;
+        }
+        let file_len = std::fs::metadata(&guard.0)
+            .map_err(|e| ExecutionError::InternalError(e.to_string()))?
+            .len();
+
+        let static_pred: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            col("v", &table_schema)?,
+            Operator::GtEq,
+            lit(10_i64),
+        ));
+        let parquet_source = Arc::new(
+            ParquetSource::new(Arc::clone(&table_schema))
+                .with_pushdown_filters(true)
+                .with_reorder_filters(true)
+                .with_predicate(static_pred),
+        );
+        let file_scan =
+            FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), parquet_source)
+                .with_file_group(FileGroup::new(vec![PartitionedFile::new(
+                    guard.0.to_string_lossy().into_owned(),
+                    file_len,
+                )]))
+                .with_projection_indices(Some(vec![2, 1]))?
+                .build();
+        let scan = DataSourceExec::from_data_source(file_scan) as Arc<dyn ExecutionPlan>;
+
+        // Push a DynamicFilterPhysicalExpr for projected index 0 (`k@2` in table_schema).
+        let pushed = try_push_filter_into_parquet_source(scan, 0, &DataType::Int64)
+            .expect("expected filter to push into ParquetSource");
+        let pushed_col = pushed
+            .probe_key_expr
+            .downcast_ref::<Column>()
+            .expect("expected Column key expr");
+        assert_eq!(pushed_col.name(), "k");
+        assert_eq!(pushed_col.index(), 2);
+        assert_eq!(pushed.probe_schema.fields().len(), 3);
+        assert!(pushed.plan.downcast_ref::<FilterExec>().is_none());
+        assert!(pushed.plan.downcast_ref::<DataSourceExec>().is_some());
+
+        // Populate the dynamic filter with a BloomFilter containing keys {100, 300, 500}.
+        // Combined with `v >= 10`, only keys {300 (v=20), 500 (v=40)} should survive.
+        let mut bloom = SplitBlockBloomFilter::new(16);
+        bloom.insert_array(&Int64Array::from(vec![100_i64, 300, 500]))?;
+        let bloom_expr: Arc<dyn PhysicalExpr> = Arc::new(BloomFilterPhysicalExpr::new(
+            Arc::clone(&pushed.probe_key_expr),
+            Arc::new(bloom),
+        ));
+        pushed.dynamic_filter.update(bloom_expr)?;
+        pushed.dynamic_filter.mark_complete();
+
+        let ctx = Arc::new(TaskContext::default());
+        let batches = collect(pushed.plan, ctx).await?;
+
+        let mut keys: Vec<i64> = Vec::new();
+        for b in &batches {
+            let k_arr = b
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("expected Int64Array for projected col 0");
+            keys.extend(k_arr.values().iter().copied());
+        }
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            vec![300, 500],
+            "expected Parquet RowFilter to apply both static predicate and BloomFilter"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn blocking_semi_join_parquet_pushdown_traces_aliased_column_and_round_trips_proto()
+    -> ExecutionResult<()> {
+        use datafusion::arrow::array::Int64Array;
+        use datafusion::datasource::listing::PartitionedFile;
+        use datafusion::datasource::object_store::ObjectStoreUrl;
+        use datafusion::datasource::physical_plan::{FileGroup, FileScanConfigBuilder};
+        use datafusion::physical_expr::Partitioning;
+        use datafusion::physical_plan::joins::PartitionMode;
+        use datafusion_proto::protobuf::PhysicalPlanNode;
+        use prost::Message;
+
+        use crate::proto::{
+            encode_remote_physical_plan, proto_to_physical_plan_with_dynamic_filters,
+        };
+
+        // Build scan: column `k`.
+        let build_schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
+        let build_scan = DataSourceExec::from_data_source(
+            FileScanConfigBuilder::new(
+                ObjectStoreUrl::local_filesystem(),
+                Arc::new(ParquetSource::new(Arc::clone(&build_schema))),
+            )
+            .with_file_group(FileGroup::new(vec![PartitionedFile::new(
+                "build.parquet",
+                1024,
+            )]))
+            .build(),
+        ) as Arc<dyn ExecutionPlan>;
+        let build_rep = Arc::new(RepartitionExec::try_new(
+            build_scan,
+            Partitioning::Hash(vec![col("k", &build_schema)?], 2),
+        )?) as Arc<dyn ExecutionPlan>;
+
+        // Probe Parquet table has columns `[pad, b, k]` with `pushdown_filters = true`,
+        // projects `[1]` (`b`), and a ProjectionExec aliases `b@0 AS k`.
+        // The Bloom filter MUST target file column `b@1`, NOT file column `k@2`!
+        let probe_table_schema = Arc::new(Schema::new(vec![
+            Field::new("pad", DataType::Utf8, false),
+            Field::new("b", DataType::Int64, false),
+            Field::new("k", DataType::Int64, false),
+        ]));
+        let probe_scan = DataSourceExec::from_data_source(
+            FileScanConfigBuilder::new(
+                ObjectStoreUrl::local_filesystem(),
+                Arc::new(
+                    ParquetSource::new(Arc::clone(&probe_table_schema)).with_pushdown_filters(true),
+                ),
+            )
+            .with_file_group(FileGroup::new(vec![PartitionedFile::new(
+                "probe.parquet",
+                100 * 1024 * 1024,
+            )]))
+            .with_projection_indices(Some(vec![1]))?
+            .build(),
+        ) as Arc<dyn ExecutionPlan>;
+        let probe_aliased = Arc::new(ProjectionExec::try_new(
+            vec![(
+                Arc::new(Column::new("b", 0)) as Arc<dyn PhysicalExpr>,
+                "k".to_string(),
+            )],
+            probe_scan,
+        )?) as Arc<dyn ExecutionPlan>;
+        let probe_aliased_schema = probe_aliased.schema();
+        let probe_rep = Arc::new(RepartitionExec::try_new(
+            probe_aliased,
+            Partitioning::Hash(vec![col("k", &probe_aliased_schema)?], 2),
+        )?) as Arc<dyn ExecutionPlan>;
+
+        let join = Arc::new(HashJoinExec::try_new(
+            build_rep,
+            probe_rep,
+            vec![(col("k", &build_schema)?, col("k", &probe_aliased_schema)?)],
+            None,
+            &JoinType::Inner,
+            None,
+            PartitionMode::Partitioned,
+            NullEquality::NullEqualsNothing,
+            false,
+        )?) as Arc<dyn ExecutionPlan>;
+
+        let mut graph = JobGraph::try_new(join, blocking_storage_graph_options())?;
+        let extra_edges = plan_blocking_semi_join_filters(&mut graph, 0);
+        assert_eq!(extra_edges.len(), 1, "expected 1 Bloom filter edge");
+        let (build_stage, probe_stage) = extra_edges[0];
+
+        // Build stage must hold a RuntimeFilterCollectExec targeting `b@1` in probe_table_schema.
+        let collect_exec = graph.stages()[build_stage]
+            .plan
+            .downcast_ref::<RuntimeFilterCollectExec>()
+            .expect("expected RuntimeFilterCollectExec on build stage");
+        assert_eq!(collect_exec.specs().len(), 1);
+        let spec = &collect_exec.specs()[0];
+        let spec_col = spec
+            .probe_key_expr
+            .downcast_ref::<Column>()
+            .expect("expected Column probe_key_expr");
+        assert_eq!(spec_col.name(), "b");
+        assert_eq!(spec_col.index(), 1);
+        assert_eq!(spec.probe_schema.fields().len(), 3);
+
+        // Probe stage must have the filter inside ParquetSource (no outer FilterExec) and
+        // survive remote proto round-trip + DynamicFilterRegistry BloomFilter update.
+        let probe_plan = Arc::clone(&graph.stages()[probe_stage].plan);
+        let mut saw_filter_exec = false;
+        let _ = probe_plan.apply(|n| {
+            if n.downcast_ref::<FilterExec>().is_some() {
+                saw_filter_exec = true;
+            }
+            Ok(TreeNodeRecursion::Continue)
+        });
+        assert!(
+            !saw_filter_exec,
+            "expected Bloom filter pushed into ParquetSource rather than outer FilterExec"
+        );
+
+        let ctx = TaskContext::default();
+        let codec = RemoteExecutionCodec;
+        let bytes = encode_remote_physical_plan(&codec, probe_plan)?;
+        let proto = PhysicalPlanNode::decode(bytes.as_slice())
+            .map_err(|e| ExecutionError::InvalidArgument(e.to_string()))?;
+        let (decoded_plan, decoded_filters) =
+            proto_to_physical_plan_with_dynamic_filters(&ctx, &codec, &proto)?;
+        let extracted = extract_plan_dynamic_filters(&decoded_plan, decoded_filters);
+        let consumer_df = extracted
+            .consumers
+            .get(&spec.filter_id)
+            .expect("decoded ParquetSource consumer dynamic filter should be extracted");
+
+        let mut bloom = SplitBlockBloomFilter::new(16);
+        bloom.insert_array(&Int64Array::from(vec![42_i64]))?;
+        let bloom_expr: Arc<dyn PhysicalExpr> = Arc::new(BloomFilterPhysicalExpr::new(
+            Arc::clone(&spec.probe_key_expr),
+            Arc::new(bloom),
+        ));
+        let payload = encode_dynamic_filter_update(&codec, &bloom_expr, &spec.probe_schema, true)?;
+        let registry = DynamicFilterRegistry::default();
+        registry.register_consumer(
+            JobId::from(99),
+            spec.filter_id,
+            Arc::clone(consumer_df),
+            &ctx,
+            &codec,
+        )?;
+        registry.apply_remote_update(JobId::from(99), spec.filter_id, payload, &ctx, &codec)?;
+
+        assert!(consumer_df.is_complete());
+        let current = consumer_df.current()?;
+        assert!(
+            current.downcast_ref::<BloomFilterPhysicalExpr>().is_some(),
+            "expected decoded ParquetSource consumer to hold BloomFilterPhysicalExpr, got {current}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn parquet_pushdown_falls_back_when_disabled_or_partition_column_or_limited_or_type_mismatch()
+    -> ExecutionResult<()> {
+        use datafusion::datasource::object_store::ObjectStoreUrl;
+        use datafusion::datasource::physical_plan::FileScanConfigBuilder;
+        use datafusion::datasource::table_schema::TableSchema;
+
+        let file_schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
+        let part_fields = vec![Arc::new(Field::new("p", DataType::Int64, false))];
+        let table_schema = TableSchema::builder(Arc::clone(&file_schema))
+            .with_table_partition_cols(part_fields)
+            .build();
+
+        // 1. pushdown_filters = false -> must NOT push into ParquetSource.
+        let disabled_source =
+            Arc::new(ParquetSource::new(table_schema.clone()).with_pushdown_filters(false));
+        let disabled_scan = DataSourceExec::from_data_source(
+            FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), disabled_source).build(),
+        ) as Arc<dyn ExecutionPlan>;
+        assert!(try_push_filter_into_parquet_source(disabled_scan, 0, &DataType::Int64).is_none());
+
+        // 2. pushdown_filters = true, but column `p` (index 1) is a Hive partition column ->
+        //    must NOT push into ParquetSource, while file column `k` (index 0) succeeds.
+        let enabled_source = Arc::new(ParquetSource::new(table_schema).with_pushdown_filters(true));
+        let enabled_scan = DataSourceExec::from_data_source(
+            FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), enabled_source).build(),
+        ) as Arc<dyn ExecutionPlan>;
+        assert!(
+            try_push_filter_into_parquet_source(Arc::clone(&enabled_scan), 1, &DataType::Int64)
+                .is_none()
+        );
+        assert!(
+            try_push_filter_into_parquet_source(Arc::clone(&enabled_scan), 0, &DataType::Int32)
+                .is_none(),
+            "type mismatch must fall back to FilterExec"
+        );
+        assert!(try_push_filter_into_parquet_source(enabled_scan, 0, &DataType::Int64).is_some());
+
+        // 3. DataSourceExec with limit -> Parquet pushdown must refuse (so it falls back to
+        //    outer FilterExec after the limit), while trace_column_to_data_source still succeeds.
+        let limited_source =
+            Arc::new(ParquetSource::new(Arc::clone(&file_schema)).with_pushdown_filters(true));
+        let limited_scan = DataSourceExec::from_data_source(
+            FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), limited_source)
+                .with_limit(Some(10))
+                .build(),
+        ) as Arc<dyn ExecutionPlan>;
+        assert!(trace_column_to_data_source(&limited_scan, 0).is_some());
+        assert!(try_push_filter_into_parquet_source(limited_scan, 0, &DataType::Int64).is_none());
         Ok(())
     }
 }
