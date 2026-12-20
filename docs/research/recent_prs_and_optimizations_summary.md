@@ -113,10 +113,20 @@ SQL / Spark Connect 请求
 - **改动文件与行数**：
   - `crates/sail-execution/src/stream/storage/core.rs`：**`+326 / -29`**（核心实现 ~75 行 + 回归单测 ~250 行）
 
-#### 问题是什么 & Root Cause
-在使用 Storage Shuffle（把 Shuffle 中间数据写入本地盘或 S3/GCS 对象存储）时，`StorageStreamSink` 会把 `RecordBatch` 通过 Arrow IPC `StreamWriter` 编码到内存里的 `Vec<u8>` 缓冲区，直到达到 `max_file_size` 才 flush 到对象存储。
+#### 先听一个 2 分钟的故事（假设听众完全不懂 Sail / DataFusion）
 
-问题在于：这个 `Vec<u8>` 缓冲**完全没有向 DataFusion 的 `MemoryPool` 申请预留（`MemoryReservation`）**。在高并发多分区（例如 64 个输出 channel 同时写，每个缓冲数 MB）或者单批非常大时，Shuffle 写缓冲会在 `MemoryPool` 毫不知情的情况下悄悄吃掉大量堆内存，绕过内存限额与 spill 机制，最终直接触发 OS OOM Killer。
+> **一句话定位**：给“绕开账本偷偷花内存”的 Shuffle 写缓冲区补上记账，防止进程悄悄吃光内存被 Linux OOM Killer 一刀秒杀。
+
+1. **前置背景：什么是 Shuffle 写缓冲 & `MemoryPool`？**
+   - 分布式计算做完过滤或聚合后，需要把数据按分区重新洗牌（Shuffle）发给下一阶段。在 Storage Shuffle 模式下，Worker 会把中间结果先攒在内存里的字节数组（`Vec<u8>`）里，攒够 128 MiB 再整块写到 S3/本地盘。
+   - 为了防止机器内存爆掉，引擎里有一本“全进程统一内存账本”（`MemoryPool`）：任何算子要占内存，必须先向账本“申请额度”（`MemoryReservation`）；账本说没钱了，算子就该主动把数据落盘（Spill），而不是硬撑到被操作系统直接杀掉。
+2. **问题出在哪？（64 个部门偷偷用私房钱）**
+   - 之前 Storage Shuffle 的写缓冲**压根没接入这本账本**！一个 Task 同时开 64 个输出通道往外写，每个通道悄悄攒几十 MB，整个进程瞬间多出好几个 GB 的“黑户内存”。账本还以为内存很宽裕，结果 Linux 内核直接弹出 OOM Killer 把整个 Worker 进程干掉了。
+3. **怎么修的？**
+   - 给每个 `StorageStreamSink` 绑定一个专属的记账凭证 `MemoryReservation`：每写入一批数据，按底层的 `Vec::capacity()`（真实占用的堆空间，而不是 `len()`）向账本更新额度；连最后写完文件尾标（`finish()` 可能触发 `Vec` 倍增扩容）的那一步也严格记账；一旦超限或出错/取消，立刻清空缓冲并把额度归零。
+
+> **面试 30 秒口述版（STAR）**：
+> “我们在高并发 Storage Shuffle 场景下遇到 Worker 无预警被 OS OOM Kill。排查发现 Shuffle 写端的内存缓冲 `Vec<u8>` 没有向 DataFusion 的 `MemoryPool` 记账，64 路并发写会在账本不知情下吃掉数 GB 堆内存。我把写缓冲全面接入 `MemoryReservation`，按 `Vec::capacity()` 精确记账并在 `write`、`finish()` 扩容以及异常/Drop 路径上做到零泄漏释放。PR #3323 已通过 18/18 CI 检查并获 Copilot Approval。”
 
 #### 修复前 vs 修复后：核心代码改动精讲
 **修复前**：`StorageStreamSink` 直接把 Arrow IPC `StreamWriter<Vec<u8>>` 写进裸内存缓冲区，写满 `max_file_size`（默认 128 MiB）后一次性 `store.put()`，整个过程完全绕过 `MemoryPool`。
@@ -197,10 +207,20 @@ StorageStreamManager::create_stream()
   - `crates/sail-physical-optimizer/src/join_reorder/reconstructor.rs`：**`+41 / -13`**
   - 合计：3 files, **`+447 / -84`**
 
-#### 问题是什么 & Root Cause
-Sail 的基于代价的 DP Join Reorder 优化器（`crates/sail-physical-optimizer/src/join_reorder/`）之前在构建 Join Graph 时，**只识别 `HashJoinExec`**。
+#### 先听一个 2 分钟的故事（假设听众完全不懂 Sail / DataFusion）
 
-当用户关闭 `prefer_hash_join`（`prefer_hash_join = false`）或计划中出现 `SortMergeJoinExec` 时，`GraphBuilder` 会把 `SortMergeJoinExec` 当成不透明的边界叶子（region boundary），导致整个多表 Join 区域完全无法重排，严重劣化多表大查询的执行计划。
+> **一句话定位**：多表 Join 时，先把小表连起来再连大表能快几十倍；但以前 Sail 的“自动排兵布阵”优化器只认识 HashJoin，一遇到 SortMergeJoin 就直接罢工。
+
+1. **前置背景：什么是 Join Reorder（多表连接重排）？**
+   - 假设 SQL 要连 5 张表：A（10 亿行）⋈ B（10 亿行）⋈ C（100 行）。如果傻傻按 SQL 书写顺序先算 A ⋈ B，中间结果可能膨胀到几十亿行；但如果优化器用动态规划（DP）重新排个顺序，先算 A ⋈ C，结果瞬间缩成 100 行，再连 B 就快如闪电。
+2. **问题出在哪？（导航软件只认识汽车，不认识货车）**
+   - 数据库里 Join 有两种常见做法：**HashJoin**（建内存哈希表，快但大表容易爆内存）和 **SortMergeJoin（SMJ）**（先排序再归并，支持落盘不爆内存）。
+   - Sail 的 DP 重排优化器（`join_reorder`）之前写死只识别 `HashJoinExec`。一旦用户为了防 OOM 关闭了 `prefer_hash_join = false`（让引擎改用 SMJ），重排优化器看到 `SortMergeJoinExec` 就当成“不认识的黑盒”，直接放弃重排——5 张表按原始烂顺序硬跑，性能惨不忍睹！
+3. **怎么修的？**
+   - 让构图器同时识别 `Inner` 类型的 `HashJoinExec` 和 `SortMergeJoinExec`（并严格保留列投影映射 `projection`，防列错位）；排完最优顺序重建计划时，如果用户设了 `prefer_hash_join = false`，就老老实实重建成 `SortMergeJoinExec`（绝不偷偷改回易 OOM 的 HashJoin），再交给下游规则自动插排序。
+
+> **面试 30 秒口述版（STAR）**：
+> “Sail 的基于代价的 DP Join Reorder 之前只支持 `HashJoinExec`，导致用户在防 OOM 切换成 `SortMergeJoinExec` 后多表重排完全失效。我扩展了 Join Graph 构建器和计划重建器以原生支持 `Inner` SMJ，并在双模型 Review 中修复了子 SMJ 带 `projection` 时列索引错位、以及重建时违背 `prefer_hash_join=false` 的两个严重缺陷，120/120 单测全绿。”
 
 #### 所处优化流水线位置 & 核心代码改动精讲
 在 `crates/sail-physical-optimizer/src/lib.rs` 的物理优化流水线中：
@@ -345,16 +365,23 @@ EliminateConstantJoin → [JoinReorder (本 PR)] → JoinSelection → SelectLar
 - **改动文件与行数**：
   - `crates/sail-execution/src/driver/job_scheduler/adaptive.rs`：**`+57 / -1`**（核心修复 ~15 行 + 回归单测 ~42 行）
 
-#### 问题是什么 & Root Cause（Slot 配置与 AQE 的隐蔽耦合）
-在 TPC-DS SF100 的 Storage Shuffle + AQE 基准测试中，开启 AQE 后 `q15`、`q31`、`q23`、`q67`、`q68` 等 5 条查询反而比不开 AQE **慢了 46%**（总耗时从 57.12s 劣化到 83.46s）。
+#### 先听一个 2 分钟的故事（假设听众完全不懂 Sail / DataFusion）
 
-**核心工作流与两层叠加根因**：
-在 Storage Shuffle 下，当 Join 两侧的上游 Blocking Merge Stage 全部落盘后，Driver 的 `adaptive.rs` 会依次执行：① **Coalesce（合并小分区）** → 把 probe 侧原本 `partitions = 64` 个小分区合并成更少的 `n` 个分区；② **Convert to Broadcast Join** → 若一侧小表很小，把 `HashJoinExec(Partitioned)` 动态改写成 `HashJoinExec(CollectLeft)` 广播 Join。
-问题出在两层叠加：
-1. **高 Slot 导致 Coalesce 失效**：在高槽位配置下（如 `4 Workers × 256 Slots = 1024 总槽位`），AQE 默认 `adaptive_coalesce_min_partitions = 1024`，为了保住分区数不被合得太少，`effective_target_partition_bytes` 被硬压到 `1 MiB`，导致 `q15`/`q31` 的 probe 侧一个分区都合并不动，依然保持 `n = 64` 个任务；
-2. **原地转广播引发 64× 读/建表放大**：即便 probe 侧根本没合并（`n == 64`），`convert_to_broadcast_join` 依然只判断 `small_total <= broadcast_join_threshold_bytes`（例如小表 5 MB <= 10 MB），强行把已经 Hash 分区好的 `Partitioned` 改成 `CollectLeft` 广播！
-   - **原来（Partitioned）**：64 个任务各自只读小表的 **1/64**（总计 64 次 GET，建 1 份总哈希表）；
-   - **错误转成广播后（CollectLeft）**：64 个任务每个都要去对象存储读完整小表的**全部 64 个分区**（`64 × 64 = 4,096` 次 LIST + >= 4,096 次 GET）并建 64 份完整哈希表——**任务数零减少，却凭空制造 64 倍读放大与建表放大**！
+> **一句话定位**：开启自适应查询优化（AQE）后反而变慢 46%——因为把“原本各读 1/64 的小表”原地改成了“64 个任务每人读完整份”，白白制造了 64 倍读放大。
+
+1. **前置背景：AQE 运行时转 Broadcast Join 本来是干嘛的？**
+   - 在分布式 Join 里，如果两张表都已经按 Key 切成 64 份落盘了，正常做法是 64 个 Task 一对一配对（Task 0 只读左表第 0 份和右表第 0 份）。
+   - AQE 的妙招是：等上游落盘完，如果发现**大表其实很小**，就把大表的 64 个小任务合并成比如 4 个任务，同时把小表**广播**给这 4 个任务——任务数从 64 降到 4，调度开销大降！
+2. **为什么开启 AQE 反而慢了 46%？（搬家公司少搬了一趟，结果把家具复印了 64 份）**
+   - 我们集群配了高并发槽位（`4 Worker × 256 Slots = 1024`），AQE 怕把任务合太少让机器闲着，结果把大表**一个任务都没合并掉，依然是 64 个任务**！
+   - 但代码没检查“任务数到底减没减少”，只要小表 ≤ 10 MB 就强行把 `Partitioned` 改成 `Broadcast`：
+     - **改之前**：64 个任务每人只读小表的 **1/64**（总共 64 次对象存储读，建 1 份总哈希表）；
+     - **改之后**：64 个任务**没少一个**，但每个任务都要去把小表的**全部 64 份**全读一遍并各自建完整哈希表——总计 `64 × 64 = 4,096` 次读 + 64 份哈希表，**零收益却凭空放大 64 倍！**
+3. **怎么修的？**
+   - 加上两道常识护栏：① 没真正减少大表任务数（`n >= partitions`）绝不原地转广播；② 广播总放大体积（`小表大小 × 份数`）不能超过广播阈值。
+
+> **面试 30 秒口述版（STAR）**：
+> “开启 AQE 后我们在 TPC-DS SF100 的 5 条查询上观察到 46% 的性能回退。定位发现高 Slot 配置导致 Coalesce 没能减少 probe 任务数（仍为 64 个），而 AQE 仍把已分区的 Join 原地转成 Broadcast，造成 64 倍对象存储读放大和哈希表重复构建。我增加了‘必须减少任务数’与‘放大后总体积受限’两道门槛，这 5 条查询从 83.5s 降至 53.2s（快 36.2%，反超无 AQE 基线 6.8%）。”
 
 #### 修复前 vs 修复后：核心代码改动精讲
 在 `crates/sail-execution/src/driver/job_scheduler/adaptive.rs` 的 `convert_to_broadcast_join` 中加上两道硬性门槛（配合第 13 节后续进一步升级为按 Worker 数核算）：
@@ -410,8 +437,20 @@ if small_total.saturating_mul(n as u64) > options.broadcast_join_threshold_bytes
   - `crates/sail-execution/src/task_runner/actor/handler.rs`：**`+7 / -2`**
   - 合计：5 files, **`+629 / -5`**
 
-#### 问题是什么 & Root Cause
-当一个 Broadcast Join Stage 在单个 Worker 上并发运行 `T` 个 Task（例如 16 个 probe 分区跑在同一个 Worker 进程内）时，原先每个 Task 都独立调用 `StorageStreamManager::fetch_stream`，导致同一个 Worker 对同一份只读广播流重复执行 **`T` 次 `LIST` + `T` 次 `GET` + `T` 次 Arrow IPC 解码**，在 S3/GCS 对象存储上既拖慢延迟又容易撞到 API QPS 限流。
+#### 先听一个 2 分钟的故事（假设听众完全不懂 Sail / DataFusion）
+
+> **一句话定位**：同一台机器上的 16 个任务都需要同一份广播小表——与其 16 个人各自跑一趟 S3 下载并解压，不如派 1 个人去拿回来放在办公室公共桌上大家直接用。
+
+1. **前置背景：什么是广播小表读放大？**
+   - 做 Broadcast Join 时，小表会被“广播”给所有大表分区的任务。在一个 4 节点集群、64 分区的查询里，单个 Worker 进程上往往同时跑着 16 个大表任务，它们都需要读**完全一模一样**的这份小表文件。
+2. **问题出在哪？（16 个同事各自点同一份外卖）**
+   - 之前每个 Task 都当自己是孤岛，各自去 S3/本地存储发起一次 `LIST`、一次 `GET` 和一次 Arrow IPC 解码。同一台 Worker 上并发跑 `T` 个 Task，就会产生 `T` 倍对象存储 API 请求与 `T` 倍解码 CPU，在云对象存储上极易撞到 QPS 限流。
+3. **怎么修的？（带“取消隔离”的 Singleflight 缓存）**
+   - 在 Worker 进程内加一层 `StorageBroadcastCache`：第一个来的 Task 负责去拉取并解码，其他并发兄弟 Task 全部 `.await` 同一个 `Shared` Future，直接共享解码后的 `Arc<Vec<RecordBatch>>`——`T` 次拉取瞬间压成 **1 次**！
+   - **最妙的并发细节（取消隔离）**：拉取任务跑在独立的 `tokio::spawn` 上，哪怕“第一个派去拿外卖的同事”中途被取消了（比如推测执行杀掉了慢任务），后台拉取依然继续完成，不会害得后面等着的 15 个兄弟白等重来；超大流（>64 MiB）负缓存直接回退流式读；Job 结束时立刻释放全部缓存。
+
+> **面试 30 秒口述版（STAR）**：
+> “在 Broadcast Join 场景下，同一 Worker 上的 `T` 个并发 Task 会重复对同一广播流发起 `T` 次对象存储 LIST/GET 和 Arrow 解码。我在 Worker 侧设计了基于 `Shared<BoxFuture>` + 独立 `tokio::spawn` 的取消隔离 Singleflight 缓存 `StorageBroadcastCache`，将 `T` 次拉取合并为 1 次，并用 `Arc::ptr_eq` 防陈旧任务竞态、单条超限负缓存和 Job 级生命周期清理。已干净 rebase 到最新 `upstream/main` 且单测/Clippy 全绿。”
 
 #### 修复前 vs 修复后：核心代码改动与 Singleflight 协同流程
 **修复前**：`TaskStreamAccessor` 打开输入流时没有把 `replicated` 标志传给 `StorageStreamManager::fetch_stream`，导致同一 Worker 上并发运行的 `T` 个广播 Task 各自独立发起 `LIST` + `GET` + Arrow IPC 解码。
@@ -515,11 +554,22 @@ TaskInput.replicated (Driver 生成 TaskDefinition 时标记广播输入)
 - **所在文件**：`crates/sail-execution/src/driver/job_scheduler/adaptive.rs`（`+347 / -70`）
 - **定位**：对应架构演进文档中的「阶段三：长期架构演进 — 第 6 项」，是实现“大 Join 默认走可 spill 的 SMJ 避免 OOM、运行时若发现一侧变小则动态转为 Broadcast HashJoin”的关键执行层闭环。
 
-#### 问题是什么 & Root Cause
-`adaptive.rs` 之前只识别 `HashJoinExec(Partitioned)`。当查询使用 `SortMergeJoinExec`（例如设置 `optimizer.prefer_hash_join = false` 或未来由代价模型为大表 Join 选择 SMJ）时：
-1. 即使运行时经过过滤后某一侧 Shuffle 输出只有几百 KB，AQE 也无法把它转成 Broadcast HashJoin；
-2. `SortMergeJoinExec` 两侧还挂着 `EnsureRequirements` 插入的 `SortExec`，白白支付 O(N log N) 的排序开销；
-3. AQE 的 Skew Join 拆分也无法作用于 `SortMergeJoinExec`。
+#### 先听一个 2 分钟的故事（假设听众完全不懂 Sail / DataFusion）
+
+> **一句话定位**：大表 Join 怕爆内存，编译期只能保守选慢但稳的“先排序再归并”（SMJ）；运行时发现过滤后其实一边很小，AQE 立刻在半路把它换回免排序的“广播 HashJoin”，两头兼得！
+
+1. **前置背景：为什么大表 Join 有“快 vs 稳”的两难？**
+   - **SortMergeJoin（SMJ）**：两边先按 Key 排序再拉链归并，支持写磁盘绝不 OOM，但双侧排序是 O(N log N)，比较慢。
+   - **Broadcast HashJoin（BHJ）**：小表放内存建哈希表，大表扫一遍就完事，零排序，快 2× 以上！
+   - 问题是编译期估算经常不准：过滤前觉得有 10 GB（不敢走广播，保守选了 SMJ），结果实际跑完过滤后落盘一看——**只有 500 KB**！
+2. **问题出在哪？（AQE 以前只认 HashJoin，不认 SMJ）**
+   - 以前 `adaptive.rs` 只会对 `HashJoinExec(Partitioned)` 做运行时转广播。如果计划选的是 `SortMergeJoinExec`，哪怕小表落盘后只有 500 KB，AQE 也视而不见，白白花大力气把大表和小表各自排一遍序；而且数据倾斜拆分（Skew Join）也不支持 SMJ。
+3. **怎么修的？（运行时原地替换 + 剥离排序 + 4 道安全护栏）**
+   - 上游落盘拿到真实字节数后，如果发现一侧足够小，AQE 直接把 `SortMergeJoinExec` 原地替换成 `HashJoinExec(CollectLeft)`，并把两侧多余的 `SortExec` 整棵剥掉！
+   - **关键安全护栏**：剥掉排序前必须确认上方没有依赖排序的算子——不能剥掉带 `LIMIT` 的 Top-K 排序、不能破坏有序流式聚合（`AggregateExec` 必须是无序 `Linear`）、不能破坏最终结果的 `SORT BY`。同时顺手打通了 SMJ 的倾斜分区拆分。
+
+> **面试 30 秒口述版（STAR）**：
+> “为了在防 OOM 和高性能之间取得平衡，我扩展了 Sail 的 AQE 框架，支持在运行时将 `SortMergeJoinExec` 动态转为广播 `HashJoinExec(CollectLeft)` 并剥离双侧 `SortExec`，同时解锁了 SMJ 的 Skew Join 拆分。过程中专门加了 Top-K 排序、有序 Partial 聚合和终态 `SORT BY` 三道正确性护栏。在 TPC-DS SF100 全量 99q 实测中，将 SMJ 模式下总耗时从 952s 降至 743s（-21.9%，省 209 秒，0 偏差）。”
 
 #### 修复前 vs 修复后：核心代码改动与算子树改写示意
 **修复前**：`adaptive.rs` 的 `find_partitioned_hash_join` 只认识 `HashJoinExec(Partitioned)`，遇到 `SortMergeJoinExec` 直接放弃。
@@ -608,8 +658,24 @@ TaskInput.replicated (Driver 生成 TaskDefinition 时标记广播输入)
   - `crates/sail-execution/src/task_runner/actor/{mod,core,handler}.rs` + `task_runner/mod.rs`：**`+8`**（在 `TaskRunnerActor` 挂载 `prepared_builds: Arc<PreparedHashBuildCache>` 并在 `handle_close_job` 调用 `close_job(job_id)`）
   - 合计：6 files, **`+853 / -11`**
 
-#### 问题是什么 & Root Cause
-即便有了 Worker 级 Broadcast Cache（消除了重复对象存储 I/O 与 Arrow 解码），同 Worker 上并发执行 `T` 个 probe 分区任务时，DataFusion 的 `HashJoinExec(CollectLeft)` 仍会在每个 Task 内**各自把相同的广播表重新构建 `T` 份完整的内存哈希表**，既浪费 `T` 倍 CPU，又占用 `T` 倍 `MemoryPool` 内存。
+#### 先听一个 2 分钟的故事（假设听众完全不懂 Sail / DataFusion）
+
+> **一句话定位**：PR 7 已经让同机 16 个任务共享一份广播数据（省了网络和解压），但它们仍各自把这份数据建了 16 遍一模一样的哈希表——本 PR 让它们**连内存里的哈希表也只建 1 份、16 个任务直接共享**！
+
+1. **前置背景：广播表拉下来之后还要干嘛？**
+   - 拿到小表数据后，`HashJoinExec` 必须先遍历小表、算出每个 key 的 Hash 值并塞进内存哈希表（Build 阶段），然后才能用大表去查（Probe 阶段）。
+   - 如果一台 Worker 上同时跑 16 个大表任务，即便小表已经缓存好了，16 个任务还是会各自花 CPU 建 **16 份完全相同的哈希表**，内存也白白占 16 份！
+2. **为什么不能直接建完塞进去？（一个极隐蔽的生命周期坑）**
+   - DataFusion 有个隐藏铁律：一旦你把建好的哈希表（`PreparedHashJoinBuild`）挂到 `HashJoinExec` 上，就**严禁**再调用 `with_new_children()` 修改它的子节点（直接报错）。
+   - 可偏偏 Sail 的链路追踪 `trace_execution_plan` 在任务启动时，会遍历整棵计划树、给每个节点套一层 `TracingExec`（恰好调用 `with_new_children()`）！
+3. **怎么修的？（拆成“两阶段异步准备” + 取消防泄漏守卫）**
+   - 把原本同步的任务准备拆成两阶段：
+     - **阶段 1（同步）**：反序列化计划 → 扫描符合条件的广播 Join 并编上稳定缓存键 → 替换 Shuffle 读 → **先包好 `TracingExec`**！
+     - **阶段 2（异步）**：去 Worker 级 `PreparedHashBuildCache` 查表（用 `OnceCell` 做 Singleflight，16 个并发任务只建 1 次、共享同一个 `Arc<PreparedHashJoinBuild>`）→ 挂载后再执行！
+   - 另外把未执行的 `ShuffleReadExec` 装进 `PendingReads` 的 RAII `Drop` 守卫，万一任务在阶段 1 和阶段 2 之间被取消，也能自动释放不泄漏流。
+
+> **面试 30 秒口述版（STAR）**：
+> “即便有 Broadcast Cache 消除重复下载，同 Worker 上并发执行 `T` 个广播 Join 任务仍会重复构建 `T` 份相同哈希表，浪费 `T` 倍 CPU 与内存。我在 Worker 侧实现了 `PreparedHashBuildCache` 共享 `Arc<PreparedHashJoinBuild>`，并将任务准备拆成两阶段异步流水线，先完成 `TracingExec` 包装再挂载共享哈希表以绕开 DataFusion 的 `with_new_children` 限制，同时用 `PendingReads` Drop 守卫消除取消路径的流泄漏。在 TPC-DS SF100 99q 中真实命中共享构建 83 次，0 报错。”
 
 #### 修复前 vs 修复后：核心代码改动与两阶段任务准备流水线
 **为什么不能简单在 `prepare_plan` 里直接挂哈希表？**
@@ -699,8 +765,21 @@ DataFusion 有一个隐藏顺序不变量：一旦 `HashJoinExec` 挂载了 `Pre
   - `crates/sail-session/src/session_factory/server.rs`：**`+4`**（透传配置到 `PhysicalOptimizerOptions`）
   - 合计：5 files, **`+644 / -0`**
 
-#### 问题是什么 & Root Cause
-之前只能二选一：全局 `prefer_hash_join=true`（中小查询快 2×，但 1 TB 级大表 Join 极易 OOM）或全局 `prefer_hash_join=false`（全走 SMJ，安全但中小查询慢 2×）。缺少按单个 Join 估算 build 侧字节数自动切换的机制。
+#### 先听一个 2 分钟的故事（假设听众完全不懂 Sail / DataFusion）
+
+> **一句话定位**：以前只能“全盘快但容易 OOM（全 HashJoin）”或“全盘稳但慢 2 倍（全 SMJ）”二选一；这条规则让引擎按每个 Join 的大小自动分流——小/中 Join 走 HashJoin 飙速度，超大 Join 自动切 SMJ 写盘保命。
+
+1. **前置背景：一刀切全局开关的痛点**
+   - 在一条包含 6 个 Join 的复杂 SQL 里，往往 5 个都是几十 MB 的小表连接，只有 1 个是几十 GB 的超大表连接。
+   - 以前只有一个全局开关 `prefer_hash_join`：开了，那 1 个超大 Join 把内存炸穿；关了，另外 5 个小 Join 全被迫排序，整体慢了一倍！
+2. **怎么修的？（按单个 Join 体积精准分流）**
+   - 新增一条物理优化规则 `SelectLargeSortMergeJoin`，精准卡在 `JoinSelection`（选完小表广播）之后、`OffsetSafeRequirements`（插重分区与排序）之前：
+     - 小表广播（`CollectLeft`）绝不碰；
+     - 只检查大表分区 Join（`Partitioned`）的较小一侧（左表 Build 侧）估算字节数：只要 `>= threshold`，就原地替换为支持落盘的 `SortMergeJoinExec`（并保留列投影），让下游规则自动插排序；
+     - 若缺乏统计信息或遇到 SMJ 不支持的特殊 Join 类型，优雅跳过保留原 HashJoin。
+
+> **面试 30 秒口述版（STAR）**：
+> “此前引擎只能通过全局开关在 HashJoin（快但 1 TB 级易 OOM）与 SortMergeJoin（稳但慢 2×）之间二选一。我新增了 `SelectLargeSortMergeJoin` 物理优化规则，基于单 Join 粒度的 Build 侧字节估算自动将超大分区 Join 切到可落盘 SMJ、保留中小 Join 走 HashJoin，并与运行时 AQE `SMJ→BHJ` 形成闭环，使 1 TB TPC-H SF1000 的 `q5/q8/q9` 在 64 GiB 内存硬限下 0 OOM 稳过。”
 
 #### 所处物理优化流水线位置 & 核心代码改动精讲
 这条新规则为什么**必须**插在 `lib.rs` 的正中间位置？看它的上下游邻居就瞬间明白：
@@ -777,9 +856,20 @@ DataFusion 有一个隐藏顺序不变量：一旦 `HashJoinExec` 挂载了 `Pre
 - **改动文件与行数**：
   - `crates/sail-execution/src/stream/storage/core.rs`：**`+546 / -69`**（单文件独立 PR，与 #3323 解耦，直接呼应上游 **Issue #2987** 及 `@linhr` 在 #3324 提出的 streaming read/write 方向）
 
-#### 问题是什么 & Root Cause
-1. **写端**：`StorageStreamSink` 原先在内存 `Vec<u8>` 中把所有 Arrow IPC 数据攒满 `max_file_size`（默认 128 MiB）后才整块 `store.put()`；64 个输出 channel 并发写时仅写缓冲峰值就可能占掉数 GB 堆内存。
-2. **读端**：`fetch_stream` 原先对每个 `part-*.arrow` 调用 `store.get(&location).await?.bytes().await?`，一次性把整个 128 MiB 对象全读入内存再交给 `StreamReader::try_new(Cursor::new(bytes), None)` 解码。
+#### 先听一个 2 分钟的故事（假设听众完全不懂 Sail / DataFusion）
+
+> **一句话定位**：以前 Shuffle 读写像“必须用卡车一次性拉完整车 128 MB 货再整车卸”，把内存撑爆；改成“传送带 5 MB 一小箱边装边发、读端边收边解码”，1 TB 查询峰值内存直降 37%！
+
+1. **前置背景：Storage Shuffle 为什么会吃掉几十 GB 内存？**
+   - **写端旧做法**：Worker 写 Shuffle 文件时，把所有数据先塞进一个内存 `Vec<u8>`，非要攒满 **128 MiB** 才一次性 `store.put()` 上传。64 个输出通道同时写，单写缓冲就能吃掉数 GB 堆内存！
+   - **读端旧做法**：下游读 Shuffle 文件时，一口气 `store.get().bytes()` 把整个 **128 MiB** 文件全读进内存，再整块丢给解码器！
+2. **核心洞察：Arrow IPC 天然支持“流式切片”！**
+   - Arrow IPC 流格式是纯顺序追加的（先写 Schema 头，再一帧帧追加 `RecordBatch`，最后写尾标），**永远不回头修改前面写过的字节**。
+   - 所以**写端**每攒够 `5 MiB` 就用 `std::mem::take` 把内存掏空，交给 S3/GCS 的 `MultipartUpload::put_part()` 发出去、立刻释放内存（小文件 <5 MiB 仍走单次 `put()`，零额外开销；出错或 Drop 自动 `abort()` 防孤儿分片）；
+   - **读端**换成 `into_stream()` + Arrow 60 非阻塞 `StreamDecoder`，网络/磁盘来一块字节就零拷贝喂进去，凑齐一个 `RecordBatch` 立刻吐给下游算子，内存占用从 128 MiB 压到几百 KB！
+
+> **面试 30 秒口述版（STAR）**：
+> “在 1 TB TPC-H 压测中，Storage Shuffle 原先整块缓冲 128 MiB 再 `put`、读端整块 `get().bytes()` 吃进内存导致峰值 RSS 高达 38 GiB。我利用 Arrow IPC 顺序追加特性，将写端改造成 5 MiB 分片的 Multipart 流式上传（小文件保留单次 `put`、异常/Drop 自动 `abort`），读端改为零拷贝 `into_stream()` + 非阻塞 `StreamDecoder` 增量解码，且保持 100% 标准 Arrow IPC 格式。实测 1 TB `q5` 峰值 RSS 直降 37%（38 GiB → 23.7 GiB）。”
 
 #### 修复前 vs 修复后：核心代码改动与零拷贝流式读写流程
 **为什么 Arrow IPC 可以「分段掏空缓冲区」做流式上传？**
@@ -862,11 +952,17 @@ Arrow IPC `StreamWriter<Vec<u8>>` 是纯顺序追加格式（先写 Schema 消�
   - `crates/sail-execution/src/driver/job_scheduler/core.rs` + `bench_support.rs`：补充测试构造字段 `broadcast_workers: 0`（保持旧测试按 task 数 `n` 行为不变）
   - 合计：4 files, **`+162 / -10`**
 
-#### 为什么需要这一步 & 核心代码改动（串联第 6、7、9 节的最后一块拼图）
-回顾前面三步的演进故事：
-- **第 6 节**为了防止 64 个 probe 任务把小表放大 64 倍，加了保守门槛 `small_total * n <= threshold`（按 Task 数 `n` 算）；
-- **第 7 节（Broadcast Cache）+ 第 9 节（共享 `PreparedHashJoinBuild`）**落地后，同一个 Worker 进程上无论跑 16 个还是 64 个 probe Task，广播表都**只从对象存储读 1 次、只在内存里建 1 份哈希表**！
-- 因此真实放大系数不再是任务数 `n`，而是集群里的 **Worker 数**！
+#### 先听一个 2 分钟的故事（假设听众完全不懂 Sail / DataFusion）
+
+> **一句话定位**：前面我们用 Broadcast Cache + 共享哈希表让同一台机器上的 16 个任务只读 1 次、只建 1 次表；现在 AQE 的成本账本也该更新——按“机器数（Worker 数）”算放大倍数，而不是按“任务数（Task 数）”虚算！
+
+- **串联第 6、7、9 节的最后一块拼图**：
+  - **第 6 节**为了防止 64 个任务把小表放大 64 倍，加了保守门槛 `小表 × 任务数 n <= 阈值`；
+  - **第 7 节（Broadcast Cache）+ 第 9 节（共享 `PreparedHashJoinBuild`）**落地后，同一台 Worker 进程上无论跑 16 个还是 64 个 Task，广播表都**只从对象存储读 1 次、只在内存里建 1 份哈希表**；
+  - 所以真实放大倍数从任务数 `n`（比如 32）降成了 `min(n, Worker 数)`（比如 4），整整放宽了 **8 倍**，释放出大量本该走广播的加速机会！
+
+> **面试 30 秒口述版（STAR）**：
+> “在 Worker 级 Broadcast Cache 和共享哈希表落地后，广播的实际内存与 I/O 放大倍数已从 Task 数降为 Worker 数。我将 AQE 的广播成本核算公式从 `small_total * n` 升级为 `small_total * min(n, broadcast_workers)`，同时保留了必须减少任务数的硬门槛，并补齐了 SMJ Skew Join 拆分回归单测（17/17 通过）。”
 
 **核心代码改动**：
 1. `DriverOptions::try_new` 按 `worker_max_count.max(worker_initial_count).max(1)` 填充 `AdaptiveCoalesceOptions.broadcast_workers`；
@@ -910,13 +1006,22 @@ Arrow IPC `StreamWriter<Vec<u8>>` 是纯顺序追加格式（先写 Schema 消�
 - **状态**：已合入 `dev`（经过 Claude Opus 5.5 跨模型 Review 并修复全部 6 项有效建议 + 45/45 单元测试 + 1 TB TPC-H SF1000 与 TPC-DS SF100 99q 全量实测验证）
 - **改动文件**：新增 2 个核心模块（`bloom_filter.rs`、`plan/runtime_filter_collect.rs`）+ 更新 17 个文件（`dynamic_filter.rs`、`topology.rs`、`state.rs`、`core.rs`、`adaptive.rs`、`preparation.rs`、`task_runner/actor/*`、`physical.proto`、`proto/codec.rs`、`Cargo.toml` 等）
 
-#### 问题背景：优化前是怎么工作的？为什么会失效？
-1. **旧机制（仅适用于 Pipelined Flight Shuffle）**：
-   - DataFusion 原生的 Join Dynamic Filter 由**下游 Join Stage（Stage C）的 `HashJoinExec`** 在建完哈希表后产出 `DynamicFilterPhysicalExpr`（通常是 Join Key 的 Min/Max 范围），再由 Sail 的 `DynamicFilterCoordinator` 通过 gRPC 反向推送给上游大表扫描 Stage（Stage B）的 `ParquetSource`。
-   - 这种「下游反推上游」只在 **Pipelined Shuffle** 下有效（Stage B 和 Stage C 并发运行，边扫边收过滤器）。
-2. **在 Blocking Storage Shuffle 下的两大硬伤**：
-   - **硬伤 1（阻塞屏障死锁/失效）**：在 Storage Shuffle 模式下，Sail 会在 Scan Stage 与 Join Stage 之间插入 `OutputMode::Blocking` 的 **Merge Stage**（落盘合并分区文件）。因此 Stage C（`HashJoinExec`）**必须等 Stage A（Build 端）和 Stage B（Probe 大表扫描）全部落盘完成后才能启动**！结果是 Stage B 在 Stage C 还没启动时就把 60 亿行 `lineitem` 全量扫完并写出 **101.9 GiB** 中间文件；同时旧协调器仍注册了这些跨 Blocking 不可达的过滤器，在 SF1000 `q5` 上直接引发 **600s 超时**。
-   - **硬伤 2（Min/Max 对均匀分布 Key 剪枝率为 0%）**：在 TPC-H 中，`o_orderdate` 与 `o_orderkey` 统计独立，`s_suppkey` / `p_partkey` 过滤后也均匀散落在全值域，单纯 Min/Max 几乎跳不过任何 Parquet RowGroup；但真正匹配的键往往只占 **0.7%–20%**（如 `q8` 的 `part` 仅 0.7%、`q5` 的 `supplier('AFRICA')` 仅 20%）。
+#### 先听一个 2 分钟的故事（假设听众完全不懂 Sail / DataFusion）
+
+> **一句话定位**：在落盘 Shuffle 架构下，传统“下游 Join 算完再反推上游扫描”的动态过滤完全失效；我们把过滤器的生产端**前移到小表落盘阶段**，用紧凑的 **Bloom Filter（布隆过滤器）** 在大表写盘 Shuffle 之前直接砍掉 **80%–99%** 的废数据，让 1 TB 查询直接快了 **2–3 倍**！
+
+1. **前置背景：什么是动态过滤（Runtime Filter），为什么旧机制在落盘 Shuffle 下“彻底失灵”？**
+   - 做 `小表 ⋈ 60 亿行大表` 时，如果能把小表里的有效 Key 提前发给大表扫描端，大表就能在读磁盘时直接把 95% 匹配不上的行扔掉，省掉 95% 的 Shuffle 写盘和网络传输。
+   - **旧机制为什么失灵（两道死穴）**：
+     1. **时间先后死穴**：DataFusion 原生动态过滤由**下游 Join 阶段**产出，再反向推给**上游大表扫描**。但 Storage Shuffle 是**阻塞落盘（Blocking）**的——大表必须先全部扫完并写盘，下游 Join 才会启动！等下游 Join 启动时，60 亿行大表早就全写完 102 GiB 磁盘了，黄花菜都凉了（甚至还引发了 `q5` 600s 超时）！
+     2. **Min/Max 范围死穴**：旧机制只推 `min <= key <= max`，可 TPC-H 里过滤后的小表 Key 均匀撒在全值域（min=1, max=1.5 亿），范围过滤几乎 **0% 剪枝率**！
+2. **我们的解法（对标 Spark DPP / Databricks Photon 的 Semi-Join Reduction）**：
+   - **前移生产端**：在小表扫描/Shuffle 落盘阶段（Stage A）顶部顺手挂一个轻量旁路算子 `RuntimeFilterCollectExec`，零额外 I/O 边写 Shuffle 边建一个 **256-bit 分块布隆过滤器（Split-Block Bloom Filter）**；
+   - **Driver 端 O(1) 增量合并**：64 个分区一汇报，Driver 立刻按位 OR 合并进**单份**位图（内存恒定 1×，而非 64×），若填充率 >85% 说明过滤不了什么，自动短路放弃不浪费探测 CPU；
+   - **DAG 调度加边 + 传递剪枝**：在任务 DAG 里加一条无环边 `小表 Stage A → 大表扫描 Stage B`，等小表几秒跑完、Driver 把合并好的 Bloom Filter 按 Worker 去重下发后，再启动大表扫描——**在写盘 Shuffle 之前直接扔掉 80%–99% 无效行**！甚至还能跨多表内连接传递（如 Q9 用 5% 选择性的 `part` 同时剪枝 277 GiB `lineitem` 和 47 GiB `partsupp`）！
+
+> **面试 30 秒口述版（STAR）**：
+> “在 Blocking Storage Shuffle 架构下，原生‘下游 Join 反推上游扫描’的动态过滤因阻塞屏障彻底失效，且 Min/Max 对均匀分布 Key 剪枝率为 0%，导致 1 TB TPC-H `q5/q8` 写出上百 GB 无效 Shuffle。我设计并实现了跨 Blocking Shuffle 的分布式 Semi-Join Bloom Filter 剪枝：将收集点前移至 Build Stage 旁路构建 256-bit Split-Block Bloom Filter，Driver 端 O(1) 增量 OR 合并并带 85% 饱和短路，通过无环 DAG 依赖边在 Probe 大表写盘前向量化剪枝，并支持多表内连接传递传播。实测 1 TB SF1000 `q8` 提速 **3.14×（538s→171s，写盘 -97%）**、`q5` **-65%（485s→172s）**、`q9` **-43%（537s→306s）**，TPC-DS 99/99 零偏差。”
 
 #### 优化后是怎么工作的？涉及哪些组件及端到端协同流程
 核心思路类似 Spark DPP / Databricks Photon / Velox 的 **Semi-Join Reduction**：**把动态过滤器的生产端从下游 Join Stage（Stage C）前移到 Blocking Build Stage（Stage A）**，在 Build 端写 Shuffle 时顺手构建紧凑的 **Split-Block Bloom Filter**，并在调度 DAG 中加一条无环边 `Stage A → Stage B`，让 Build 端先跑完、Driver 合并并下发全局 Bloom Filter 后再启动 Probe 大表扫描，在 **Shuffle 写盘之前** 直接砍掉 80%–99% 的无效行！
@@ -1033,10 +1138,19 @@ Arrow IPC `StreamWriter<Vec<u8>>` 是纯顺序追加格式（先写 Schema 消�
 - **状态**：已合入 `dev`
 - **涉及文件**：`crates/sail-common/src/config/application.rs`、`crates/sail-session/src/session_factory/server.rs`、`crates/sail-execution/src/stream/storage/core.rs`、`crates/sail-execution/src/task_runner/prepared_build.rs`、`driver/actor/{options,core}.rs`、`worker/actor/{options,core}.rs`、`task_runner/actor/{options,core}.rs`
 
-#### 为什么做这件事？（痛点与优化前的问题）
-此前有两处关键阈值需要拍脑袋写死或让用户手工填字节数：
-1. **HashJoin vs SortMergeJoin 切换阈值（第 10 节）**：`optimizer.sort_merge_join_threshold_bytes` 默认 `0`（关闭），用户根本不知道该设 `2 GiB`、`8 GiB` 还是 `20 GiB`——设小了中小查询变慢 2×，设大了大查询照样 OOM；
-2. **Worker 级广播缓存 & 共享哈希表缓存上限（第 7、9 节）**：`StorageBroadcastCache` 和 `PreparedHashBuildCache` 分别硬编码 `64 MiB` 单条 / `256 MiB` 总量，在 512 MiB 小容器里可能偏大，在 32–64 GiB 大内存 Worker 上又浪费了大量可用缓存空间。
+#### 先听一个 2 分钟的故事（假设听众完全不懂 Sail / DataFusion）
+
+> **一句话定位**：让用户自己填“多少 GB 切 SMJ”或写死“缓存 256 MB”都不现实——用户根本不知道该填多少！改成引擎**自动读取容器 cgroup / 物理内存**，按比例动态推导所有阈值，做到真正的开箱即用。
+
+1. **痛点在哪？（没人知道该填 `2 GiB` 还是 `20 GiB`）**
+   - 此前有两个地方高度依赖拍脑袋数字：① `sort_merge_join_threshold_bytes` 默认是 `0`（关闭），用户不知道该填多少——填小了中小查询慢 2 倍，填大了大查询照样 OOM；② Worker 的广播缓存和共享哈希表缓存写死 `64 MiB / 256 MiB`，放 512 MiB 小容器里太大，放 64 GiB 大机器上又太抠门。
+2. **怎么改的？（读 cgroup 内存 + 按集群/单机动态比例推导）**
+   - 复用容器内存感知（取 Linux cgroup `memory.max`、物理内存与 `MemoryPool` 上限的合理值，单机多 Worker 自动除以 Worker 数防超卖）：
+     - **SMJ 切换阈值**：默认自动取**集群总内存的 25%**（下限 256 MiB），用户若显式配置则优先尊重用户覆盖；
+     - **Worker 缓存预算**：每类缓存默认取 **Executor 内存的 5%**（夹紧在 `[64 MiB, 2 GiB]`），单条上限为总预算的 25%。
+
+> **面试 30 秒口述版（STAR）**：
+> “此前 SMJ 切换阈值和 Worker 缓存上限依赖用户手工调参或硬编码魔数，在不同规格容器下极易配置失配。我基于容器 cgroup 内存与 `MemoryPool` 配额设计了零魔数自动预算推导：自动按集群内存 25% 设定 SMJ 阈值、按 Executor 内存 5%（夹紧 64 MiB–2 GiB）设定缓存上限，并处理了单机多进程共享宿主机的防超卖切分。整个 1 TB TPC-H SF1000 22/22 通关全程零手工 SMJ 阈值调参。”
 
 #### 核心代码改动与自动推导公式（不看 diff 也能懂）
 复用 Sail 已有的 `sail_common::process_memory::available_memory()`（自动读取 Linux **cgroup v2 `memory.max`** / **cgroup v1 `memory.limit_in_bytes`** 与宿主机物理内存 `sysconf` 的最小值），在 `AppConfig` 上新增 4 个纯函数方法，全链路零手工配置自动生效：
@@ -1099,8 +1213,21 @@ AppConfig::effective_cluster_memory_bytes()
 - **详细设计文档**：[spillable_hash_join_design.md](./spillable_hash_join_design.md)
 - **涉及文件**：`crates/sail-physical-plan/src/spillable_hash_join.rs`（新增）、`crates/sail-physical-optimizer/src/spillable_hash_join.rs`（新增）、`crates/sail-physical-optimizer/src/lib.rs`、`crates/sail-common/src/config/application.{rs,yaml}`、`crates/sail-session/src/session_factory/server.rs`、`crates/sail-execution/proto/sail/plan/physical.proto`、`crates/sail-execution/src/proto/codec.rs`、`crates/sail-execution/src/driver/job_scheduler/adaptive.rs`、`crates/sail-execution/src/dynamic_filter.rs`、`crates/sail-execution/src/job_graph/mod.rs`、`crates/sail-physical-plan/src/shared_cte/blocking.rs`
 
-#### 为什么做这件事？（痛点与优化前的问题）
-DataFusion 56.0.0 的 `HashJoinExec` 至今不支持磁盘溢写（只有 `SortExec` 和 `GroupedHashAggregate` 支持 Spill）。即使我们已有第 10/15 节的自动 SMJ 切换，但在统计信息缺失或严重低估的场景（或单机 Local 跑 1 TB TPC-H SF1000 `q9` 时 8 亿行 `partsupp` 建表），一旦优化器选了 `HashJoinExec` 且 Build 端超过 `FairSpillPool` 配额，任务会直接报 `ResourcesExhausted` OOM 失败（此前 SF1000 `q9` 单机给到 **80 GiB** 仍然 OOM）。
+#### 先听一个 2 分钟的故事（假设听众完全不懂 Sail / DataFusion）
+
+> **一句话定位**：DataFusion 原生 `HashJoin` 至今不支持落盘，只要 Build 表稍微超出内存就直接 OOM 崩溃；我们给它穿了一层零侵入的“防弹外衣”——**内存放得下时 0 开销直跑原生 HashJoin，放不下时自动拆成 16 路 Grace Hash Join 写磁盘、遇到极端单键倾斜自动退化外部排序归并，1 TB Q9 峰值内存狂降 10 倍以上（80 GiB OOM → 7.34 GiB 稳过）！**
+
+1. **前置背景：为什么 HashJoin 容易 OOM，以及什么是 Grace Hash Join？**
+   - HashJoin 要把小表（Build 侧）整张塞进内存哈希表。如果统计信息低估了小表大小（比如以为 100 MB 实际 20 GB），内存瞬间炸穿！
+   - **Grace Hash Join 的经典思路（分而治之）**：既然一整锅饭吃不下，就用**全新的二级 Hash 种子**把小表和大表同时切分成 `K = 16` 个小桶写到临时磁盘文件里；接着**每次只把 1 个小桶读回内存**做 HashJoin，算完立刻删临时文件再算下一个桶——内存占用直接除以 16（还不够就递归再切 16 桶）！
+   - **万一遇到极端数据倾斜怎么办？**（比如 98% 的行 Key 都是 `NULL` 或同一个热点 ID，怎么 Hash 都落进同一个桶！）——检测到单桶占比 >90% 或达到最大递归深度时，自动只对该热点桶退化为单分区**外部 SortMergeJoin**，彻底杜绝死循环与 OOM！
+2. **工程上最漂亮的 3 个设计**：
+   - **零侵入放优化器末尾**：把改写规则放在物理优化器最末尾，前面几十条 DataFusion 原生规则看到的依然是标准 `HashJoinExec`，升级上游零冲突；
+   - **热路径零开销 + `ReclaimableStreamExec` 救火**：正常能放进内存的 Join 直接走原生 `HashJoinExec`（0 磁盘 I/O）；万一建表瞬间因并发抢内存突然报 `ResourcesExhausted`，靠延迟消费包装器把**尚未触碰的 Probe 流**无损收回，无缝切入 Grace Spill！
+   - **正交 Hash 种子**：绝不能复用上游 Shuffle 的 Hash 种子（否则所有行落进同一个桶！），每层递归乘上黄金比例常数生成正交种子，保证 16 桶绝对均匀。
+
+> **面试 30 秒口述版（STAR）**：
+> “DataFusion 原生 `HashJoinExec` 不支持磁盘溢写，一旦统计低估就必现 OOM（1 TB TPC-H Q9 单机给 80 GiB 仍 OOM）。我设计并实现了非侵入式的 `SpillableHashJoinExec`：正常内存充裕时零开销直跑原生 `HashJoinExec`；触发内存上限时通过 `ReclaimableStreamExec` 无损收回 Probe 流，切换为正交二级种子的 16 路递归 Grace Hash Join 落盘分桶；检测到 >90% 单键倾斜时自动对该桶退化外部 SMJ。实测 1 TB Q9 在 16 GiB 内存池下一次稳过，峰值 RSS 仅 **7.34 GiB（降超 10×）**，全量 TPC-DS 99/99 零偏差。”
 
 #### 核心架构与优化器位置（不看 diff 也能懂）
 1. **非侵入式封装 + 放在优化器最末尾**：
@@ -1152,24 +1279,34 @@ DataFusion 56.0.0 的 `HashJoinExec` 至今不支持磁盘溢写（只有 `SortE
 
 ### 17. Q18 逻辑优化攻关：`PushLeftSemiLeftAntiThroughJoin` 与 1 TB TPC-H SF1000 22/22 全量通关
 
-#### 为什么之前 Q18 是唯一一个 600 s 超时的查询？
-在 1 TB TPC-H SF1000 集群压测中，前面 21 条查询全部顺利跑通，唯独 **`q18` 每次都卡死在 600 s 超时**。拆开它的逻辑计划，根因一目了然：
-- **Q18 的 SQL 结构**：三张超大表做内连接（`customer` 1.5 亿行 ⋈ `orders` 15 亿行 ⋈ `lineitem` 60 亿行），外加一个极高选择性的 `IN` 子查询：
-  ```sql
-  o_orderkey IN (SELECT l_orderkey FROM lineitem GROUP BY l_orderkey HAVING SUM(l_quantity) > 300)
-  ```
-  在 SF1000 下，这个子查询只命中约 5.7 万个订单（过滤率 **>99.996%**）。
-- **之前发生了什么**：DataFusion 的 `DecorrelatePredicateSubquery` 把 `IN` 子查询去相关为一个 `LeftSemiJoin`，但这个 `LeftSemiJoin` **悬停在三表 Join 树的最顶端**：
-  ```text
-  LeftSemiJoin(o_orderkey = s_orderkey)
-    ├── InnerJoin(o_orderkey = l_orderkey)
-    │     ├── InnerJoin(c_custkey = o_custkey)
-    │     │     ├── TableScan: customer   (150M rows)
-    │     │     └── TableScan: orders     (1.5B rows)
-    │     └── TableScan: lineitem         (6.0B rows)
-    └── Subquery (HAVING SUM(l_quantity) > 300)  (~57K rows)
-  ```
-- 由于 DataFusion 缺少 Spark Catalyst 中的 **`PushLeftSemiLeftAntiThroughJoin`** 规则，优化器无法把顶层的 `LeftSemiJoin` 穿透两个 `InnerJoin` 下推到 `orders` 上！结果执行引擎不得不先对 1.5 亿 + 15 亿 + 60 亿行做两轮全量 Shuffle 和超大 Sort-Merge Join，最后才把 99.996% 的行全部丢弃，直接 600 s 超时。
+#### 先听一个 2 分钟的故事（假设听众完全不懂 Sail / DataFusion）
+
+> **一句话定位**：1 TB TPC-H 22 条查询里唯独 Q18 卡死 600 秒超时——因为它先傻傻把 **1.5 亿 + 15 亿 + 60 亿行三张超大表全连完**，最后才拿一个只命中 **5.7 万行**的 `IN` 子查询把 99.996% 的结果全扔掉！把这层过滤下推到最底层 `orders` 上后，Q18 从超时直接降到 281 秒，**1 TB 22/22 全量通关！**
+
+1. **前置背景：Q18 为什么会 600 秒超时？**
+   - Q18 的 SQL 是三张超大表内连接（`customer` 1.5 亿行 ⋈ `orders` 15 亿行 ⋈ `lineitem` 60 亿行），外加一个超级挑剔的条件：
+     ```sql
+     o_orderkey IN (SELECT l_orderkey FROM lineitem GROUP BY l_orderkey HAVING SUM(l_quantity) > 313)
+     ```
+     在 1 TB 数据里，这个 `IN` 子查询只命中约 **5.7 万个订单（过滤掉 99.996%！）**。
+   - **问题出在哪（过滤放到了最后一步）**：优化器把 `IN` 改写成了一个 `LeftSemiJoin`（半连接），但它**悬停在整个三表 Join 树的最顶端**：
+     ```text
+     LeftSemiJoin(o_orderkey = s_orderkey)         ◀── 只留 5.7 万行，却排在最后才执行！
+       ├── InnerJoin(o_orderkey = l_orderkey)
+       │     ├── InnerJoin(c_custkey = o_custkey)
+       │     │     ├── customer (1.5 亿行)
+       │     │     └── orders   (15 亿行)          ◀── 应该直接把 LeftSemi 贴到这里！
+       │     └── lineitem       (60 亿行)
+       └── Subquery (HAVING SUM > 313, ~5.7 万行)
+     ```
+   - 原本只要先过滤 `orders`（15 亿 → 5.7 万行），后面连 `customer` 和 `lineitem` 都是毫秒级小表连接；结果 DataFusion 缺少 Spark Catalyst 里的经典规则 `PushLeftSemiLeftAntiThroughJoin`，导致引擎先拿 76.5 亿行做两轮全量 Shuffle 和超大外部排序，最后才丢掉 99.996%，直接 600s 超时！
+2. **怎么修的？（自顶向下穿透下推 + 外连接语义守卫 + 防自连接回退护栏）**
+   - 新增逻辑优化规则 `PushLeftSemiLeftAntiThroughJoin`（紧跟在子查询去相关之后）：只要顶层 `LeftSemi`/`LeftAnti` 引用的列全属于下层 Join 的某一侧，就自顶向下连续穿透下推；
+   - **严格守卫外连接语义**：`Inner` 两侧皆可推、`Left` 只推左保留侧、`Right` 只推右保留侧、`Full` 严禁推；遇易变函数、歧义列、跨子表过滤一律跳过；
+   - **实测抓出的进阶护栏（防大表自连接倒退）**：在 TPC-DS 99q 回归中发现，若右侧是**未聚合大表**（如 `catalog_sales` 自半连接）而兄弟分支带高选择性维度过滤，无脑下推反而会先做未过滤大表自连接；加上“未聚合右侧不穿透带过滤兄弟”护栏后，既保住 Q18/TPC-DS `q24`/`q84` 的巨幅提速，又彻底消除了 `q16`/`q94`/`q95` 回退！
+
+> **面试 30 秒口述版（STAR）**：
+> “在 1 TB TPC-H SF1000 全量压测中，21/22 查询均已通过，唯独 Q18 600s 超时。剖析计划发现 DataFusion 缺少 Spark Catalyst 的 `PushLeftSemiLeftAntiThroughJoin` 规则，导致高选择性 `IN` 子查询（过滤率 >99.996%）悬停在三表 76 亿行 Join 顶端。我实现了该逻辑优化规则，严格校验了 `Inner/Left/Right/Full` 外连接语义和易变表达式边界，并通过 TPC-DS 99q 回归补齐了防未聚合大表自连接穿透维度过滤的选择性护栏。最终 Q18 从 **600s 超时降至 281.4s**（Shuffle 仅 4.6 MiB），达成 **1 TB TPC-H 22/22 全量通关**，且 TPC-DS 99q 整体提速 **8.5%（-50s，`q24` -87%、`q84` -92%）**。”
 
 #### 核心修复方案与规则编排位置
 我们在 `crates/sail-logical-optimizer/src/push_down_semi_anti_join.rs` 实现了 `PushLeftSemiLeftAntiThroughJoin`，并将其注册在 `default_optimizer_rules()` 中紧随 `DecorrelatePredicateSubquery` 之后：
