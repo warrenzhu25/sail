@@ -85,9 +85,10 @@ pub fn get_physical_optimizers(
     rules.push(Arc::new(JoinSelection::new()));
     rules.push(Arc::new(SelectSemiJoinBuildSide));
     if options.sort_merge_join_threshold_bytes > 0 {
-        rules.push(Arc::new(SelectLargeSortMergeJoin::new(
-            options.sort_merge_join_threshold_bytes,
-        )));
+        rules.push(Arc::new(
+            SelectLargeSortMergeJoin::new(options.sort_merge_join_threshold_bytes)
+                .with_skip_having_aggregates(options.enable_spillable_hash_join),
+        ));
     }
     rules.push(Arc::new(LimitedDistinctAggregation::new()));
     rules.push(Arc::new(correlation_cast::OptimizeCorrelationCasts));

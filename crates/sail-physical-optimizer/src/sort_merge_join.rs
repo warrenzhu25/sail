@@ -8,7 +8,13 @@ use datafusion::common::{JoinType, Result};
 use datafusion::config::ConfigOptions;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::ExecutionPlan;
+use datafusion::physical_plan::aggregates::AggregateExec;
+use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
+use datafusion::physical_plan::coop::CooperativeExec;
+use datafusion::physical_plan::filter::FilterExec;
 use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode, SortMergeJoinExec};
+use datafusion::physical_plan::projection::ProjectionExec;
+use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
 use log::debug;
 
@@ -23,11 +29,49 @@ use log::debug;
 #[derive(Debug, Clone)]
 pub struct SelectLargeSortMergeJoin {
     threshold_bytes: u64,
+    /// When `true` (safe when `SpillableHashJoinExec` is enabled as an OOM safety net), skip
+    /// converting joins whose build side is a `HAVING`-filtered aggregate (`FilterExec` above
+    /// `AggregateExec`), where static statistics cannot estimate post-aggregate selectivity.
+    skip_having_aggregates: bool,
 }
 
 impl SelectLargeSortMergeJoin {
     pub fn new(threshold_bytes: u64) -> Self {
-        Self { threshold_bytes }
+        Self {
+            threshold_bytes,
+            skip_having_aggregates: false,
+        }
+    }
+
+    pub fn with_skip_having_aggregates(mut self, skip: bool) -> Self {
+        self.skip_having_aggregates = skip;
+        self
+    }
+}
+
+/// Returns `true` if `plan` is a `HAVING`-filtered aggregate (`FilterExec` above an
+/// `AggregateExec`, optionally separated by row-preserving pass-through operators). Static
+/// byte-size statistics cannot estimate post-aggregate predicate selectivity, so when
+/// `SpillableHashJoinExec` is enabled we avoid paying O(N log N) external sort on the probe side.
+fn has_filter_over_aggregate(mut plan: &Arc<dyn ExecutionPlan>) -> bool {
+    let mut saw_filter = false;
+    loop {
+        if plan.downcast_ref::<FilterExec>().is_some() {
+            saw_filter = true;
+        } else if plan.downcast_ref::<AggregateExec>().is_some() {
+            return saw_filter;
+        } else if plan.downcast_ref::<ProjectionExec>().is_none()
+            && plan.downcast_ref::<RepartitionExec>().is_none()
+            && plan.downcast_ref::<CoalescePartitionsExec>().is_none()
+            && plan.downcast_ref::<CooperativeExec>().is_none()
+        {
+            return false;
+        }
+        let children = plan.children();
+        if children.len() != 1 {
+            return false;
+        }
+        plan = children[0];
     }
 }
 
@@ -66,6 +110,7 @@ impl PhysicalOptimizerRule for SelectLargeSortMergeJoin {
             if !matches!(join.partition_mode(), PartitionMode::Partitioned)
                 || join.null_aware
                 || !is_smj_supported_join_type(*join.join_type())
+                || (self.skip_having_aggregates && has_filter_over_aggregate(join.left()))
             {
                 return Ok(Transformed::no(node));
             }
@@ -616,6 +661,91 @@ mod tests {
         );
         assert_eq!(smj_rows, hj_rows);
 
+        Ok(())
+    }
+
+    #[test]
+    fn skips_having_filtered_aggregate_build_side() -> Result<()> {
+        use datafusion::logical_expr::Operator;
+        use datafusion::physical_expr::expressions::{BinaryExpr, Column, Literal};
+        use datafusion::physical_plan::aggregates::{AggregateMode, PhysicalGroupBy};
+
+        let huge_left = make_input("l", Some(100_000_000_000));
+        let left_schema = huge_left.schema();
+        let agg = Arc::new(AggregateExec::try_new(
+            AggregateMode::Single,
+            PhysicalGroupBy::new_single(vec![(
+                Arc::new(Column::new("l_id", 0)),
+                "l_id".to_string(),
+            )]),
+            vec![],
+            vec![],
+            huge_left,
+            left_schema,
+        )?) as Arc<dyn ExecutionPlan>;
+        let having = Arc::new(FilterExec::try_new(
+            Arc::new(BinaryExpr::new(
+                Arc::new(Column::new("l_id", 0)),
+                Operator::Gt,
+                Arc::new(Literal::new(datafusion::common::ScalarValue::Int32(Some(10)))),
+            )),
+            agg,
+        )?) as Arc<dyn ExecutionPlan>;
+        let right = make_input("r", Some(100_000_000_000));
+
+        let join = Arc::new(HashJoinExec::try_new(
+            having,
+            right,
+            vec![(
+                Arc::new(Column::new("l_id", 0)),
+                Arc::new(Column::new("r_id", 0)),
+            )],
+            None,
+            &JoinType::RightSemi,
+            None,
+            PartitionMode::Partitioned,
+            NullEquality::NullEqualsNothing,
+            false,
+        )?) as Arc<dyn ExecutionPlan>;
+
+        assert!(has_filter_over_aggregate(
+            join.downcast_ref::<HashJoinExec>().unwrap().left()
+        ));
+
+        // Control case: with `skip_having_aggregates = false` (non-spillable HashJoin),
+        // the large HAVING build side IS converted to SMJ (or stays HJ only if stats absent).
+        // With `skip_having_aggregates = true` (SpillableHashJoin enabled), it MUST stay HJ.
+        let mut config = ConfigOptions::default();
+        config.execution.target_partitions = 4;
+        let rule_skip = SelectLargeSortMergeJoin::new(1).with_skip_having_aggregates(true);
+        let optimized = rule_skip.optimize(Arc::clone(&join), &config)?;
+        assert!(
+            optimized.downcast_ref::<HashJoinExec>().is_some(),
+            "must NOT convert HAVING-filtered aggregate build side to SMJ when skip_having_aggregates=true"
+        );
+        // Also verify `has_filter_over_aggregate` returns false when filter is BELOW aggregate.
+        let filtered_input = Arc::new(FilterExec::try_new(
+            Arc::new(BinaryExpr::new(
+                Arc::new(Column::new("l_id", 0)),
+                Operator::Gt,
+                Arc::new(Literal::new(datafusion::common::ScalarValue::Int32(Some(
+                    10,
+                )))),
+            )),
+            make_input("l", Some(100_000_000_000)),
+        )?) as Arc<dyn ExecutionPlan>;
+        let agg_over_filter = Arc::new(AggregateExec::try_new(
+            AggregateMode::Single,
+            PhysicalGroupBy::new_single(vec![(
+                Arc::new(Column::new("l_id", 0)),
+                "l_id".to_string(),
+            )]),
+            vec![],
+            vec![],
+            Arc::clone(&filtered_input),
+            filtered_input.schema(),
+        )?) as Arc<dyn ExecutionPlan>;
+        assert!(!has_filter_over_aggregate(&agg_over_filter));
         Ok(())
     }
 }

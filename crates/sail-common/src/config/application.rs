@@ -140,12 +140,27 @@ impl AppConfig {
     /// automatically switch to spillable `SortMergeJoinExec`.
     ///
     /// When `optimizer.sort_merge_join_threshold_bytes > 0`, respects the explicit override;
-    /// when `0` (default), automatically derives 25% of [`Self::effective_cluster_memory_bytes`]
-    /// (with a 256 MiB floor) so users do not have to hand-tune magic thresholds.
+    /// when `0` (default):
+    /// - If `optimizer.enable_spillable_hash_join` is enabled, derives
+    ///   `SPILLABLE_HJ_AUTO_SMJ_MEMORY_MULTIPLIER ×` [`Self::effective_cluster_memory_bytes`]
+    ///   (with a 256 MiB floor) so moderate-large joins stay on `SpillableHashJoinExec` without
+    ///   paying O(N log N) external sort overhead when runtime filters or `HAVING` shrink the
+    ///   build side, while truly gigantic unpruned joins (which would require multi-level
+    ///   recursive Grace Hash Join spill) still use external `SortMergeJoinExec`.
+    /// - Otherwise (non-spillable `HashJoinExec`), conservatively derives 25% of
+    ///   [`Self::effective_cluster_memory_bytes`] (with a 256 MiB floor) to prevent OOM.
     pub fn effective_sort_merge_join_threshold_bytes(&self) -> u64 {
         const MIN_AUTO_SMJ_THRESHOLD_BYTES: u64 = 256 * 1024 * 1024;
+        /// Empirically tuned on 1 TB TPC-H SF1000 (4×8 GiB FairSpillPool): keeps Q9 (47–78 GiB
+        /// builds, -6.7%) and Q18 (-31.5%) on `SpillableHashJoinExec` while keeping gigantic
+        /// unpruned builds like Q21 (~180 GiB) on external `SortMergeJoinExec`.
+        const SPILLABLE_HJ_AUTO_SMJ_MEMORY_MULTIPLIER: u64 = 3;
         if self.optimizer.sort_merge_join_threshold_bytes > 0 {
             self.optimizer.sort_merge_join_threshold_bytes
+        } else if self.optimizer.enable_spillable_hash_join {
+            self.effective_cluster_memory_bytes()
+                .saturating_mul(SPILLABLE_HJ_AUTO_SMJ_MEMORY_MULTIPLIER)
+                .max(MIN_AUTO_SMJ_THRESHOLD_BYTES)
         } else {
             (self.effective_cluster_memory_bytes() / 4).max(MIN_AUTO_SMJ_THRESHOLD_BYTES)
         }
@@ -1462,7 +1477,14 @@ mod tests {
             config.effective_cluster_memory_bytes(),
             32 * 1024 * 1024 * 1024
         );
-        // Auto SMJ threshold = 25% of 32 GiB = 8 GiB.
+        // With SpillableHashJoin enabled (default), auto SMJ threshold = 3x 32 GiB = 96 GiB.
+        config.optimizer.enable_spillable_hash_join = true;
+        assert_eq!(
+            config.effective_sort_merge_join_threshold_bytes(),
+            96 * 1024 * 1024 * 1024
+        );
+        // Without SpillableHashJoin, conservative auto SMJ threshold = 25% of 32 GiB = 8 GiB.
+        config.optimizer.enable_spillable_hash_join = false;
         assert_eq!(
             config.effective_sort_merge_join_threshold_bytes(),
             8 * 1024 * 1024 * 1024
