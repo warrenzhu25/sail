@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use datafusion::optimizer::{ApplyOrder, OptimizerConfig, OptimizerRule};
-use datafusion_common::tree_node::Transformed;
+use datafusion_common::tree_node::{Transformed, TreeNode};
 use datafusion_common::{Column, Result};
 use datafusion_expr::logical_plan::{Join, build_join_schema};
 use datafusion_expr::{JoinType, LogicalPlan};
@@ -103,6 +103,20 @@ impl OptimizerRule for PushLeftSemiLeftAntiThroughJoin {
             return Ok(Transformed::no(LogicalPlan::Join(outer)));
         }
 
+        // Selectivity heuristic: do NOT push an unaggregated/unbounded semi/anti join (e.g. a
+        // large fact-table self-join such as `lineitem l1 ⋉ lineitem l2` in TPC-H Q21 or
+        // `catalog_sales cs1 ⋉ cs2` in TPC-DS Q16/Q94/Q95) underneath a filtered sibling join
+        // (e.g. `supplier ⋈ nation('ARGENTINA')` or `date_dim`). Letting the filtered sibling
+        // shrink the target table first avoids running a massive unfiltered self-semi-join.
+        let sibling = if push_to_left {
+            inner.right.as_ref()
+        } else {
+            inner.left.as_ref()
+        };
+        if !subtree_has_aggregate_or_limit(outer.right.as_ref()) && subtree_has_filter(sibling) {
+            return Ok(Transformed::no(LogicalPlan::Join(outer)));
+        }
+
         let mut new_inner = inner.clone();
         let target_slot = if push_to_left {
             &mut new_inner.left
@@ -137,6 +151,27 @@ fn is_join_deterministic(join: &Join) -> bool {
         .iter()
         .all(|(l, r)| !l.is_volatile() && !r.is_volatile())
         && join.filter.as_ref().is_none_or(|f| !f.is_volatile())
+}
+
+fn subtree_has_aggregate_or_limit(plan: &LogicalPlan) -> bool {
+    plan.exists(|node| {
+        Ok(matches!(
+            node,
+            LogicalPlan::Aggregate(_) | LogicalPlan::Distinct(_) | LogicalPlan::Limit(_)
+        ))
+    })
+    .unwrap_or(false)
+}
+
+fn subtree_has_filter(plan: &LogicalPlan) -> bool {
+    plan.exists(|node| {
+        Ok(match node {
+            LogicalPlan::Filter(_) => true,
+            LogicalPlan::TableScan(scan) => !scan.filters.is_empty(),
+            _ => false,
+        })
+    })
+    .unwrap_or(false)
 }
 
 #[cfg(test)]
@@ -518,6 +553,78 @@ mod tests {
         assert_eq!(optimized.schema().fields(), original_schema.fields());
         let top = as_join(&optimized)?;
         assert_eq!(top.join_type, JoinType::Inner);
+        Ok(())
+    }
+
+    #[test]
+    fn skips_unaggregated_semi_join_pushdown_below_filtered_sibling() -> Result<()> {
+        // Simulates TPC-H Q21 / TPC-DS Q94: (filtered_dim ⋈ fact1) ⋉ unaggregated_fact2
+        // Must NOT push the unaggregated self-semi-join below the selective dimension filter.
+        let dim = LogicalPlanBuilder::from(scan("dim", &["d_key", "d_name"])?)
+            .filter(col("d_key").eq(lit(1_i64)))?
+            .build()?;
+        let fact1 = scan("fact1", &["f1_key", "f1_dkey"])?;
+        let fact2 = scan("fact2", &["f2_key"])?;
+
+        let dim_fact = LogicalPlanBuilder::from(dim)
+            .join(
+                fact1,
+                JoinType::Inner,
+                (vec!["d_key"], vec!["f1_dkey"]),
+                None,
+            )?
+            .build()?;
+        let plan = LogicalPlanBuilder::from(dim_fact)
+            .join_with_expr_keys(
+                fact2,
+                JoinType::LeftSemi,
+                (vec![col("f1_key")], vec![col("f2_key")]),
+                None,
+            )?
+            .build()?;
+
+        let optimized = apply_rule(plan)?;
+        let top = as_join(&optimized)?;
+        assert_eq!(
+            top.join_type,
+            JoinType::LeftSemi,
+            "must NOT push unaggregated semi-join below a filtered sibling"
+        );
+
+        // Positive case: an aggregated right side (e.g. TPC-H Q18 HAVING subquery) MUST still
+        // push down even when a sibling has a filter.
+        let dim2 = LogicalPlanBuilder::from(scan("dim", &["d_key", "d_name"])?)
+            .filter(col("d_key").eq(lit(1_i64)))?
+            .build()?;
+        let fact1_b = scan("fact1", &["f1_key", "f1_dkey"])?;
+        let sub_agg = LogicalPlanBuilder::from(scan("sub", &["s_key"])?)
+            .aggregate(vec![col("s_key")], Vec::<datafusion_expr::Expr>::new())?
+            .build()?;
+        let dim_fact2 = LogicalPlanBuilder::from(dim2)
+            .join(
+                fact1_b,
+                JoinType::Inner,
+                (vec!["d_key"], vec!["f1_dkey"]),
+                None,
+            )?
+            .build()?;
+        let plan_agg = LogicalPlanBuilder::from(dim_fact2)
+            .join_with_expr_keys(
+                sub_agg,
+                JoinType::LeftSemi,
+                (vec![col("f1_key")], vec![col("s_key")]),
+                None,
+            )?
+            .build()?;
+        let opt_agg = apply_rule(plan_agg)?;
+        let top_agg = as_join(&opt_agg)?;
+        assert_eq!(
+            top_agg.join_type,
+            JoinType::Inner,
+            "aggregated semi-join MUST still push below a filtered sibling"
+        );
+        let pushed_agg = as_join(top_agg.right.as_ref())?;
+        assert_eq!(pushed_agg.join_type, JoinType::LeftSemi);
         Ok(())
     }
 }
