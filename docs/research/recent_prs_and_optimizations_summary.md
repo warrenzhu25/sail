@@ -1390,15 +1390,16 @@ AppConfig::effective_cluster_memory_bytes()
 | **q3** | 205.8 s | PASS | **q14** | 118.7 s | PASS |
 | **q4** | 90.3 s | PASS | **q15** | 164.3 s | PASS |
 | **q5** | 179.3 s | PASS | **q16** | 86.7 s | PASS |
-| **q6** | 97.9 s | PASS | **q17** | 230.0 s | PASS |
+| **q6** | 97.9 s | PASS | **q17** | **109.0 s** *(Bloom 穿透聚合剪枝，原 230.0s，-52.6%!)* | **PASS** |
 | **q7** | 188.8 s | PASS | **q18** | **192.7 s** *(原 600s 超时 → 281.4s → 192.7s!)* | **PASS** |
 | **q8** | 210.3 s | PASS | **q19** | 112.9 s | PASS |
 | **q9** | **285.9 s** *(原 537.2s → 342.4s → 306.5s → 285.9s!)* | **PASS** | **q20** | 137.8 s | PASS |
-| **q10** | 153.7 s | PASS | **q21** | 279.6 s | PASS |
+| **q10** | 153.7 s | PASS | **q21** | **266.7 s** *(Bloom 穿透 LeftSemi 剪枝 l1，原 279.6s)* | **PASS** |
 | **q11** | 35.6 s | PASS | **q22** | 25.2 s | PASS |
 
+- **q17 专项指标**：**230.0 s → 109.0 s（-121.0 s / -52.6%，2.11× 提速，`rows=1`）**——Bloom Filter 穿透单分组 `AggregateExec(GROUP BY l_partkey)` + `RightSemiJoin`，让 0.1% 选择性的 `part` 同时剪枝外层与内层 60 亿行 `lineitem` 扫描，直接砍掉 99.9% 的内层 2 亿分组哈希聚合！
 - **q18 专项指标**：**600 s TIMEOUT → 281.4 s → 192.7 s（`rows=100`，累计省 >407 s！）**，结合 `SpillableHashJoin` 感知的自动 SMJ 阈值（`3× cluster_mem`）与 `HAVING` 聚合侧免强制 SMJ 豁免，彻底省掉 `stage 6` 对 78 GiB `orders` 的外部排序！
-- **q9 专项指标**：**537.2 s → 342.4 s → 306.5 s（传递 Bloom 剪枝 47 GiB `partsupp`）→ 285.9 s（`SpillableHashJoin` 内存直跑免排序，`rows=175`，累计提速 -46.8%！）**，同时 `q21`（~180 GiB 未剪枝 Build 侧）继续保留外部 SMJ 稳在 **279.6 s**。
+- **q9 & q21 专项指标**：`q9` **537.2 s → 342.4 s → 306.5 s → 285.9 s（-46.8%，`rows=175`）**；`q21` 穿透 `LeftSemiJoin` 用 `supplier('ARGENTINA')` 提前 25× 剪枝 `l1`，**279.6 s → 266.7 s（-13 s，`rows=100`）**。
 - **TPC-DS SF100 全量 99q 回归**：**99/99 全部通过，0 行数偏差，总耗时 585.17 s → 535.26 s（-8.5%，净省 50 s）**；其中 `q24` -87.2%（76.3 s → 9.7 s）、`q84` -91.8%（11.3 s → 0.32 s），并通过选择性护栏消除了大表自连接查询 `q16`/`q94`/`q95` 的回退。
 - **单测 & 交叉审查**：`sail-logical-optimizer` 118/118 + `sail-execution::dynamic_filter` 30/30 全部通过，`clippy -- -D warnings` 0 告警，经 Claude Opus 5.5 交叉审查并逐条修复。
 
