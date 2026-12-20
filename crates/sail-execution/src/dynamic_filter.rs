@@ -14,6 +14,7 @@ use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::expressions::{
     BinaryExpr, Column, DynamicFilterPhysicalExpr, Literal, lit,
 };
+use datafusion::physical_plan::aggregates::AggregateExec;
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::filter::FilterExec;
 use datafusion::physical_plan::joins::{HashJoinExec, SortMergeJoinExec};
@@ -593,9 +594,33 @@ fn map_inner_join_output_column<'a>(
     }
 }
 
-/// Traces `col_idx` down through transparent operators (including Inner joins when
-/// `allow_inner_join` is true) in a stage plan to a `StageInputExec<usize>`, returning
-/// `(stage_input_index, mapped_col_idx)`.
+/// Maps an output column index of a simple single-grouping-set `AggregateExec` (no `GROUPING SETS`
+/// / `ROLLUP` / `CUBE` and no `limit`) back to its input column index when `out_col_idx` is a
+/// direct `GROUP BY` key column.
+///
+/// Filtering input rows on a `GROUP BY` key drops only entire output groups that cannot match a
+/// downstream equijoin (`NullEqualsNothing`) without ever altering the aggregate values of any
+/// surviving group.
+fn map_simple_aggregate_group_key(agg: &AggregateExec, out_col_idx: usize) -> Option<usize> {
+    if agg.limit_options().is_some() || agg.fetch().is_some() {
+        return None;
+    }
+    let group_expr = agg.group_expr();
+    if group_expr.expr().is_empty() {
+        return None;
+    }
+    let groups = group_expr.groups();
+    if !groups.is_empty() && !(groups.len() == 1 && groups[0].iter().all(|&is_null| !is_null)) {
+        // Multi-grouping-set (ROLLUP/CUBE/GROUPING SETS) or NULL-padded group: do not push.
+        return None;
+    }
+    let (expr, _) = group_expr.expr().get(out_col_idx)?;
+    expr.downcast_ref::<Column>().map(|c| c.index())
+}
+
+/// Traces `col_idx` down through transparent operators (including Inner/LeftSemi/LeftAnti joins
+/// and simple `GROUP BY` aggregates when `allow_inner_join` is true) in a stage plan to a
+/// `StageInputExec<usize>`, returning `(stage_input_index, mapped_col_idx)`.
 fn trace_column_to_stage_input(
     mut plan: &Arc<dyn ExecutionPlan>,
     mut col_idx: usize,
@@ -613,33 +638,68 @@ fn trace_column_to_stage_input(
             continue;
         }
         if allow_inner_join {
+            if let Some(agg) = plan.downcast_ref::<AggregateExec>()
+                && let Some(input_col) = map_simple_aggregate_group_key(agg, col_idx)
+            {
+                col_idx = input_col;
+                plan = agg.input();
+                continue;
+            }
             if let Some(hj) = plan.downcast_ref::<HashJoinExec>().or_else(|| {
                 plan.downcast_ref::<SpillableHashJoinExec>()
                     .map(|s| s.inner().as_ref())
-            }) && *hj.join_type() == JoinType::Inner
-                && let Some((child, child_col)) = map_inner_join_output_column(
-                    hj.left(),
-                    hj.right(),
-                    hj.projection.as_deref(),
-                    col_idx,
-                )
-            {
-                plan = child;
-                col_idx = child_col;
-                continue;
+            }) {
+                if *hj.join_type() == JoinType::Inner
+                    && let Some((child, child_col)) = map_inner_join_output_column(
+                        hj.left(),
+                        hj.right(),
+                        hj.projection.as_deref(),
+                        col_idx,
+                    )
+                {
+                    plan = child;
+                    col_idx = child_col;
+                    continue;
+                }
+                // `LeftSemi` / `LeftAnti` output columns strictly from `left`; filtering `left`
+                // on a column before the semi/anti join is semantically identical to filtering
+                // after (e.g. TPC-H Q21: `supplier('ARGENTINA')` prunes `l1` before `l1 ⋉ l2`).
+                if matches!(*hj.join_type(), JoinType::LeftSemi | JoinType::LeftAnti) {
+                    let pre_proj = match hj.projection.as_deref() {
+                        Some(proj) => *proj.get(col_idx)?,
+                        None => col_idx,
+                    };
+                    if pre_proj < hj.left().schema().fields().len() {
+                        plan = hj.left();
+                        col_idx = pre_proj;
+                        continue;
+                    }
+                }
             }
-            if let Some(smj) = plan.downcast_ref::<SortMergeJoinExec>()
-                && smj.join_type == JoinType::Inner
-                && let Some((child, child_col)) = map_inner_join_output_column(
-                    &smj.left,
-                    &smj.right,
-                    smj.projection.as_deref(),
-                    col_idx,
-                )
-            {
-                plan = child;
-                col_idx = child_col;
-                continue;
+            if let Some(smj) = plan.downcast_ref::<SortMergeJoinExec>() {
+                if smj.join_type == JoinType::Inner
+                    && let Some((child, child_col)) = map_inner_join_output_column(
+                        &smj.left,
+                        &smj.right,
+                        smj.projection.as_deref(),
+                        col_idx,
+                    )
+                {
+                    plan = child;
+                    col_idx = child_col;
+                    continue;
+                }
+                if matches!(smj.join_type, JoinType::LeftSemi | JoinType::LeftAnti) {
+                    let pre_proj = match smj.projection.as_deref() {
+                        Some(proj) => *proj.get(col_idx)?,
+                        None => col_idx,
+                    };
+                    if pre_proj < smj.left.schema().fields().len() {
+                        plan = &smj.left;
+                        col_idx = pre_proj;
+                        continue;
+                    }
+                }
             }
         }
         if plan.downcast_ref::<CoalescePartitionsExec>().is_some()
@@ -679,6 +739,13 @@ fn trace_column_to_data_source(
             let col = expr.expr.downcast_ref::<Column>()?;
             col_idx = col.index();
             plan = proj.input();
+            continue;
+        }
+        if let Some(agg) = plan.downcast_ref::<AggregateExec>()
+            && let Some(input_col) = map_simple_aggregate_group_key(agg, col_idx)
+        {
+            col_idx = input_col;
+            plan = agg.input();
             continue;
         }
         if plan.downcast_ref::<CoalescePartitionsExec>().is_some()
@@ -977,7 +1044,7 @@ pub fn plan_blocking_semi_join_filters(
                         hj.on().to_vec(),
                         false,
                     ));
-                    if *hj.join_type() == JoinType::Inner {
+                    if matches!(*hj.join_type(), JoinType::Inner | JoinType::RightSemi) {
                         let swapped_on = hj
                             .on()
                             .iter()
@@ -1003,7 +1070,7 @@ pub fn plan_blocking_semi_join_filters(
                         smj.on.clone(),
                         false,
                     ));
-                    if smj.join_type == JoinType::Inner {
+                    if matches!(smj.join_type, JoinType::Inner | JoinType::RightSemi) {
                         let swapped_on = smj
                             .on
                             .iter()
@@ -1030,7 +1097,7 @@ pub fn plan_blocking_semi_join_filters(
                     continue;
                 };
                 let Some((left_input_idx, build_col_idx)) =
-                    trace_column_to_stage_input(&left_child, left_col.index(), false)
+                    trace_column_to_stage_input(&left_child, left_col.index(), is_swapped)
                 else {
                     continue;
                 };
@@ -3648,6 +3715,300 @@ mod tests {
             extra_edges.len(),
             2,
             "must NOT add redundant serialized edge from intermediate join stage -> partsupp: {extra_edges:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn blocking_semi_join_pushes_bloom_filter_through_group_by_aggregate_and_skips_grouping_sets()
+    -> ExecutionResult<()> {
+        use datafusion::datasource::listing::PartitionedFile;
+        use datafusion::datasource::object_store::ObjectStoreUrl;
+        use datafusion::datasource::physical_plan::{FileGroup, FileScanConfigBuilder};
+        use datafusion::datasource::table_schema::TableSchema;
+        use datafusion::physical_expr::Partitioning;
+        use datafusion::physical_plan::aggregates::{AggregateMode, PhysicalGroupBy};
+        use datafusion::physical_plan::joins::PartitionMode;
+
+        // Simulates TPC-H Q17:
+        //   RightSemiJoin(
+        //     left:  AggregateExec(FinalPartitioned, gby=[l_partkey])
+        //              <- Repartition(Hash) <- AggregateExec(Partial, gby=[l_partkey]) <- lineitem(100 GiB)
+        //     right: InnerJoin(part(1 GiB), lineitem(100 GiB))
+        //   )
+        // `part`'s Bloom filter must push through BOTH `AggregateExec` layers onto `lineitem` Scan #2!
+        let make_scan = |col_name: &str, bytes: u64| -> (SchemaRef, Arc<dyn ExecutionPlan>) {
+            let schema = Arc::new(Schema::new(vec![Field::new(
+                col_name,
+                DataType::Int64,
+                false,
+            )]));
+            let parquet = ParquetSource::new(TableSchema::from(Arc::clone(&schema)));
+            let file = PartitionedFile::new(format!("{col_name}.parquet"), bytes);
+            let config =
+                FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), Arc::new(parquet))
+                    .with_file_group(FileGroup::new(vec![file]))
+                    .build();
+            (schema, DataSourceExec::from_data_source(config))
+        };
+
+        let gib = 1024_u64 * 1024 * 1024;
+        let (part_schema, part_scan) = make_scan("p_partkey", gib);
+        let (li1_schema, li1_scan) = make_scan("l1_partkey", 100 * gib);
+        let (li2_schema, li2_scan) = make_scan("l2_partkey", 100 * gib);
+
+        let part_rep = Arc::new(RepartitionExec::try_new(
+            part_scan,
+            Partitioning::Hash(vec![col("p_partkey", &part_schema)?], 2),
+        )?) as Arc<dyn ExecutionPlan>;
+        let li1_rep = Arc::new(RepartitionExec::try_new(
+            li1_scan,
+            Partitioning::Hash(vec![col("l1_partkey", &li1_schema)?], 2),
+        )?) as Arc<dyn ExecutionPlan>;
+        let part_li1 = Arc::new(HashJoinExec::try_new(
+            part_rep,
+            li1_rep,
+            vec![(
+                col("p_partkey", &part_schema)?,
+                col("l1_partkey", &li1_schema)?,
+            )],
+            None,
+            &JoinType::Inner,
+            None,
+            PartitionMode::Partitioned,
+            NullEquality::NullEqualsNothing,
+            false,
+        )?) as Arc<dyn ExecutionPlan>;
+
+        let partial_agg = Arc::new(AggregateExec::try_new(
+            AggregateMode::Partial,
+            PhysicalGroupBy::new_single(vec![(
+                col("l2_partkey", &li2_schema)?,
+                "l2_partkey".to_string(),
+            )]),
+            vec![],
+            vec![],
+            li2_scan,
+            Arc::clone(&li2_schema),
+        )?) as Arc<dyn ExecutionPlan>;
+        let agg_schema = partial_agg.schema();
+        let agg_rep = Arc::new(RepartitionExec::try_new(
+            partial_agg,
+            Partitioning::Hash(vec![col("l2_partkey", &agg_schema)?], 2),
+        )?) as Arc<dyn ExecutionPlan>;
+        let final_agg = Arc::new(AggregateExec::try_new(
+            AggregateMode::FinalPartitioned,
+            PhysicalGroupBy::new_single(vec![(
+                col("l2_partkey", &agg_schema)?,
+                "l2_partkey".to_string(),
+            )]),
+            vec![],
+            vec![],
+            agg_rep,
+            Arc::clone(&agg_schema),
+        )?) as Arc<dyn ExecutionPlan>;
+
+        let top_join = Arc::new(HashJoinExec::try_new(
+            final_agg,
+            part_li1,
+            vec![(
+                col("l2_partkey", &agg_schema)?,
+                col("p_partkey", &part_schema)?,
+            )],
+            None,
+            &JoinType::RightSemi,
+            None,
+            PartitionMode::Partitioned,
+            NullEquality::NullEqualsNothing,
+            false,
+        )?) as Arc<dyn ExecutionPlan>;
+
+        let mut graph = JobGraph::try_new(top_join, blocking_storage_graph_options())?;
+        let extra_edges = plan_blocking_semi_join_filters(&mut graph, 0);
+
+        let find_scan_stage = |col_name: &str| {
+            graph
+                .stages()
+                .iter()
+                .position(|s| {
+                    stage_file_scan_bytes(&s.plan).is_some()
+                        && s.plan.schema().index_of(col_name).is_ok()
+                })
+                .ok_or_else(|| ExecutionError::InternalError(format!("missing scan {col_name}")))
+        };
+        let li1_stage = find_scan_stage("l1_partkey")?;
+        let li2_stage = find_scan_stage("l2_partkey")?;
+        let part_scan_stage = find_scan_stage("p_partkey")?;
+        let part_blocking_stage = graph
+            .stages()
+            .iter()
+            .position(|s| s.inputs.iter().any(|i| i.stage == part_scan_stage))
+            .ok_or_else(|| ExecutionError::InternalError("missing part blocking stage".into()))?;
+
+        assert!(
+            extra_edges.contains(&(part_blocking_stage, li1_stage)),
+            "expected Bloom edge part -> lineitem1: {extra_edges:?}"
+        );
+        assert!(
+            extra_edges.contains(&(part_blocking_stage, li2_stage)),
+            "expected Bloom edge part -> aggregated lineitem2: {extra_edges:?}"
+        );
+
+        // Assert no reverse edge from li2 back to part or li1 (acyclic).
+        assert!(
+            extra_edges
+                .iter()
+                .all(|(_, target)| *target != part_scan_stage && *target != part_blocking_stage),
+            "must NOT add reverse Bloom edge into part: {extra_edges:?}"
+        );
+
+        // Negative check 1: `map_simple_aggregate_group_key` MUST return None for GROUPING SETS
+        // (e.g. ROLLUP with a NULL-padded subtotal group).
+        let (gs_schema, gs_scan) = make_scan("k", gib);
+        let gs_agg = AggregateExec::try_new(
+            AggregateMode::Partial,
+            PhysicalGroupBy::new(
+                vec![(col("k", &gs_schema)?, "k".to_string())],
+                vec![(lit(ScalarValue::Int64(None)), "k".to_string())],
+                vec![vec![false], vec![true]],
+                true,
+            ),
+            vec![],
+            vec![],
+            gs_scan,
+            Arc::clone(&gs_schema),
+        )?;
+        assert!(
+            map_simple_aggregate_group_key(&gs_agg, 0).is_none(),
+            "must NOT push Bloom filter through GROUPING SETS / ROLLUP aggregate"
+        );
+
+        // Negative check 2: limited aggregate (`limit_options = Some(...)`) MUST return None.
+        let (lim_schema, lim_scan) = make_scan("k", gib);
+        #[expect(deprecated)]
+        let lim_agg = AggregateExec::try_new(
+            AggregateMode::Partial,
+            PhysicalGroupBy::new_single(vec![(col("k", &lim_schema)?, "k".to_string())]),
+            vec![],
+            vec![],
+            lim_scan,
+            Arc::clone(&lim_schema),
+        )?
+        .with_limit_options(Some(
+            datafusion::physical_plan::aggregates::LimitOptions::new(10),
+        ));
+        assert!(
+            map_simple_aggregate_group_key(&lim_agg, 0).is_none(),
+            "must NOT push Bloom filter through limited AggregateExec"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn blocking_semi_join_pushes_bloom_filter_through_left_semi_join_for_q21() -> ExecutionResult<()>
+    {
+        use datafusion::datasource::listing::PartitionedFile;
+        use datafusion::datasource::object_store::ObjectStoreUrl;
+        use datafusion::datasource::physical_plan::{FileGroup, FileScanConfigBuilder};
+        use datafusion::datasource::table_schema::TableSchema;
+        use datafusion::physical_expr::Partitioning;
+        use datafusion::physical_plan::joins::PartitionMode;
+
+        // Simulates TPC-H Q21: InnerJoin(supplier(1 GiB), LeftSemiJoin(l1(100 GiB), l2(100 GiB)))
+        // on s_suppkey = l1.l_suppkey. `supplier`'s Bloom filter must push through `LeftSemiJoin`
+        // directly onto `l1`!
+        let make_scan = |cols: &[&str], bytes: u64| -> (SchemaRef, Arc<dyn ExecutionPlan>) {
+            let fields: Vec<Field> = cols
+                .iter()
+                .map(|c| Field::new(*c, DataType::Int64, false))
+                .collect();
+            let schema = Arc::new(Schema::new(fields));
+            let parquet = ParquetSource::new(TableSchema::from(Arc::clone(&schema)));
+            let file = PartitionedFile::new(format!("{}.parquet", cols[0]), bytes);
+            let config =
+                FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), Arc::new(parquet))
+                    .with_file_group(FileGroup::new(vec![file]))
+                    .build();
+            (schema, DataSourceExec::from_data_source(config))
+        };
+
+        let gib = 1024_u64 * 1024 * 1024;
+        let (sup_schema, sup_scan) = make_scan(&["s_suppkey"], gib);
+        let (l1_schema, l1_scan) = make_scan(&["l1_orderkey", "l1_suppkey"], 100 * gib);
+        let (l2_schema, l2_scan) = make_scan(&["l2_orderkey"], 100 * gib);
+
+        let sup_rep = Arc::new(RepartitionExec::try_new(
+            sup_scan,
+            Partitioning::Hash(vec![col("s_suppkey", &sup_schema)?], 2),
+        )?) as Arc<dyn ExecutionPlan>;
+        let l1_rep = Arc::new(RepartitionExec::try_new(
+            l1_scan,
+            Partitioning::Hash(vec![col("l1_orderkey", &l1_schema)?], 2),
+        )?) as Arc<dyn ExecutionPlan>;
+        let l2_rep = Arc::new(RepartitionExec::try_new(
+            l2_scan,
+            Partitioning::Hash(vec![col("l2_orderkey", &l2_schema)?], 2),
+        )?) as Arc<dyn ExecutionPlan>;
+
+        let semi = Arc::new(HashJoinExec::try_new(
+            l1_rep,
+            l2_rep,
+            vec![(
+                col("l1_orderkey", &l1_schema)?,
+                col("l2_orderkey", &l2_schema)?,
+            )],
+            None,
+            &JoinType::LeftSemi,
+            None,
+            PartitionMode::Partitioned,
+            NullEquality::NullEqualsNothing,
+            false,
+        )?) as Arc<dyn ExecutionPlan>;
+        let semi_schema = semi.schema();
+        let semi_rep = Arc::new(RepartitionExec::try_new(
+            semi,
+            Partitioning::Hash(vec![col("l1_suppkey", &semi_schema)?], 2),
+        )?) as Arc<dyn ExecutionPlan>;
+
+        let top = Arc::new(HashJoinExec::try_new(
+            sup_rep,
+            semi_rep,
+            vec![(
+                col("s_suppkey", &sup_schema)?,
+                col("l1_suppkey", &semi_schema)?,
+            )],
+            None,
+            &JoinType::Inner,
+            None,
+            PartitionMode::Partitioned,
+            NullEquality::NullEqualsNothing,
+            false,
+        )?) as Arc<dyn ExecutionPlan>;
+
+        let mut graph = JobGraph::try_new(top, blocking_storage_graph_options())?;
+        let extra_edges = plan_blocking_semi_join_filters(&mut graph, 0);
+
+        let find_scan_stage = |col_name: &str| {
+            graph
+                .stages()
+                .iter()
+                .position(|s| {
+                    stage_file_scan_bytes(&s.plan).is_some()
+                        && s.plan.schema().index_of(col_name).is_ok()
+                })
+                .ok_or_else(|| ExecutionError::InternalError(format!("missing scan {col_name}")))
+        };
+        let l1_stage = find_scan_stage("l1_suppkey")?;
+        let sup_scan_stage = find_scan_stage("s_suppkey")?;
+        let sup_blocking_stage = graph
+            .stages()
+            .iter()
+            .position(|s| s.inputs.iter().any(|i| i.stage == sup_scan_stage))
+            .ok_or_else(|| ExecutionError::InternalError("missing sup blocking stage".into()))?;
+
+        assert!(
+            extra_edges.contains(&(sup_blocking_stage, l1_stage)),
+            "expected Bloom edge supplier({sup_blocking_stage}) -> l1({l1_stage}) through LeftSemiJoin: {extra_edges:?}"
         );
         Ok(())
     }
