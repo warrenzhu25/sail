@@ -271,57 +271,60 @@ EliminateConstantJoin → [JoinReorder (本 PR)] → JoinSelection → SelectLar
 - **改动文件与行数**：
   - `crates/sail-execution/src/task_runner/preparation.rs`：**`+125 / -1`**（核心修复 `+37 / -1` + 回归单测与导入 ~88 行）
 
-#### 问题是什么 & Root Cause
-在 TPC-DS SF100 的 `q14` 上，只要开启分布式 Dynamic Filter（无论是 Flight Shuffle 还是 Storage Shuffle + AQE），查询在 Job 27 Stage 27 会**永久死锁（无限挂起）**。
+#### 先听一个 2 分钟的故事（假设听众完全不懂 Sail / DataFusion）
 
-**根本原因**：
-DataFusion 56 的 `HashJoinExec(Partitioned)` 在启用 Dynamic Filter 时，内部使用 `SharedBoundsAccumulator`，要求该算子的**全部 `P` 个分区都向同一个 accumulator 汇报完成**后才会释放动态过滤器。
-在 Sail 分布式执行中，每个 Task 只运行 1 个分区，因此 `preparation.rs` 中的模块级函数 `rewrite_single_partition_dynamic_filter_joins_for_partition` 会把 Stage 内的 `HashJoinExec(Partitioned)` 改写为 1 分区（让 `SharedBoundsAccumulator` 只需要 `1/1` 即可完成）。
+> **一句话定位**：这是一个典型的**“把单机多线程引擎改造成分布式集群时，跨进程同步假设被打破”**导致的永久死锁。
 
-但原函数的遍历条件是：只要遇到某个节点的任意子算子分区数 != 父节点分区数，就立刻停止向下递归！
-而 `q14` 的 Stage 27 里存在 `ScalarSubqueryExec`（主输入 child 0 是 64 分区，而挂在后面的 3 个标量子查询 child 1..3 是 1 分区广播输入），导致递归在 `ScalarSubqueryExec` 处**直接中断**！其下方的 `HashJoinExec(Partitioned)` 保留了 64 分区声明，单个 Task 执行完自己的 1 个分区后，`SharedBoundsAccumulator` 永远卡在 `1/64` 死锁！同样的结构也会出现在 `CrossJoinExec`（child 0 为 1 分区广播，child 1 为 64 分区主输入）和 `NestedLoopJoinExec` 上。
+1. **前置背景：什么是 Dynamic Filter（运行时动态过滤）？**
+   - 做大表和小表 Join 时，与其先傻傻扫完大表几十亿行再去匹配，不如先等小表算完，把小表里出现过的 key 范围（比如 `id IN [10, 500]`）**动态发给大表扫描端**，让大表边扫边把 95% 匹配不上的行直接扔掉。
+2. **单机世界 vs 分布式世界的“签到本冲突”**：
+   - Sail 底层的算子复用的是**单机引擎 DataFusion**。在单机世界里，一个 `HashJoin` 分 64 个分区，这 64 个分区是**同一个进程里的 64 个线程**并发跑的。
+   - DataFusion 实现 Dynamic Filter 时，在进程内存里放了一本共享的“签到本”（`SharedBoundsAccumulator`）：每个小表分区算完就来打个勾，**必须集齐 64 个勾（`64/64`）**，大表扫描端才会被唤醒放行。
+   - 但到了 Sail **分布式集群**，这 64 个分区被拆成了 **64 个独立的 Task**，派发到不同的 Worker 进程（甚至不同机器）上——**每个 Task 进程里只跑自己那 1 个分区，根本没有另外 63 个兄弟线程！**
+   - 如果不做任何处理，每个 Task 跑完自己的小表分区，在自己进程里的签到本上签下 `1/64`，然后大表扫描端就**永远干等剩下 63 个永远不会出现的线程来签到——永久死锁！**
+3. **Sail 原来的解法：“发任务前，把 64 改写成 1”**：
+   - 因此每个 Worker 在真正执行 Task 之前，都会先跑一遍改写函数（`preparation.rs` 里的 `rewrite_single_partition_dynamic_filter_joins_for_partition`）：从算子树顶部一路往下巡检，找到里面的 `HashJoin`，把“等 64 个分区签到”改写成“只等 **1** 个分区签到（`1/1`）”。本地 `1/1` 签完就立刻上报给 Driver，由 Driver 跨机器汇总 64 个 Task 的结果。
+4. **真正的 Bug：巡检保安在“非对称路口”提前撤退了！**
+   - 原版巡检函数写了一条过于一刀切的停步规则：**“往下递归时，只要发现某个节点的任意一个子节点分区数 ≠ 父节点分区数，就立刻 `return`，不再往下找。”**
+   - 在 TPC-DS `q14` 里，恰好在 `HashJoin` 头顶套了一个 `ScalarSubqueryExec`（标量子查询算子，例如 `WHERE price > (SELECT AVG(price) ...)`）：
+     ```text
+     ScalarSubqueryExec (父节点：64 分区)
+       ├── child 0（主干道，64 分区） ──▶ HashJoinExec(Partitioned, 64 分区)  ◀── 必须改写成 1 分区！
+       └── child 1..3（标量子查询，1 分区）                                     ◀── 只返回单个标量值，天然是 1 分区！
+     ```
+   - 巡检保安走到 `ScalarSubqueryExec` 门口，一看旁边挂着 1 分区的标量子查询（`1 ≠ 64`），直接转身走人，**压根没进 64 分区的主干道**！
+   - 结果底下的 `HashJoin` 成了漏网之鱼：Task 跑完自己那份签了个 `1/64`，大表扫描端永远卡死在等待 `64/64`，整条 `q14` 无限挂起！
+   - 举一反三，我们还顺手排查了所有“一边 1 分区广播、一边 64 分区主干道”的非对称算子——`CrossJoinExec` 和 `NestedLoopJoinExec` 存在一模一样的死锁隐患，一并修掉。
 
-#### 修复前 vs 修复后：核心代码改动精讲
-在 Sail 分布式执行中，Worker 每次执行 Task 之前都会在 `crates/sail-execution/src/task_runner/preparation.rs` 调用 `rewrite_single_partition_dynamic_filter_joins_for_partition`，把当前 Stage 内的 `HashJoinExec(Partitioned)` 从声明的 64 分区改写为 1 分区（因为每个分布式 Task 只跑 1 个分区，不改的话 DataFusion 内部的 `SharedBoundsAccumulator` 会傻等 `64/64` 分区汇报，永远卡在 `1/64` 死锁）。
+> **面试 30 秒口述版（STAR）**：
+> “我们把单机引擎 DataFusion 改造成分布式执行时，在 TPC-DS Q14 上遇到开启 Dynamic Filter 必现永久死锁。排查发现 DataFusion 的动态过滤要求同进程内集齐 64/64 个分区汇报才放行大表扫描，而分布式下每个 Task 只跑 1 个分区，靠任务启动前的改写逻辑把 64 改成 1。但 Q14 在 Join 上方多了一层 `ScalarSubqueryExec`，它的标量分支只有 1 分区，触发了改写逻辑‘子分区数不一致就停止递归’的早退条件，导致下方 Join 漏改、永远卡在 1/64。我对 `ScalarSubqueryExec` 以及同类非对称算子 `CrossJoin`/`NestedLoopJoin` 做了精准主分支下探修复并补齐回归单测，Q14 从永久挂死恢复到 17s 稳定通过。”
 
-**修复前**：递归遍历算子树时，只要某个节点的**任意子算子分区数 ≠ 父节点分区数**，就直接 `return` 终止向下递归！
-在 TPC-DS `q14` Stage 27 里，算子树长这样：
-```text
-ScalarSubqueryExec (64 分区)
-  ├── child 0 (主输入, 64 分区) ──> HashJoinExec(Partitioned, 64 分区)  ◀── 必须改写成 1 分区！
-  └── child 1..3 (标量子查询广播输入, 1 分区)                             ◀── 触发了“子分区数≠父分区数”，导致整棵子树被跳过！
-```
-**修复后**：放开对非对称多子节点算子的精准白名单下探：
-- `ScalarSubqueryExec` → 沿主输入 **child 0** 继续递归改写（不碰 1 分区标量子查询分支）；
-- `CrossJoinExec` / `NestedLoopJoinExec` → 沿 probe 主输入 **child 1** 继续递归改写（不碰 1 分区广播 build 分支）；
-- 其他算子保持原有严格分区匹配校验不变。
-
-**核心代码 Diff 精读（`crates/sail-execution/src/task_runner/preparation.rs`）**：
+#### 核心代码 Diff 精读（`crates/sail-execution/src/task_runner/preparation.rs`）
 ```diff
-     if children.iter().any(|child| {
-         child.output_partitioning().partition_count() != parent_partitions
-     }) {
-+        // ◀── ScalarSubqueryExec 主输入 child 0 是 64 分区，child 1..N 是 1 分区标量广播；
-+        //     只沿 child 0 继续下探改写内部 HashJoinExec(Partitioned) 为单分区，彻底破除 1/64 死锁
-+        if node.downcast_ref::<ScalarSubqueryExec>().is_some() && !children.is_empty() {
-+            let mut new_children: Vec<_> = children.into_iter().cloned().collect();
-+            new_children[0] = rewrite_single_partition_dynamic_filter_joins_for_partition(
-+                partition, Arc::clone(&new_children[0]),
-+            )?;
-+            return Ok(node.with_new_children(new_children)?);
-+        }
-+        // ◀── CrossJoinExec / NestedLoopJoinExec 沿 probe 主分支 child 1 下探
-+        if (node.downcast_ref::<CrossJoinExec>().is_some()
-+            || node.downcast_ref::<NestedLoopJoinExec>().is_some())
-+            && children.len() == 2
-+        {
-+            let right = rewrite_single_partition_dynamic_filter_joins_for_partition(
-+                partition, Arc::clone(children[1]),
-+            )?;
-+            return Ok(node.with_new_children(vec![Arc::clone(children[0]), right])?);
-+        }
-         return Ok(node);
-     }
+      if children.iter().any(|child| {
+          child.output_partitioning().partition_count() != parent_partitions
+      }) {
++         // ◀── ScalarSubqueryExec 主干道 child 0 是 64 分区，child 1..N 是 1 分区标量广播；
++         //     只沿主干道 child 0 继续下探改写内部 HashJoinExec(Partitioned) 为单分区，破除 1/64 死锁
++         if node.downcast_ref::<ScalarSubqueryExec>().is_some() && !children.is_empty() {
++             let mut new_children: Vec<_> = children.into_iter().cloned().collect();
++             new_children[0] = rewrite_single_partition_dynamic_filter_joins_for_partition(
++                 partition, Arc::clone(&new_children[0]),
++             )?;
++             return Ok(node.with_new_children(new_children)?);
++         }
++         // ◀── 同理：CrossJoinExec / NestedLoopJoinExec 左侧是 1 分区广播，沿右侧主干道 child 1 继续下探
++         if (node.downcast_ref::<CrossJoinExec>().is_some()
++             || node.downcast_ref::<NestedLoopJoinExec>().is_some())
++             && children.len() == 2
++         {
++             let right = rewrite_single_partition_dynamic_filter_joins_for_partition(
++                 partition, Arc::clone(children[1]),
++             )?;
++             return Ok(node.with_new_children(vec![Arc::clone(children[0]), right])?);
++         }
+          return Ok(node);
+      }
 ```
 
 #### 怎么测试的
