@@ -76,7 +76,7 @@ SQL / Spark Connect 请求
 | **2** | `join_reorder` 支持 `SortMergeJoinExec` | **本地独立 PR 就绪** | `pr/join-reorder-smj-rebase` (`8ca6d3e`) | 3 files, `+447 / -84` |
 | **3** | Q14 分布式 Dynamic Filter 死锁修复 | **保留在 `dev`**（依赖 `dev` 动态过滤） | `377ca81` | 1 file, `+125 / -1` |
 | **4** | AQE Broadcast Join 放大门槛修复 | **保留在 `dev`**（依赖 `adaptive.rs`） | `2e97189` | 1 file, `+57 / -1` |
-| **5** | Worker 级 Storage Broadcast Cache（PR 7） | **本地独立 PR 就绪（待 rebase 到最新 main）** | `pr/storage-shuffle-broadcast-cache` (`819a4e0`) | 5 files, `+629 / -5` |
+| **5** | Worker 级 Storage Broadcast Cache（PR 7） | **本地独立 PR 就绪（已基于最新 main）** | `pr/storage-shuffle-broadcast-cache` (`9c133d0`) | 5 files, `+629 / -5` |
 | **6** | AQE `SMJ → BHJ` 转换与 `SortExec` 消除 | **保留在 `dev`**（依赖 `adaptive.rs`） | `9206e33` / `d5048db`（99/99 TPC-DS SF100 `-21.9%`） | 1 file, `+347 / -70` |
 | **7** | Worker 级共享 `PreparedHashJoinBuild`（PR 6） | **本地独立 PR 就绪（已基于最新 main）** | `pr/shared-prepared-hash-join-build` (`9e9460d`) | 6 files, `+853 / -11` |
 | **8** | 超大 Partitioned Join 自动切 SMJ（PR 8） | **本地独立 PR 就绪（已基于最新 main）** | `pr/select-large-sort-merge-join` (`7602b02`, `dev`: `af6e483`) | 5 files, `+644 / -0` |
@@ -1253,12 +1253,14 @@ DataFusion 56.0.0 的 `HashJoinExec` 至今不支持磁盘溢写（只有 `SortE
 | **q6** | 97.9 s | PASS | **q17** | 230.0 s | PASS |
 | **q7** | 188.8 s | PASS | **q18** | **281.4 s** *(原 600s TIMEOUT!)* | **PASS** |
 | **q8** | 210.3 s | PASS | **q19** | 112.9 s | PASS |
-| **q9** | 342.4 s | PASS | **q20** | 137.8 s | PASS |
+| **q9** | **306.5 s** *(传递 Bloom 剪枝 47 GiB `partsupp`，原 342.4 s)* | **PASS** | **q20** | 137.8 s | PASS |
 | **q10** | 153.7 s | PASS | **q21** | 279.6 s | PASS |
 | **q11** | 35.6 s | PASS | **q22** | 25.2 s | PASS |
 
 - **q18 专项指标**：**600 s TIMEOUT → 281.4 s（`rows=100`）**，总 Shuffle 体积仅 **4.6 MiB**、Spill 体积仅 **100 KiB**！
-- **单测 & 交叉审查**：`sail-logical-optimizer` 117/117 通过（含 Q18 嵌套 Inner 穿透、Left/Right/Full 外连接边界、跨子表过滤、歧义列、易变过滤、空条件与完整 `default_optimizer_rules()` Schema 不变性验证），`clippy -- -D warnings` 0 告警，经 Claude Opus 5.5 交叉审查 `PASS`。
+- **q9 传递 Bloom Filter 加速**：在 `dynamic_filter.rs` 补充跨上游 `Inner` 等值连接的传递 Bloom Filter 传播（`part` 经 `p_partkey = l_partkey = ps_partkey` 同时剪枝 `lineitem` 与 47 GiB `partsupp`，且反向/传递候选严格要求有界扫描大小防串行化回归），实测 SF1000 **`q9` 342.4 s → 306.5 s（-36 s / -10.5%，`rows=175`）**。
+- **TPC-DS SF100 全量 99q 回归**：**99/99 全部通过，0 行数偏差，总耗时 585.17 s → 535.26 s（-8.5%，净省 50 s）**；其中 `q24` -87.2%（76.3 s → 9.7 s）、`q84` -91.8%（11.3 s → 0.32 s），并通过选择性护栏消除了大表自连接查询 `q16`/`q94`/`q95` 的回退。
+- **单测 & 交叉审查**：`sail-logical-optimizer` 118/118 + `sail-execution::dynamic_filter` 30/30 全部通过，`clippy -- -D warnings` 0 告警，经 Claude Opus 5.5 交叉审查并逐条修复。
 
 ---
 
