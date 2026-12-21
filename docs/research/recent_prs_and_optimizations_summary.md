@@ -68,25 +68,22 @@ SQL / Spark Connect 请求
 
 ---
 
-## 全景状态总览
+## 全景状态总览（更新至 2026-12-21）
 
 | 编号 | 主题 | 状态 | 分支 / Commit / PR | 改动规模 |
 |---|---|---|---|---|
 | **1** | Storage Shuffle 写缓冲纳入 `MemoryPool` | **已发 PR（CI 全绿 + Copilot 🟢 Approval）** | `lakehq/sail#3323` (`10fbc61`) | 1 file, `+326 / -29` |
-| **2** | `join_reorder` 支持 `SortMergeJoinExec` | **已基于最新 main + Claude 复核修复 + 推至 `origin` 待发** | `pr/join-reorder-smj` (`3b2240c0`) | 3 files, `+462 / -85` |
-| **3** | Q14 分布式 Dynamic Filter 死锁修复 | **保留在 `dev`**（依赖 `dev` 动态过滤） | `377ca81` | 1 file, `+125 / -1` |
-| **4** | AQE Broadcast Join 放大门槛修复 | **保留在 `dev`**（依赖 `adaptive.rs`） | `2e97189` | 1 file, `+57 / -1` |
-| **5** | Worker 级 Storage Broadcast Cache（PR 7） | **已发 PR（20/20 CI 全绿）** | `lakehq/sail#3375` (`9c133d0`) | 5 files, `+629 / -5` |
-| **6** | AQE `SMJ → BHJ` 转换与 `SortExec` 消除 | **保留在 `dev`**（依赖 `adaptive.rs`） | `9206e33` / `d5048db`（99/99 TPC-DS SF100 `-21.9%`） | 1 file, `+347 / -70` |
-| **7** | Worker 级共享 `PreparedHashJoinBuild`（PR 6） | **已基于最新 main + Claude 复核修复 + 推至 `origin` 待发** | `pr/shared-prepared-hash-join-build` (`6e039b8b`) | 6 files, `+1036 / -11` |
-| **8** | 超大 Partitioned Join 自动切 SMJ（PR 8） | **已基于最新 main + Claude 复核修复 + 推至 `origin` 待发** | `pr/select-large-sort-merge-join` (`e2bde7bb`, `dev`: `af6e483`) | 5 files, `+922 / -0` |
-| **9** | Storage Shuffle 流式读写（Multipart + `StreamDecoder`，PR 9） | **已发 PR（CI 全绿）** | `lakehq/sail#3360` (`6e8dfa5`, `dev`: `aafec1e`) | 1 file, `+546 / -69` |
-| **10** | AQE Worker 级广播放大核算 + SMJ Skew 单测 | **已合入 `dev`**（依赖 `adaptive.rs`） | `1ab2eff`（17/17 单测） | 4 files, `+162 / -10` |
-| **11** | 跨 Blocking Shuffle 分布式 Semi-Join Bloom Filter 剪枝 | **已合入 `dev`**（45/45 单测 + Claude 复核 + SF1000/SF100 实测） | `ca34e67`（SF1000 `q5 -43%`/`q8 -65%`/`q9 -32%`，TPC-DS 99/99） | 19 files（含 2 个新模块） |
-| **12** | 零魔数自动内存感知：SMJ 阈值与 Worker 缓存动态预算 | **已合入 `dev`**（基于 cgroup/物理内存 + `MemoryPool` 自动推导） | `dev` | 11 files |
-| **13** | `SpillableHashJoinExec`：可落盘 Grace Hash Join + SMJ 倾斜兜底 | **已基于最新 main + Claude 复核 + 推至 `origin` 待发** | `pr/spillable-hash-join` (`563ea2c2`, `dev`: `c7dcb7b`) | 11 files, `+1981` |
-| **14** | `PushLeftSemiLeftAntiThroughJoin`（攻克 SF1000 Q18 → 22/22 通关） | **已发 PR（14/14 CI 全绿，含计划快照更新）** | `lakehq/sail#3376` (`1f6ea462`, `dev`: `dd3c993`) | 17 files（2 核心 + 15 快照） |
-| **15** | `ParquetSource` Bloom Filter 下推 + Late Materialization | **已合入 `dev`**（30/30 单测 + Claude 复核 + SF1000 实测） | `a05ec43c`（SF1000 6 查全线再提速 `7.2%～17.9%`） | 1 file, `+452 / -16` |
+| **2** | Storage Shuffle 流式读写（Multipart + `StreamDecoder`） | **已发 PR + 三模型瘦身并 force-push** | `lakehq/sail#3360` (`f7218211`) | 1 file, `+1005 / -105` |
+| **3** | Worker 级 Storage Broadcast Cache | **已发 PR + 三模型瘦身并 force-push** | `lakehq/sail#3375` (`0ab6e00f`) | 5 files, `+571 / -5` |
+| **4** | `PushLeftSemiLeftAntiThroughJoin`（攻克 SF1000 Q18） | **已发 PR + 本地新增 `PushDownFilter` 顺序修复待 push** | `lakehq/sail#3376` (`ee521b93` 本地增量) | 17 files（本次 `+64`） |
+| **5** | 超大 Partitioned Join 自动切 SMJ（`SelectLargeSortMergeJoin`） | **已发 PR（三模型瘦身）** | `lakehq/sail#3381` (`03231f0c`) | 5 files, `+653` |
+| **6** | `SpillableHashJoinExec`：可落盘 Grace Hash Join + SMJ 倾斜兜底 | **已发 PR（三模型瘦身）** | `lakehq/sail#3382` (`e8e6f108`) | 11 files, `+1751` |
+| **7** | Worker 级共享 `PreparedHashJoinBuild` | **已发 PR（三模型瘦身）** | `lakehq/sail#3383` (`6a9b3591`) | 20 files, `+1072 / -9` |
+| **8** | `join_reorder` 支持 `SortMergeJoinExec` | **已发 PR（三模型瘦身）** | `lakehq/sail#3384` (`d40e29b7`) | 3 files, `+443 / -132` |
+| **9** | **分布式 CTE/子查询 Blocking Stage 复用** | **三模型复核修复 + 瘦身就绪，待确认发 PR** | `pr/reuse-blocking-shuffle-stage` (`1b7aaad2`) | 3 files, `+1036 / -3` |
+| **10** | **单 Worker 内存自动推导 SMJ 阈值（Hybrid Option C）** | **三模型复核修复 + 瘦身就绪（依赖 #3381）** | `pr/auto-smj-threshold` (`d0579e28`) | 5 files, `+292 / -27` |
+| **11** | 跨 Blocking Shuffle 分布式 Semi-Join Bloom Filter + `ParquetSource` 下推 + Min/Max 剪枝 | **保留在 `dev`**（6,300+ 行底座，待与上游对齐 RFC） | `ca34e670` → `a05ec43c` → `8624c127` → `5741cb3d` | SF1000 `q5 -43%`/`q8 -65%`/`q17 -52.6%`/`q21 -26.7s` |
+| **12** | AQE 运行时自适配（`SMJ ↔ HJ` 双向切换 + Build/Probe 翻转 + `SMJ → BHJ` + 槽位封顶） | **保留在 `dev`**（2,945 行 `adaptive.rs` 底座，待与上游对齐 RFC） | `9206e334` → `4ade70ac` → `5741cb3d` → `6932928e` | TPC-DS 99q `-21.9%`；Q18 Stage 8 `4.5 GB → 345 KB` |
 
 ### 上游可提交性分级（维护者视角需求体检）
 
@@ -1528,40 +1525,100 @@ AppConfig::effective_cluster_memory_bytes()
 
 ---
 
+## 附录：全部 PR 的标准 PR Description 汇总（便于直接 Review）
+
+> 本节集中列出**已发（8 个）+ 已三模型复核就绪待发（2 个新 PR + 1 个 #3376 增量更新）**的完整 PR Description、依赖顺序与精确 `git show` 命令，方便直接审阅。
+
+---
+
+### A. 已发 PR（8 个，均在 `lakehq/sail` 上跑 CI）
+
+#### A1. PR #3323 — Storage Shuffle 写缓冲纳入 `MemoryPool`
+- **PR 链接**：`https://github.com/lakehq/sail/pull/3323` | **Commit**：`git show 10fbc61` | **依赖**：独立
+- **PR Title**：`fix(sail-execution): track storage shuffle write buffers in MemoryPool`
+- **PR Description**：将 `StorageStreamSink` 的 Arrow IPC 写缓冲区（`Vec<u8>`）按真实 `capacity()` 纳入 DataFusion `MemoryReservation` 记账，覆盖 `write()`、`finish()` 扩容以及错误/abort/Drop 归零释放，消除高并发写通道悄悄吃光内存触发 Linux OOM Killer 的问题。
+
+#### A2. PR #3360 — Storage Shuffle 流式读写（Multipart + `StreamDecoder`）
+- **PR 链接**：`https://github.com/lakehq/sail/pull/3360` | **Commit**：`git show f7218211`（已瘦身并 force-push） | **依赖**：独立
+- **PR Title**：`perf: stream storage shuffle writes via multipart and reads via Arrow StreamDecoder`
+- **PR Description**：写端超过 5 MiB 自动切换对象存储 Multipart 流式分片上传（≤5 MiB 走单次 `put`），读端用 Arrow `StreamDecoder` 分块增量解码替代整文件 `get()` 读入内存；本地磁盘直接走标准文件流式读写并修复了 range seek + `read_exact` 提前 EOF 问题。实测 1 TB 峰值 RSS 降低 ~37%，零新配置、纯标准 Arrow IPC 格式。
+
+#### A3. PR #3375 — Worker 级 Storage Broadcast Cache
+- **PR 链接**：`https://github.com/lakehq/sail/pull/3375` | **Commit**：`git show 0ab6e00f`（已瘦身并 force-push） | **依赖**：独立
+- **PR Title**：`perf: add worker-level broadcast cache for replicated storage shuffle streams`
+- **PR Description**：在 Worker 内为 replicated（广播）Storage Shuffle 流新增基于单调 `u64` generation ID 的并发单飞缓存（消除 `Arc` 循环引用及陈旧失败误删问题），避免同 Worker 上 64 个并发 Task 对同一广播流重复发起 `LIST/GET` 和重复解码。
+
+#### A4. PR #3376 — `PushLeftSemiLeftAntiThroughJoin`（含本地最新 `PushDownFilter` 顺序修复）
+- **PR 链接**：`https://github.com/lakehq/sail/pull/3376` | **本地最新 Commit**：`git show ee521b93`（待 push 更新到 #3376） | **依赖**：独立
+- **PR Title**：`perf: add PushLeftSemiLeftAntiThroughJoin logical optimizer rule`
+- **PR Description**：对标 Spark Catalyst 经典规则，将只引用 Join 单侧列的 `LeftSemi`/`LeftAnti` 下推到目标子表，把 1 TB TPC-H Q18 从 600s 超时拉进 281s。最新增量 commit `ee521b93` 将规则调整到 `PushDownFilter` 之后执行，确保选择性维度过滤先下推到扫描节点，避免未聚合的 Semi-Join 被误下推到已过滤兄弟分支下方（121/121 单测 + 0 clippy 警告）。
+
+#### A5. PR #3381 — 超大 Partitioned Join 自动切 `SortMergeJoinExec`
+- **PR 链接**：`https://github.com/lakehq/sail/pull/3381` | **Commit**：`git show 03231f0c` | **依赖**：独立
+- **PR Title**：`feat(sail-physical-optimizer): add SelectLargeSortMergeJoin rule for large partitioned joins`
+- **PR Description**：新增 `SelectLargeSortMergeJoin` 物理优化规则与实验性配置 `optimizer.sort_merge_join_threshold_bytes`（默认 `0` 关闭）。当 Partitioned `HashJoinExec` 估算 build 侧总字节数达到阈值且键类型受 `SortMergeJoinExec` 支持时，自动转为可落盘的 `SortMergeJoinExec`（保留 projection、filter、null_equality，并由下游自动补齐排序与重分区）。
+
+#### A6. PR #3382 — `SpillableHashJoinExec`（Grace Hash Join 落盘 + SMJ 倾斜兜底）
+- **PR 链接**：`https://github.com/lakehq/sail/pull/3382` | **Commit**：`git show e8e6f108` | **依赖**：独立
+- **PR Title**：`feat(physical-plan,optimizer,execution): add SpillableHashJoinExec with Grace Hash Join spill and SMJ skew fallback`
+- **PR Description**：新增 `SpillableHashJoinExec` 与默认关闭开关 `optimizer.enable_spillable_hash_join`。三段式自适应执行：内存充足走原生 `HashJoinExec` 快路径；build 侧 OOM 自动切 Grace Hash Join 分桶落盘（对标 DuckDB / Velox / Trino）；极端单 key 倾斜递归分桶仍放不下时自动回退外部 `SortMergeJoinExec`（对标 Spark / Velox）。实测 1 TB TPC-H Q9 峰值内存从 **80 GiB OOM 降至 7.34 GiB 通过（>10× 下降）**。
+
+#### A7. PR #3383 — Worker 级共享 `PreparedHashJoinBuild`
+- **PR 链接**：`https://github.com/lakehq/sail/pull/3383` | **Commit**：`git show 6a9b3591` | **依赖**：独立
+- **PR Title**：`perf(sail-execution): share PreparedHashJoinBuild across tasks on the same worker`
+- **PR Description**：对标 Spark `BroadcastExchangeExec` 和 Trino `LookupSourceFactory`，在同 Worker 并发 sibling task 之间通过 `OnceCell` 共享同一份 `JoinLeftData`（复用 DataFusion `HashJoinExec::with_prepared_build`），按 `JobId` 回收并受单条/总字节 FIFO 预算保护（`cluster.prepared_hash_build_cache_max_entry_bytes` / `max_total_bytes`），仅对 replicated `StageInputExec` 白名单生效。TPC-DS SF100 实测触发共享复用 **83 次**。
+
+#### A8. PR #3384 — `join_reorder` 支持 `SortMergeJoinExec`
+- **PR 链接**：`https://github.com/lakehq/sail/pull/3384` | **Commit**：`git show d40e29b7` | **依赖**：独立
+- **PR Title**：`feat(sail-physical-optimizer): support SortMergeJoinExec in join_reorder`
+- **PR Description**：扩展 `JoinReorder` 复用原有 `HashJoinExec` 构图与 DP 重排逻辑以同时支持 `SortMergeJoinExec`，修补 `prefer_hash_join = false` 时多表 Join 重排失效的缺口，并严格保留 `projection`、`filter` 和 `null_equality`（117/117 单测 + 0 clippy 警告）。
+
+---
+
+### B. 新增已复核瘦身、待确认发 PR（2 个新 PR + 1 个 #3376 更新）
+
+#### B1. `pr/reuse-blocking-shuffle-stage` — 分布式 CTE / 子查询相同 Blocking Stage 复用
+- **分支 / Commit**：`pr/reuse-blocking-shuffle-stage` (`git show 1b7aaad2`) | **依赖**：完全独立（基于 `upstream/main`）
+- **PR Title（英文）**：`perf(sail-execution): deduplicate identical blocking storage shuffle stages in JobGraph`
+- **PR Description（中文，英文版对应提交）**：
+  - **做什么**：在 Storage Shuffle 模式下，于 `JobGraph` 层自动识别并合并结构完全相同的 `Blocking` Stage（例如 SQL 中的重复 CTE 或相同子查询扫描/聚合，如 TPC-H Q15、TPC-DS Q4/Q11/Q31/Q74），让多个下游消费者直接共享同一份已落盘的 Shuffle 输出，避免重复扫表和重复 Shuffle。
+  - **为什么需要**：Storage Shuffle 产出的中间文件会持久化到整个 Job 结束，天然支持多消费者复用；但此前 `JobGraph` 对每处 CTE 引用都会重复生成并执行整条上游扫描/聚合 Stage 链。
+  - **核心设计与业界参照**：对标 Spark 的 `ReuseExchange`，采用严格白名单（仅允许确定性、无副作用、无动态过滤器、无 volatile UDAF、无不透明 `extensions` 的 `ParquetSource` 与核心算子）+ 结构化签名（涵盖 Parquet 路径/范围/e-tag/`partition_values`/选项、Aggregate `GROUPING SETS` 与 UDAF 签名、带类型的 `ScalarValue` 字面量签名以及 Arrow Schema/Field metadata），自动忽略 Sail 匿名列别名 `#<digits>` 并在消费者侧插入轻量重命名 `ProjectionExec` 同时保留排序与哈希分区属性；全量 staged 校验后原子提交，遇到 `range_shuffles` 或 `barriers` 自动跳过。
+  - **验证**：4 组单测全绿（含 7 种负面防误合并表格测试：内存源、文件 `extensions`、`sum` vs `max`、路径含 `#N`、不同过滤条件、字符串字面量撞 `#N` 别名、不同 `partition_values`，以及保序 `output_ordering` 回归测试），`clippy --no-deps --tests -- -D warnings` 0 警告。
+
+#### B2. `pr/auto-smj-threshold` — 单 Worker 内存自动推导 SMJ 阈值（Hybrid Option C）
+- **分支 / Commit**：`pr/auto-smj-threshold` (`git show d0579e28`) | **依赖**：**基于 PR #3381（`pr/select-large-sort-merge-join`）**，等 #3381 合入后提交
+- **PR Title（英文）**：`perf(sail-physical-optimizer): derive auto SMJ threshold from per-worker memory and target_partitions`
+- **PR Description（中文，英文版对应提交）**：
+  - **做什么**：将 `SelectLargeSortMergeJoin` 的固定字节阈值升级为 `SortMergeJoinThreshold::{Disabled, Fixed(u64), Auto { executor_memory_bytes, worker_task_slots }}`。当 `optimizer.sort_merge_join_threshold_bytes = 0`（默认）时，基于**单 Worker 内存 `M`、单 Worker 并发槽位 `S` 与查询分区数 `P`** 自动推导阈值，完全不依赖集群总节点数 `worker_max_count`。
+  - **为什么需要**：多租户集群上不同 Job 并发共享集群，按集群总内存估算阈值会在并发负载下 OOM；单条 Join 能否放进内存取决于单个 Worker 的内存容量与并发度。
+  - **核心公式（Hybrid Option C）**：取两道安全上界的较小值——① 均匀分槽上界 `M * P / (5 * S)`（保证 `S` 个并发分区在 2.5× 哈希开销下不超过单 Worker 50% 内存）；② 10% 热点 key 倾斜 + 并发均匀负载联合上界 `3 * M * P / (P + 9 * S)`（保证热点 Worker 在 2.5× 哈希开销下不超过 75% 内存，且随 `P/S → ∞` 平滑趋近 `3 * M`）；下限保护 `min(256 MiB, M/4).max(1)`；`worker_task_slots = None / Some(0)` 保守按 `S = P` 处理。
+  - **验证**：`sail-common` 13 组公式矩阵 + worker-scoped 配置单测全绿，`sail-physical-optimizer` `sort_merge_join` 全绿，`sail-common / sail-physical-optimizer / sail-session` `clippy --no-deps --tests -- -D warnings` 0 警告。
+
+---
+
 ## 第五部分：终端审阅 Diff 命令速查
 
 ```bash
-# 已发 PR (#3323, CI 全绿 + Copilot Approval)
-git diff upstream/main...pr/storage-shuffle-memory-pool
+# 已发 PR（均已瘦身并验证）
+git show 10fbc61   # PR #3323: Storage Shuffle 写缓冲纳入 MemoryPool
+git show f7218211  # PR #3360: Storage Shuffle 流式读写 (Multipart + StreamDecoder)
+git show 0ab6e00f  # PR #3375: Worker 级 Storage Broadcast Cache
+git show ee521b93  # PR #3376 增量更新: PushLeftSemiLeftAntiThroughJoin 调至 PushDownFilter 之后
+git show 03231f0c  # PR #3381: SelectLargeSortMergeJoin
+git show e8e6f108  # PR #3382: SpillableHashJoinExec (Grace Hash Join + SMJ 倾斜兜底)
+git show 6a9b3591  # PR #3383: Worker 级共享 PreparedHashJoinBuild
+git show d40e29b7  # PR #3384: join_reorder 支持 SortMergeJoinExec
 
-# 待审阅/待发 PR 4 (join_reorder 支持 SMJ，已基于最新 main + Claude 复核)
-git diff upstream/main...pr/join-reorder-smj
+# 新增已三模型复核就绪、待确认发 PR
+git show 1b7aaad2  # pr/reuse-blocking-shuffle-stage: 分布式 CTE/子查询 Blocking Stage 复用（独立）
+git show d0579e28  # pr/auto-smj-threshold: 单 Worker 内存自动推导 SMJ 阈值（依赖 #3381）
 
-# 待审阅/待发 PR 6 (Worker 级共享 PreparedHashJoinBuild，已基于最新 main + Claude 复核)
-git diff upstream/main...pr/shared-prepared-hash-join-build
-
-# 已发 PR (#3375, 20/20 CI 全绿: Worker 级 Storage Broadcast Cache)
-git diff upstream/main...pr/storage-shuffle-broadcast-cache
-
-# 待审阅/待发 PR 8 (超大 Partitioned Join 自动切 SMJ，已基于最新 main + Claude 复核)
-git diff upstream/main...pr/select-large-sort-merge-join
-
-# 已发 PR (#3360, CI 全绿: Storage Shuffle 流式读写)
-git diff upstream/main...pr/storage-shuffle-streaming-io
-
-# 待审阅/待发 SpillableHashJoinExec (可落盘 Grace Hash Join + SMJ 倾斜兜底，已 Claude 复核)
-git diff upstream/main...pr/spillable-hash-join
-
-# 已发 PR (#3376, 14/14 CI 全绿: PushLeftSemiLeftAntiThroughJoin)
-git diff upstream/main...pr/push-down-semi-anti-join
-
-# dev 上最新优化 commit
-git show 377ca81   # Q14 Dynamic Filter 死锁修复
-git show 2e97189   # AQE Broadcast Join 放大门槛修复
-git show 9206e33   # AQE SMJ -> BHJ 转换与 SortExec 消除
-git show aafec1e   # Storage Shuffle 流式读写 (Multipart + StreamDecoder)
-git show 1ab2eff   # AQE Worker 级广播放大核算 + SMJ Skew 单测
-git show ca34e67   # 跨 Blocking Shuffle 分布式 Semi-Join Bloom Filter 剪枝
-git show dd3c9937  # PushLeftSemiLeftAntiThroughJoin (TPC-H SF1000 22/22)
+# dev 上最新优化 commit（AQE / 分布式 Bloom Filter 底座线）
+git show ca34e670  # 跨 Blocking Shuffle 分布式 Semi-Join Bloom Filter 剪枝
 git show a05ec43c  # ParquetSource Bloom Filter 下推 + Late Materialization
+git show 8624c127  # LeftAnti Bloom Filter + 跨 Stage Min/Max RowGroup 剪枝
+git show 4ade70ac  # AQE 运行时 SMJ <-> Partitioned HashJoin 双向切换
+git show 5741cb3d  # Q21 链式 LeftAnti Bloom 下推 + Spillable AQE 槽位封顶 + TopK/Agg 下 SMJ->HJ
+git show 6932928e  # AQE 运行时 HashJoin Build/Probe 翻转 + Forward/Merge 保序就地 SMJ->HJ
 ```
