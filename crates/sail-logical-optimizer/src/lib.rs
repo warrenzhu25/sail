@@ -19,6 +19,7 @@ mod lateral_join;
 mod nested_cast;
 mod partition_sensitive_subquery;
 mod prune_seeded_random;
+mod push_down_projection_expr;
 mod push_down_semi_anti_join;
 mod resolve_lambda_variables;
 mod reuse_semi_join_aggregate;
@@ -40,6 +41,7 @@ use lateral_join::DecorrelateLateralProjection;
 pub use nested_cast::rewrite_nested_nullability_casts;
 pub use partition_sensitive_subquery::pull_up_correlated_filters_in_predicate_subquery;
 use prune_seeded_random::PruneSeededRandomColumns;
+use push_down_projection_expr::PushDownProjectionExpressionsThroughJoin;
 use push_down_semi_anti_join::PushLeftSemiLeftAntiThroughJoin;
 use resolve_lambda_variables::ResolveLambdaVariables;
 use reuse_semi_join_aggregate::ReuseSemiJoinAggregate;
@@ -117,6 +119,7 @@ pub fn default_optimizer_rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
             // `PushLeftSemiLeftAntiThroughJoin` evaluates its filtered-sibling selectivity guard.
             custom.push(Arc::new(PushLeftSemiLeftAntiThroughJoin));
             custom.push(Arc::new(ReuseSemiJoinAggregate));
+            custom.push(Arc::new(PushDownProjectionExpressionsThroughJoin));
             continue;
         }
         if rule.name() == ScalarSubqueryToJoin::new().name() {
