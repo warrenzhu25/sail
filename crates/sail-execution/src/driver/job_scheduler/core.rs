@@ -114,6 +114,13 @@ impl JobScheduler {
         if let Err(err) = graph.merge_subsumed_parquet_blocking_stages(&mut extra_stage_deps) {
             warn!("skipping subsumed Parquet stage merge for job {job_id}: {err}");
         }
+        if let Err(err) =
+            graph.reuse_parquet_blocking_stage_for_partial_aggregate(&mut extra_stage_deps)
+        {
+            warn!(
+                "skipping partial-aggregate Parquet blocking stage reuse for job {job_id}: {err}"
+            );
+        }
         debug!("job {job_id} job graph \n{graph}");
         let (context, abort_cleanups) = Self::register_abort_cleanups(&graph, &context)?;
 

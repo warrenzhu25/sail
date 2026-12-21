@@ -1501,6 +1501,552 @@ impl JobGraph {
         }
         Ok(collapsed)
     }
+
+    /// Eliminates a duplicate Parquet scan underneath a `Partial Aggregate -> Blocking Shuffle ->
+    /// FinalPartitioned Aggregate` pipeline when an existing non-aggregated blocking Parquet scan
+    /// reads the exact same files, static predicates, and cross-stage Bloom filters, is already
+    /// identically `Hash`-partitioned on the same underlying key column(s), and projects a
+    /// superset of the columns needed by the aggregate.
+    ///
+    /// For example, in TPC-H Q17 both `lineitem ⋈ part` and `SELECT l_partkey, 0.2 * avg(l_quantity)
+    /// FROM lineitem GROUP BY l_partkey` scan 277 GB `lineitem` pruned by the exact same `part`
+    /// Bloom filter and hash-partitioned on `l_partkey`. Reusing the already-materialized
+    /// ~100 MB blocking shuffle via `SinglePartitioned Aggregate` eliminates the entire second
+    /// 47.8 GB `lineitem.l_partkey` scan.
+    pub fn reuse_parquet_blocking_stage_for_partial_aggregate(
+        &mut self,
+        extra_stage_deps: &mut Vec<(usize, usize)>,
+    ) -> ExecutionResult<usize> {
+        if !matches!(
+            self.options.shuffle_backend,
+            ShuffleBackendKind::Storage { .. }
+        ) || !self.range_shuffles.is_empty()
+            || self.stages.len() < 4
+        {
+            return Ok(0);
+        }
+
+        // Index cross-blocking RuntimeFilterCollectExec specs by filter_id.
+        let mut runtime_filter_map: HashMap<u64, (usize, String, String)> = HashMap::new();
+        for (s, stage) in self.stages.iter().enumerate() {
+            let _ = stage.plan.apply(|node| {
+                if let Some(rfc) = node.downcast_ref::<RuntimeFilterCollectExec>() {
+                    for spec in rfc.specs() {
+                        runtime_filter_map.insert(
+                            spec.filter_id,
+                            (
+                                s,
+                                spec.build_key_expr.to_string(),
+                                spec.probe_key_expr.to_string(),
+                            ),
+                        );
+                    }
+                }
+                Ok(TreeNodeRecursion::Continue)
+            });
+        }
+
+        let num_stages = self.stages.len();
+        let mut direct_consumers = vec![0usize; num_stages];
+        for stage in &self.stages {
+            for input in &stage.inputs {
+                direct_consumers[input.stage] += 1;
+            }
+        }
+
+        // Transitive ancestor sets (including `extra_stage_deps`) for acyclicity checks.
+        let mut ancestors: Vec<HashSet<usize>> = vec![HashSet::new(); num_stages];
+        for s in 0..num_stages {
+            for input in &self.stages[s].inputs {
+                ancestors[s].insert(input.stage);
+                let up: Vec<usize> = ancestors[input.stage].iter().copied().collect();
+                ancestors[s].extend(up);
+            }
+        }
+        for &(b, p) in extra_stage_deps.iter() {
+            if b < num_stages && p < num_stages {
+                ancestors[p].insert(b);
+                let up: Vec<usize> = ancestors[b].iter().copied().collect();
+                ancestors[p].extend(up);
+            }
+        }
+
+        #[derive(Clone, PartialEq, Eq, Hash)]
+        struct ScanMatchKey {
+            file_sig: String,
+            static_pred_sigs: Vec<String>,
+            runtime_filters: Vec<(usize, String, String)>,
+            hash_key_cols: Vec<usize>,
+            hash_channels: usize,
+        }
+
+        struct BaseScanCandidate {
+            blocking_stage: usize,
+            /// Maps underlying Parquet `file_schema` col idx -> output col idx in `blocking_stage`.
+            table_col_to_out: HashMap<usize, usize>,
+        }
+
+        let extract_ds_signature =
+            |ds: &DataSourceExec| -> Option<(String, Vec<usize>, Vec<String>, Vec<(usize, String, String)>, Vec<u64>)> {
+                if ds.fetch().is_some() {
+                    return None;
+                }
+                let (file_scan, parquet) = ds.downcast_to_file_source::<ParquetSource>()?;
+                if file_scan.limit.is_some()
+                    || !file_scan
+                        .file_groups
+                        .iter()
+                        .all(|fg| fg.files().iter().all(file_extensions_are_safe))
+                {
+                    return None;
+                }
+                let projected_table_cols: Vec<usize> = match parquet.projection() {
+                    Some(proj) => proj
+                        .iter()
+                        .map(|pe| pe.expr.downcast_ref::<Column>().map(|c| c.index()))
+                        .collect::<Option<Vec<_>>>()?,
+                    None => (0..file_scan.file_schema().fields().len()).collect(),
+                };
+                let mut static_preds = Vec::new();
+                let mut runtime_filters = Vec::new();
+                let mut runtime_filter_ids = Vec::new();
+                if let Some(filter) = parquet.filter()
+                    && !split_and_predicates(
+                        &filter,
+                        &runtime_filter_map,
+                        &mut static_preds,
+                        &mut runtime_filters,
+                        &mut runtime_filter_ids,
+                    )
+                {
+                    return None;
+                }
+                let mut static_pred_sigs: Vec<String> =
+                    static_preds.iter().map(|p| p.to_string()).collect();
+                static_pred_sigs.sort();
+                runtime_filters.sort();
+
+                let mut file_sig = format!(
+                    "url={};comp={:?};opts={:?};pcols={:?};files=[",
+                    file_scan.object_store_url,
+                    file_scan.file_compression_type,
+                    parquet.table_parquet_options(),
+                    file_scan.table_partition_cols(),
+                );
+                for fg in &file_scan.file_groups {
+                    file_sig.push('[');
+                    for f in fg.files() {
+                        file_sig.push_str(&format!(
+                            "{}:{}:{:?}:{:?}:{:?}:{:?};",
+                            f.object_meta.location,
+                            f.object_meta.size,
+                            f.object_meta.e_tag,
+                            f.object_meta.version,
+                            f.range,
+                            f.partition_values,
+                        ));
+                    }
+                    file_sig.push(']');
+                }
+                file_sig.push_str("];schema=[");
+                for field in file_scan.file_schema().fields() {
+                    file_sig.push_str(&format!(
+                        "{}:{}:{};",
+                        field.name(),
+                        field.data_type(),
+                        field.is_nullable()
+                    ));
+                }
+                file_sig.push(']');
+                Some((
+                    file_sig,
+                    projected_table_cols,
+                    static_pred_sigs,
+                    runtime_filters,
+                    runtime_filter_ids,
+                ))
+            };
+
+        // 1. Collect non-aggregated Parquet blocking stages.
+        let mut bases_by_key: HashMap<ScanMatchKey, Vec<BaseScanCandidate>> = HashMap::new();
+        for b_idx in 0..num_stages {
+            let b_stage = &self.stages[b_idx];
+            if !matches!(b_stage.mode, OutputMode::Blocking)
+                || b_stage.inputs.len() != 1
+                || !matches!(b_stage.inputs[0].mode, InputMode::Shuffle)
+                || !peel_cooperative(&b_stage.plan).is::<StageInputExec<usize>>()
+            {
+                continue;
+            }
+            let s_idx = b_stage.inputs[0].stage;
+            let s_stage = &self.stages[s_idx];
+            if !matches!(s_stage.mode, OutputMode::Pipelined) || !s_stage.inputs.is_empty() {
+                continue;
+            }
+            let OutputDistribution::Hash { keys, channels } = &s_stage.distribution else {
+                continue;
+            };
+            let Some(ds) = peel_cooperative(&s_stage.plan).downcast_ref::<DataSourceExec>() else {
+                continue;
+            };
+            let Some((file_sig, projected_table_cols, static_pred_sigs, runtime_filters, _)) =
+                extract_ds_signature(ds)
+            else {
+                continue;
+            };
+            let Some(hash_key_cols): Option<Vec<usize>> = keys
+                .iter()
+                .map(|k| {
+                    k.downcast_ref::<Column>()
+                        .and_then(|c| projected_table_cols.get(c.index()).copied())
+                })
+                .collect()
+            else {
+                continue;
+            };
+            let mut table_col_to_out = HashMap::new();
+            for (out_idx, &table_col) in projected_table_cols.iter().enumerate() {
+                table_col_to_out.entry(table_col).or_insert(out_idx);
+            }
+            bases_by_key
+                .entry(ScanMatchKey {
+                    file_sig,
+                    static_pred_sigs,
+                    runtime_filters,
+                    hash_key_cols,
+                    hash_channels: *channels,
+                })
+                .or_default()
+                .push(BaseScanCandidate {
+                    blocking_stage: b_idx,
+                    table_col_to_out,
+                });
+        }
+
+        if bases_by_key.is_empty() {
+            return Ok(0);
+        }
+
+        // 2. Match `Partial Aggregate -> Blocking Shuffle -> FinalPartitioned Aggregate` pipelines.
+        let mut dead_stages: HashSet<usize> = HashSet::new();
+        let mut dead_filter_ids: HashSet<u64> = HashSet::new();
+        let mut reused = 0usize;
+
+        for b_idx in 0..num_stages {
+            if direct_consumers[b_idx] != 1 {
+                continue;
+            }
+            let p_idx = {
+                let b_stage = &self.stages[b_idx];
+                if !matches!(b_stage.mode, OutputMode::Blocking)
+                    || b_stage.inputs.len() != 1
+                    || !matches!(b_stage.inputs[0].mode, InputMode::Shuffle)
+                    || !peel_cooperative(&b_stage.plan).is::<StageInputExec<usize>>()
+                {
+                    continue;
+                }
+                b_stage.inputs[0].stage
+            };
+            if direct_consumers[p_idx] != 1 {
+                continue;
+            }
+
+            let Some((
+                match_key,
+                agg_ds_schema,
+                agg_projected_cols,
+                partial_group,
+                partial_aggrs,
+                partial_filters,
+                partial_schema,
+                agg_filter_ids,
+            )) = ({
+                let p_stage = &self.stages[p_idx];
+                if !matches!(p_stage.mode, OutputMode::Pipelined) || !p_stage.inputs.is_empty() {
+                    None
+                } else if let OutputDistribution::Hash { keys, channels } = &p_stage.distribution
+                    && let Some(partial) =
+                        peel_cooperative(&p_stage.plan).downcast_ref::<AggregateExec>()
+                    && *partial.mode() == AggregateMode::Partial
+                    && partial.limit_options().is_none()
+                    && partial.group_expr().groups().len() <= 1
+                    && let Some(ds) =
+                        peel_cooperative(partial.input()).downcast_ref::<DataSourceExec>()
+                    && let Some((
+                        file_sig,
+                        projected_table_cols,
+                        static_pred_sigs,
+                        runtime_filters,
+                        runtime_filter_ids,
+                    )) = extract_ds_signature(ds)
+                {
+                    let hash_key_cols: Option<Vec<usize>> = keys
+                        .iter()
+                        .map(|k| {
+                            let col = k.downcast_ref::<Column>()?;
+                            let (g_expr, _) = partial.group_expr().expr().get(col.index())?;
+                            let in_col = g_expr.downcast_ref::<Column>()?;
+                            projected_table_cols.get(in_col.index()).copied()
+                        })
+                        .collect();
+                    hash_key_cols.map(|hash_key_cols| {
+                        (
+                            ScanMatchKey {
+                                file_sig,
+                                static_pred_sigs,
+                                runtime_filters,
+                                hash_key_cols,
+                                hash_channels: *channels,
+                            },
+                            ds.schema(),
+                            projected_table_cols,
+                            partial.group_expr().clone(),
+                            partial.aggr_expr().to_vec(),
+                            partial.filter_expr().to_vec(),
+                            partial.schema(),
+                            runtime_filter_ids,
+                        )
+                    })
+                } else {
+                    None
+                }
+            }) else {
+                continue;
+            };
+
+            let Some(base_candidates) = bases_by_key.get(&match_key) else {
+                continue;
+            };
+
+            // Locate the single consumer stage `c_idx` of `b_idx`.
+            let Some((c_idx, c_input_idx)) = self.stages.iter().enumerate().find_map(|(cs, st)| {
+                st.inputs.iter().enumerate().find_map(|(ii, inp)| {
+                    (inp.stage == b_idx && matches!(inp.mode, InputMode::Forward))
+                        .then_some((cs, ii))
+                })
+            }) else {
+                continue;
+            };
+
+            // Find a base candidate covering all required columns without creating a cycle.
+            let Some(base) = base_candidates.iter().find(|base| {
+                base.blocking_stage != b_idx
+                    && base.blocking_stage != c_idx
+                    && !ancestors[base.blocking_stage].contains(&c_idx)
+                    && agg_projected_cols
+                        .iter()
+                        .all(|col| base.table_col_to_out.contains_key(col))
+            }) else {
+                continue;
+            };
+
+            let base_b = base.blocking_stage;
+            let base_schema = self.stages[base_b].plan.schema();
+            let base_part = self.stages[base_b].plan.output_partitioning().clone();
+
+            // Rewrite `AggregateExec(FinalPartitioned)` over `StageInputExec(c_input_idx)` in
+            // `c_idx` into `AggregateExec(SinglePartitioned)` over `ProjectionExec(StageInputExec)`.
+            let mut matched = false;
+            let rewritten_c = Arc::clone(&self.stages[c_idx].plan)
+                .transform_up(|node| {
+                    if matched {
+                        return Ok(Transformed::no(node));
+                    }
+                    let Some(final_agg) = node.downcast_ref::<AggregateExec>() else {
+                        return Ok(Transformed::no(node));
+                    };
+                    if *final_agg.mode() != AggregateMode::FinalPartitioned
+                        || final_agg.limit_options().is_some()
+                    {
+                        return Ok(Transformed::no(node));
+                    }
+                    let Some(si) = final_agg.input().downcast_ref::<StageInputExec<usize>>() else {
+                        return Ok(Transformed::no(node));
+                    };
+                    if *si.input() != c_input_idx {
+                        return Ok(Transformed::no(node));
+                    }
+                    let new_si_props = si
+                        .properties()
+                        .as_ref()
+                        .clone()
+                        .with_partitioning(base_part.clone())
+                        .with_eq_properties(EquivalenceProperties::new(Arc::clone(&base_schema)));
+                    let new_si: Arc<dyn ExecutionPlan> =
+                        Arc::new(StageInputExec::new(c_input_idx, Arc::new(new_si_props)));
+
+                    let proj_exprs: Vec<ProjectionExpr> = agg_projected_cols
+                        .iter()
+                        .enumerate()
+                        .map(|(i, table_col)| {
+                            let base_out_idx = base.table_col_to_out[table_col];
+                            let src_name = base_schema.field(base_out_idx).name();
+                            let dst_name = agg_ds_schema.field(i).name().clone();
+                            ProjectionExpr {
+                                expr: Arc::new(Column::new(src_name, base_out_idx)),
+                                alias: dst_name,
+                            }
+                        })
+                        .collect();
+                    let proj_exec: Arc<dyn ExecutionPlan> =
+                        Arc::new(ProjectionExec::try_new(proj_exprs, new_si)?);
+                    let single_agg: Arc<dyn ExecutionPlan> = Arc::new(AggregateExec::try_new(
+                        AggregateMode::SinglePartitioned,
+                        partial_group.clone(),
+                        partial_aggrs.clone(),
+                        partial_filters.clone(),
+                        proj_exec,
+                        Arc::clone(&agg_ds_schema),
+                    )?);
+                    if single_agg.schema() != final_agg.schema() {
+                        return Ok(Transformed::no(node));
+                    }
+                    let _ = &partial_schema;
+                    matched = true;
+                    Ok(Transformed::yes(single_agg))
+                })?
+                .data;
+
+            if !matched {
+                continue;
+            }
+
+            self.stages[c_idx].inputs[c_input_idx].stage = base_b;
+            self.stages[c_idx].plan = rewritten_c;
+            dead_stages.insert(p_idx);
+            dead_stages.insert(b_idx);
+            dead_filter_ids.extend(agg_filter_ids);
+            // Update `ancestors` so subsequent matches in the same loop see the new edge.
+            ancestors[c_idx].insert(base_b);
+            let up: Vec<usize> = ancestors[base_b].iter().copied().collect();
+            ancestors[c_idx].extend(up);
+            reused += 1;
+            debug!(
+                "reuse_parquet_blocking_stage_for_partial_aggregate: replaced agg scan {p_idx} -> blocking {b_idx} with base blocking {base_b} in consumer {c_idx}"
+            );
+        }
+
+        if reused == 0 {
+            return Ok(0);
+        }
+
+        // Strip dead duplicate RuntimeFilterSpecs from surviving build stages.
+        if !dead_filter_ids.is_empty() {
+            for (s, stage) in self.stages.iter_mut().enumerate() {
+                if dead_stages.contains(&s) {
+                    continue;
+                }
+                stage.plan = Arc::clone(&stage.plan)
+                    .transform_up(|node| {
+                        let Some(rfc) = node.downcast_ref::<RuntimeFilterCollectExec>() else {
+                            return Ok(Transformed::no(node));
+                        };
+                        let kept: Vec<_> = rfc
+                            .specs()
+                            .iter()
+                            .filter(|sp| !dead_filter_ids.contains(&sp.filter_id))
+                            .cloned()
+                            .collect();
+                        if kept.len() == rfc.specs().len() {
+                            return Ok(Transformed::no(node));
+                        }
+                        if kept.is_empty() {
+                            return Ok(Transformed::yes(Arc::clone(rfc.input())));
+                        }
+                        Ok(Transformed::yes(Arc::new(RuntimeFilterCollectExec::new(
+                            Arc::clone(rfc.input()),
+                            kept,
+                        ))))
+                    })?
+                    .data;
+            }
+        }
+
+        // Topologically sort surviving stages (preserving both `stage.inputs` and
+        // `extra_stage_deps` ordering) so `input.stage < s` holds for all stages.
+        let mut in_degree: HashMap<usize, usize> = HashMap::new();
+        let mut adj: HashMap<usize, Vec<usize>> = HashMap::new();
+        for s in 0..num_stages {
+            if !dead_stages.contains(&s) {
+                in_degree.insert(s, 0);
+            }
+        }
+        for (s, stage) in self.stages.iter().enumerate() {
+            if dead_stages.contains(&s) {
+                continue;
+            }
+            for input in &stage.inputs {
+                if !dead_stages.contains(&input.stage) {
+                    adj.entry(input.stage).or_default().push(s);
+                    *in_degree.entry(s).or_insert(0) += 1;
+                }
+            }
+        }
+        for &(b, p) in extra_stage_deps.iter() {
+            if !dead_stages.contains(&b) && !dead_stages.contains(&p) {
+                adj.entry(b).or_default().push(p);
+                *in_degree.entry(p).or_insert(0) += 1;
+            }
+        }
+        let mut ready: Vec<usize> = in_degree
+            .iter()
+            .filter_map(|(&s, &deg)| (deg == 0).then_some(s))
+            .collect();
+        ready.sort_unstable();
+        let mut topo_order: Vec<usize> = Vec::with_capacity(in_degree.len());
+        while !ready.is_empty() {
+            let u = ready.remove(0);
+            topo_order.push(u);
+            if let Some(neighbors) = adj.get(&u) {
+                for &v in neighbors {
+                    if let Some(deg) = in_degree.get_mut(&v) {
+                        *deg -= 1;
+                        if *deg == 0 {
+                            ready.push(v);
+                        }
+                    }
+                }
+                ready.sort_unstable();
+            }
+        }
+        if topo_order.len() != in_degree.len() {
+            return Err(ExecutionError::InternalError(
+                "cycle detected during reuse_parquet_blocking_stage_for_partial_aggregate"
+                    .to_string(),
+            ));
+        }
+
+        let mut old_to_new: HashMap<usize, usize> = HashMap::with_capacity(topo_order.len());
+        for (new_idx, &old_idx) in topo_order.iter().enumerate() {
+            old_to_new.insert(old_idx, new_idx);
+        }
+
+        let mut old_stages: Vec<Option<_>> = self.stages.drain(..).map(Some).collect();
+        let mut new_stages = Vec::with_capacity(topo_order.len());
+        for old_s in topo_order {
+            let mut stage = old_stages[old_s].take().ok_or_else(|| {
+                ExecutionError::InternalError(format!("duplicate stage {old_s} in topo_order"))
+            })?;
+            for input in &mut stage.inputs {
+                input.stage = *old_to_new.get(&input.stage).ok_or_else(|| {
+                    ExecutionError::InternalError(format!(
+                        "stage {old_s} references pruned stage {}",
+                        input.stage
+                    ))
+                })?;
+            }
+            new_stages.push(stage);
+        }
+        self.stages = new_stages;
+
+        let remapped_deps: Vec<(usize, usize)> = extra_stage_deps
+            .iter()
+            .filter_map(|&(b, p)| Some((*old_to_new.get(&b)?, *old_to_new.get(&p)?)))
+            .collect();
+        *extra_stage_deps = remapped_deps;
+
+        Ok(reused)
+    }
 }
 
 fn parquet_scan_is_disjoint_on_col(file_scan: &FileScanConfig, table_col_idx: usize) -> bool {
@@ -2145,6 +2691,147 @@ mod tests {
         // 3. Missing stats / nullable partition -> must NOT collapse.
         let (mut graph_missing, _) = build_graph(Some((1, 100)), None)?;
         assert_eq!(graph_missing.collapse_disjoint_key_having_aggregates()?, 0);
+
+        Ok(())
+    }
+
+    #[test]
+    fn reuse_parquet_blocking_stage_for_partial_aggregate_matches_and_guards() -> ExecutionResult<()>
+    {
+        use datafusion::functions_aggregate::sum::sum_udaf;
+        use datafusion::physical_expr::aggregate::AggregateExprBuilder;
+        use datafusion::physical_expr::expressions::lit;
+        use datafusion::physical_plan::aggregates::PhysicalGroupBy;
+        use sail_common_datafusion::scan::ParquetScanMetadata;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("l_partkey", DataType::Int64, false),
+            Field::new("l_quantity", DataType::Int64, false),
+            Field::new("l_extendedprice", DataType::Int64, false),
+        ]));
+
+        let make_scan = |cols: &[(usize, &str)],
+                         static_pred: Option<Arc<dyn PhysicalExpr>>|
+         -> ExecutionResult<Arc<dyn ExecutionPlan>> {
+            let mut pq = ParquetSource::new(Arc::clone(&schema));
+            if let Some(pred) = static_pred {
+                pq = pq.with_predicate(pred);
+            }
+            let proj = ProjectionExprs::new(
+                cols.iter()
+                    .map(|&(idx, alias)| ProjectionExpr {
+                        expr: Arc::new(Column::new(schema.field(idx).name(), idx)),
+                        alias: alias.to_string(),
+                    })
+                    .collect::<Vec<_>>(),
+            );
+            let pq_fs = pq.try_pushdown_projection(&proj)?.unwrap();
+            let mut pf = PartitionedFile::new("lineitem.parquet".to_string(), 1024);
+            pf.extensions
+                .insert(ParquetScanMetadata { row_groups: vec![] });
+            let cfg = FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), pq_fs)
+                .with_file(pf)
+                .build();
+            Ok(DataSourceExec::from_data_source(cfg))
+        };
+
+        // Build Q17-like join: `FinalPartitioned(Partial(l_partkey, sum(l_quantity)))` ⋈ `base(l_partkey, l_quantity, l_extendedprice)`.
+        let build_q17_graph =
+            |base_cols: &[(usize, &str)],
+             agg_pred: Option<Arc<dyn PhysicalExpr>>|
+             -> ExecutionResult<(JobGraph, SchemaRef)> {
+                let agg_ds = make_scan(&[(0, "#26"), (1, "#27")], agg_pred)?;
+                let agg_in_schema = agg_ds.schema();
+                let aggr_expr = Arc::new(
+                    AggregateExprBuilder::new(
+                        sum_udaf(),
+                        vec![Arc::new(Column::new("#27", 1))],
+                    )
+                    .schema(Arc::clone(&agg_in_schema))
+                    .alias("sum_qty")
+                    .build()?,
+                );
+                let partial: Arc<dyn ExecutionPlan> = Arc::new(AggregateExec::try_new(
+                    AggregateMode::Partial,
+                    PhysicalGroupBy::new_single(vec![(
+                        Arc::new(Column::new("#26", 0)) as Arc<dyn PhysicalExpr>,
+                        "#26".to_string(),
+                    )]),
+                    vec![Arc::clone(&aggr_expr)],
+                    vec![None],
+                    agg_ds,
+                    Arc::clone(&agg_in_schema),
+                )?);
+                let agg_repart: Arc<dyn ExecutionPlan> = Arc::new(RepartitionExec::try_new(
+                    partial,
+                    Partitioning::Hash(vec![Arc::new(Column::new("#26", 0))], 4),
+                )?);
+                let final_agg: Arc<dyn ExecutionPlan> = Arc::new(AggregateExec::try_new(
+                    AggregateMode::FinalPartitioned,
+                    PhysicalGroupBy::new_single(vec![(
+                        Arc::new(Column::new("#26", 0)) as Arc<dyn PhysicalExpr>,
+                        "#26".to_string(),
+                    )]),
+                    vec![aggr_expr],
+                    vec![None],
+                    agg_repart,
+                    agg_in_schema,
+                )?);
+
+                let base_ds = make_scan(base_cols, None)?;
+                let base_repart: Arc<dyn ExecutionPlan> = Arc::new(RepartitionExec::try_new(
+                    base_ds,
+                    Partitioning::Hash(vec![Arc::new(Column::new("#1", 0))], 4),
+                )?);
+
+                let join: Arc<dyn ExecutionPlan> = Arc::new(HashJoinExec::try_new(
+                    final_agg,
+                    base_repart,
+                    vec![(
+                        Arc::new(Column::new("#26", 0)),
+                        Arc::new(Column::new("#1", 0)),
+                    )],
+                    None,
+                    &JoinType::Inner,
+                    None,
+                    PartitionMode::Partitioned,
+                    NullEquality::NullEqualsNothing,
+                    false,
+                )?);
+                let expected_schema = join.schema();
+                let graph = JobGraph::try_new(join, storage_options())?;
+                Ok((graph, expected_schema))
+            };
+
+        // 1. Positive case: base projects superset (0, 1, 2), matching filter & Hash(l_partkey).
+        let (mut graph, expected_schema) =
+            build_q17_graph(&[(0, "#1"), (1, "#2"), (2, "#3")], None)?;
+        let before = graph.stages().len();
+        let mut extra_deps = vec![];
+        let reused = graph.reuse_parquet_blocking_stage_for_partial_aggregate(&mut extra_deps)?;
+        assert_eq!(reused, 1);
+        assert_eq!(graph.stages().len(), before - 2);
+        assert_eq!(graph.stages().last().unwrap().plan.schema(), expected_schema);
+
+        // 2. Negative case: base does NOT project `l_quantity` (col 1) -> must NOT reuse.
+        let (mut graph_missing_col, _) = build_q17_graph(&[(0, "#1"), (2, "#3")], None)?;
+        assert_eq!(
+            graph_missing_col.reuse_parquet_blocking_stage_for_partial_aggregate(&mut extra_deps)?,
+            0
+        );
+
+        // 3. Negative case: agg scan has extra static predicate -> must NOT reuse.
+        let pred: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            Arc::new(Column::new("l_quantity", 1)),
+            Operator::Gt,
+            lit(10i64),
+        ));
+        let (mut graph_diff_pred, _) =
+            build_q17_graph(&[(0, "#1"), (1, "#2"), (2, "#3")], Some(pred))?;
+        assert_eq!(
+            graph_diff_pred.reuse_parquet_blocking_stage_for_partial_aggregate(&mut extra_deps)?,
+            0
+        );
 
         Ok(())
     }
