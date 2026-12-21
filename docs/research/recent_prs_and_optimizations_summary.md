@@ -864,10 +864,26 @@ DataFusion 有一个隐藏顺序不变量：一旦 `HashJoinExec` 挂载了 `Pre
 1. **前置背景：Storage Shuffle 为什么会吃掉几十 GB 内存？**
    - **写端旧做法**：Worker 写 Shuffle 文件时，把所有数据先塞进一个内存 `Vec<u8>`，非要攒满 **128 MiB** 才一次性 `store.put()` 上传。64 个输出通道同时写，单写缓冲就能吃掉数 GB 堆内存！
    - **读端旧做法**：下游读 Shuffle 文件时，一口气 `store.get().bytes()` 把整个 **128 MiB** 文件全读进内存，再整块丢给解码器！
-2. **核心洞察：Arrow IPC 天然支持“流式切片”！**
-   - Arrow IPC 流格式是纯顺序追加的（先写 Schema 头，再一帧帧追加 `RecordBatch`，最后写尾标），**永远不回头修改前面写过的字节**。
-   - 所以**写端**每攒够 `5 MiB` 就用 `std::mem::take` 把内存掏空，交给 S3/GCS 的 `MultipartUpload::put_part()` 发出去、立刻释放内存（小文件 <5 MiB 仍走单次 `put()`，零额外开销；出错或 Drop 自动 `abort()` 防孤儿分片）；
-   - **读端**换成 `into_stream()` + Arrow 60 非阻塞 `StreamDecoder`，网络/磁盘来一块字节就零拷贝喂进去，凑齐一个 `RecordBatch` 立刻吐给下游算子，内存占用从 128 MiB 压到几百 KB！
+2. **核心洞察：为什么是 `5 MiB`、`put` vs `multipart`、本地盘怎么处理、以及读端怎么流式解码？**
+   - **改之前 vs 改之后全景对比**：
+     ```text
+     [改之前：整文件攒满再读写（默认单文件上限 128 MiB）]
+       写端：上游 Batch ──▶ 一直往内存 Vec<u8> 里塞 ──▶ 攒满 128 MiB ──▶ 一次性 store.put(128 MiB)
+       读端：store.get() ──▶ .bytes().await 一次性把整份 128 MiB 吃进内存 ──▶ 同步 StreamReader 解码
+
+     [改之后：边攒边发、边拉边解]
+       写端：上游 Batch ──▶ 编码进 Vec<u8> ──▶ 每满 5 MiB 切一片发走并立刻释放内存（手里永远只留 < 5 MiB 尾巴）
+       读端：store.get() ──▶ 每次只拉一小块字节（如 1 MiB）──▶ 喂给 Arrow StreamDecoder ──▶ 凑够 1 个 Batch 立刻吐给下游并丢弃旧字节
+     ```
+   - **`put` vs `multipart` 与为什么偏偏是 `5 MiB`**：
+     - **`put`** 是单次整文件上传（1 次 RPC，延迟最低）；**`multipart`** 是分片流式上传（开启会话 → 分片上传 `put_part` → `complete` 合并）。
+     - AWS S3 / GCS / Cloudflare R2 等对象存储协议硬性规定：**除最后一片外，前面每一片必须 ≥ 5 MiB**，R2 甚至要求前面所有非尾片**严格等长**。
+     - 因此 Sail 采用**懒升级（Lazy Promotion）**：文件总大小 **≤ 5 MiB** 时走单次 `put()`（零多余 RPC）；一旦超过 5 MiB 立刻升级为 `multipart`，每次精确切出 `5 MiB` 发走并释放内存，最后把不足 5 MiB 的尾巴作为尾片提交（出错或 Drop 自动 `abort()` 防孤儿分片）。
+   - **写到本地盘（`LocalFileSystem`）为什么也用 `5 MiB` 而不是 `4 KB`？**
+     - Sail 底层统一走 `object_store` 接口，`LocalFileSystem::put_multipart` 底层就是打开本地临时文件顺序 `write_all` 到 OS Page Cache、`complete()` 时原子 `rename`。
+     - 若按 `4 KB` 页大小在用户态调 async `put_part`，128 MiB 要触发 32,768 次 syscall 与异步调度，纯耗 CPU；而 **`5 MiB`** 在本地盘上是高吞吐大块顺序写（128 MiB 仅 26 次写入），单通道内存又只占 5 MiB，还能和 S3/GCS/R2 共用一套代码。本地盘真正单独调优的是**读端块大小**（从默认 64 KB 调到 **1 MiB**，减少 blocking 线程池切换）。
+   - **读端 `StreamDecoder` 如何一步步流式解码？**
+     - Arrow IPC 是纯顺序追加的消息帧流（Schema 头 + 若干 `RecordBatch` 帧 + EOS 尾标）。读端每次只拉一小块字节喂给非阻塞增量状态机 `StreamDecoder`：凑齐 1 个完整 `RecordBatch`（通常几百 KB）就立刻 `yield` 给下游算子并释放已解码字节，只保留未凑齐的半截零头拼下一块字节；EOF 时调 `decoder.finish()` 校验完整性，防截断文件被静默吞掉。
 
 > **面试 30 秒口述版（STAR）**：
 > “在 1 TB TPC-H 压测中，Storage Shuffle 原先整块缓冲 128 MiB 再 `put`、读端整块 `get().bytes()` 吃进内存导致峰值 RSS 高达 38 GiB。我利用 Arrow IPC 顺序追加特性，将写端改造成 5 MiB 分片的 Multipart 流式上传（小文件保留单次 `put`、异常/Drop 自动 `abort`），读端改为零拷贝 `into_stream()` + 非阻塞 `StreamDecoder` 增量解码，且保持 100% 标准 Arrow IPC 格式。实测 1 TB `q5` 峰值 RSS 直降 37%（38 GiB → 23.7 GiB）。”
@@ -937,8 +953,8 @@ Arrow IPC `StreamWriter<Vec<u8>>` 是纯顺序追加格式（先写 Schema 消�
 - **附：1 TB SF1000 `q5` 分布式 Dynamic Filter 压测结论（2026-12-17）**：在 Blocking Storage Shuffle 下，下游 Stage 12（`orders ⋈ lineitem`）无法在阻塞边界前将动态过滤器推给上游 Stage 10（`lineitem` scan），`lineitem` 写盘量仍为 114.0 GiB 且因无效 bounds 同步超时（600s）。后续需补 DAG Blocking 拓扑检查跳过无效注册，并考虑从 `orders` 侧提前生成 Semi-Join Runtime Filter。
 
 #### 风险与缓解
-- **风险 1（非 S3 兼容存储的等长分片限制）**：部分小众对象存储（如 Cloudflare R2）要求 multipart 除最后一片外其余分片严格等长；当前每批超过 5 MiB 即触发 flush，各分片大小可能略有差异。
-  - **缓解**：S3 / GCS / Azure Blob / 本地盘均无等长分片要求；若未来需兼容 R2，只需在 `flush_multipart_chunk` 中按固定 `chunk_size` 切片即可。
+- **风险 1（R2 等对象存储的等长分片与分片数上限）**：Cloudflare R2 要求 multipart 除最后一片外严格等长，且 S3/R2 限制单文件最多 10,000 片。
+  - **缓解**：PR #3360 已实现按固定精确 `chunk_size`（5 MiB）切片发送（100% 兼容 R2）并加入最大分片数自动轮转保护。
 - **风险 2（串行 `put_part`）**：单 channel 内分片串行上传以换取最小内存占用，极端大单分区吞吐受限于单路上传延迟。
   - **缓解**：Shuffle 写端天然由 64 个输出 channel 并行分摊，总吞吐已充分打满。
 
