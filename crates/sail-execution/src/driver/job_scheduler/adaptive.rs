@@ -187,16 +187,19 @@ fn coalesce_stage(
     if partitions <= 1 {
         return false;
     }
-    // The consumers of this stage must not depend on its partition count.
+    // Partition-count-changing rewrites (broadcast conversion, coalescing, skew splitting)
+    // require that no consumer depends on this stage's partition count. In-place join
+    // strategy switching (`SMJ <-> HashJoin`) preserves partition count and can still run.
     let consumers = &job.topology.stages[stage].consumers;
     let has_consumers = !consumers.is_empty();
-    if consumers.iter().any(|&c| {
+    let can_change_partitions = !consumers.iter().any(|&c| {
         job.graph.stages()[c]
             .inputs
             .iter()
             .filter(|x| x.stage == stage)
             .any(|x| !matches!(x.mode, InputMode::Shuffle | InputMode::Broadcast))
-    }) {
+    });
+    if !can_change_partitions && options.shuffled_hash_join_max_partition_bytes == 0 {
         return false;
     }
     // Find the shuffle inputs and their partition sizes.
@@ -227,7 +230,8 @@ fn coalesce_stage(
     }
     let mut consumer_plan = consumer_plan;
     let join = find_partitioned_join(&consumer_plan, &inputs);
-    if options.broadcast_join_threshold_bytes > 0
+    if can_change_partitions
+        && options.broadcast_join_threshold_bytes > 0
         && let Some(join) = join
         && let Some(small) =
             choose_broadcast_side(&join, &sizes, options.broadcast_join_threshold_bytes)
@@ -246,6 +250,7 @@ fn coalesce_stage(
             job_id,
             stage,
             has_consumers,
+            can_change_partitions,
             &consumer_plan,
             &sizes,
             &switch_join,
@@ -258,7 +263,7 @@ fn coalesce_stage(
         switched_join = true;
         is_hash_join_after_switch = now_hash_join;
     }
-    if !has_consumers {
+    if !can_change_partitions || !has_consumers {
         return switched_join;
     }
     let skew = options.skew_join.as_ref().and_then(|skew| {
@@ -680,10 +685,17 @@ fn wrap_spillable_hash_join(
     Ok(plan)
 }
 
+/// Returns `true` if `new` preserves the output ordering of `old` (or `old` was unordered).
+/// Strict equality is conservative (may reject equivalent orderings with different expressions),
+/// which is always safe.
+fn ordering_preserved(old: &Arc<dyn ExecutionPlan>, new: &Arc<dyn ExecutionPlan>) -> bool {
+    old.output_ordering().is_none() || old.output_ordering() == new.output_ordering()
+}
+
 /// Inspects actual post-shuffle per-partition byte sizes to dynamically switch a partitioned
 /// join between `SortMergeJoinExec` and `HashJoinExec` / `SpillableHashJoinExec` (analogous
-/// to Spark AQE `maxShuffledHashJoinLocalMapThreshold`, plus runtime downgrade to SMJ when a
-/// skewed or underestimated build partition exceeds the per-partition memory budget).
+/// to Spark AQE `maxShuffledHashJoinLocalMapThreshold`, plus runtime build-side swap and
+/// downgrade to SMJ when a skewed or underestimated build partition exceeds the memory budget).
 ///
 /// Returns `Some((new_plan, now_hash_join))` when the stage plan was rewritten.
 #[allow(clippy::too_many_arguments)]
@@ -691,6 +703,7 @@ fn maybe_switch_partitioned_join(
     job_id: JobId,
     stage: usize,
     has_consumers: bool,
+    can_change_partitions: bool,
     plan: &Arc<dyn ExecutionPlan>,
     sizes: &[Vec<u64>],
     join: &PartitionedJoin,
@@ -701,6 +714,7 @@ fn maybe_switch_partitioned_join(
     if limit == 0 {
         return None;
     }
+    let must_preserve_ordering = !has_consumers || !can_change_partitions;
     let left_max = sizes[join.left].iter().copied().max().unwrap_or(0);
     let right_max = sizes[join.right].iter().copied().max().unwrap_or(0);
     let left_total = sizes[join.left]
@@ -711,14 +725,6 @@ fn maybe_switch_partitioned_join(
         .fold(0u64, |acc, &x| acc.saturating_add(x));
 
     if join.is_sort_merge {
-        // Never strip SortExec / SortMergeJoinExec ordering from a consumerless final stage
-        // whose output ordering may satisfy a query-level `SORT BY`.
-        // (When `has_consumers` is true, `coalesce_stage` already verified every consumer
-        // reads this stage via Shuffle/Broadcast, and `find_partitioned_join` verified no
-        // ancestor inside this stage requires input ordering.)
-        if !has_consumers && plan.output_ordering().is_some() {
-            return None;
-        }
         let build_is_left = match (left_max <= limit, right_max <= limit) {
             (true, true) => left_total <= right_total,
             (true, false) => true,
@@ -731,6 +737,9 @@ fn maybe_switch_partitioned_join(
             partitions,
             options.enable_spillable_hash_join,
         )?;
+        if must_preserve_ordering && !ordering_preserved(plan, &rewritten) {
+            return None;
+        }
         debug!(
             "job {job_id} stage {stage} AQE upgraded SortMergeJoinExec -> {}HashJoinExec \
             (build_is_left={build_is_left}, left_max={left_max}, right_max={right_max}, limit={limit})",
@@ -743,24 +752,33 @@ fn maybe_switch_partitioned_join(
         return Some((rewritten, true));
     }
 
-    // Partitioned HashJoinExec / SpillableHashJoinExec: if the actual build side (left) has a
-    // partition exceeding `limit`, either swap build side to right (if right fits) or downgrade
-    // to external `SortMergeJoinExec`.
-    if left_max <= limit {
-        return None;
-    }
-    if right_max <= limit {
-        let rewritten = swap_partitioned_hash_join_build(plan, partitions)?;
+    // Partitioned HashJoinExec / SpillableHashJoinExec:
+    // 1. If the actual right (probe) side is significantly smaller than left (build) at runtime
+    //    (>2x smaller) and fits within `limit`, or left exceeds `limit` while right fits, swap
+    //    build side to right so we build a much smaller hash table.
+    // 2. If left still exceeds `limit` (either right also exceeds `limit` or swap was rejected),
+    //    downgrade to external `SortMergeJoinExec`.
+    if right_max <= limit
+        && (left_max > limit || right_total.saturating_mul(2) < left_total)
+        && let Some(rewritten) = swap_partitioned_hash_join_build(plan, partitions)
+        && (!must_preserve_ordering || ordering_preserved(plan, &rewritten))
+    {
         debug!(
             "job {job_id} stage {stage} AQE swapped partitioned HashJoinExec build side to right \
-            (left_max={left_max} > limit={limit}, right_max={right_max})"
+            (left_total={left_total}, right_total={right_total}, left_max={left_max}, right_max={right_max}, limit={limit})"
         );
         return Some((rewritten, true));
+    }
+    if left_max <= limit {
+        return None;
     }
     if !is_smj_supported_join_type(join.join_type) {
         return None;
     }
     let rewritten = rewrite_partitioned_hash_join_to_smj(plan, partitions)?;
+    if must_preserve_ordering && !ordering_preserved(plan, &rewritten) {
+        return None;
+    }
     debug!(
         "job {job_id} stage {stage} AQE downgraded HashJoinExec -> SortMergeJoinExec \
         (left_max={left_max}, right_max={right_max} > limit={limit})"
@@ -2849,6 +2867,79 @@ mod tests {
             sort_count, 1,
             "only the outer TopK SortExec should remain after stripping the 2 inner SMJ sorts"
         );
+        // Output ordering from the outer TopK SortExec is preserved identically.
+        assert_eq!(upgraded.output_ordering(), topk.output_ordering());
+        Ok(())
+    }
+
+    #[test]
+    fn test_aqe_runtime_hash_join_swaps_build_side_when_right_is_much_smaller_under_limit()
+    -> crate::error::ExecutionResult<()> {
+        // Simulates TPC-H Q18 Stage 8: both sides fit under `limit` (1000 bytes),
+        // but right (10 bytes/part) is >2x smaller than left (400 bytes/part).
+        // AQE must swap build side to right even though `left_max <= limit`.
+        let (mut job, join_stage) = build_partitioned_hash_join_job(
+            JoinType::Inner,
+            4,
+            vec![400, 400, 400, 400],
+            vec![10, 10, 10, 10],
+            true,
+        )?;
+        let changed = coalesce_stage(
+            JobId::from(52),
+            &mut job,
+            join_stage,
+            &AdaptiveCoalesceOptions {
+                target_partition_bytes: 100,
+                min_partitions: 4,
+                shuffled_hash_join_max_partition_bytes: 1000,
+                enable_spillable_hash_join: false,
+                ..Default::default()
+            },
+        );
+        assert!(
+            changed,
+            "expected AQE to swap HashJoin build side when right_total * 2 < left_total"
+        );
+        let plan = &job.graph.stages()[join_stage].plan;
+        // After `swap_inputs` on an Inner join without projection, a ProjectionExec wraps the
+        // swapped HashJoinExec whose left child is now StageInputExec(1).
+        let mut left_input_id = None;
+        plan.apply(|node| {
+            if let Some(hj) = node.downcast_ref::<HashJoinExec>()
+                && let Some(si) = hj.left().downcast_ref::<StageInputExec<usize>>()
+            {
+                left_input_id = Some(*si.input());
+            }
+            Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
+        })?;
+        assert_eq!(
+            left_input_id,
+            Some(1),
+            "expected right input (1) to become the left build side after AQE swap"
+        );
+        assert_eq!(plan.output_partitioning().partition_count(), 4);
+
+        // Exact 2x boundary (`right_total * 2 == left_total`) must NOT swap.
+        let (mut job_eq, stage_eq) = build_partitioned_hash_join_job(
+            JoinType::Inner,
+            4,
+            vec![400, 400, 400, 400],
+            vec![200, 200, 200, 200],
+            true,
+        )?;
+        assert!(!coalesce_stage(
+            JobId::from(53),
+            &mut job_eq,
+            stage_eq,
+            &AdaptiveCoalesceOptions {
+                target_partition_bytes: 100,
+                min_partitions: 4,
+                shuffled_hash_join_max_partition_bytes: 1000,
+                enable_spillable_hash_join: false,
+                ..Default::default()
+            },
+        ));
         Ok(())
     }
 }
