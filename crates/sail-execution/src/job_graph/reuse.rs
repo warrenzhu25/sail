@@ -5,12 +5,17 @@ use std::sync::Arc;
 
 use datafusion::arrow::datatypes::{DataType, SchemaRef};
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
-use datafusion::datasource::physical_plan::FileScanConfig;
+use datafusion::datasource::physical_plan::{FileScanConfig, FileSource, ParquetSource};
 use datafusion::datasource::source::DataSourceExec;
-use datafusion::physical_expr::expressions::{Column, DynamicFilterPhysicalExpr};
-use datafusion::physical_expr::{EquivalenceProperties, LexOrdering, Partitioning, PhysicalSortExpr};
+use datafusion::logical_expr::Operator;
+use datafusion::physical_expr::expressions::{BinaryExpr, Column, DynamicFilterPhysicalExpr};
+use datafusion::physical_expr::projection::ProjectionExprs;
+use datafusion::physical_expr::{
+    EquivalenceProperties, LexOrdering, Partitioning, PhysicalExpr, PhysicalSortExpr,
+};
 use datafusion::physical_plan::aggregates::AggregateExec;
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
+use datafusion::physical_plan::coop::CooperativeExec;
 use datafusion::physical_plan::display::DisplayableExecutionPlan;
 use datafusion::physical_plan::empty::EmptyExec;
 use datafusion::physical_plan::filter::FilterExec;
@@ -27,8 +32,8 @@ use log::debug;
 use sail_physical_plan::spillable_hash_join::SpillableHashJoinExec;
 
 use crate::error::{ExecutionError, ExecutionResult};
-use crate::job_graph::{InputMode, JobGraph, OutputMode, Stage, TaskPlacement};
-use crate::plan::StageInputExec;
+use crate::job_graph::{InputMode, JobGraph, OutputDistribution, OutputMode, Stage, TaskPlacement};
+use crate::plan::{RuntimeFilterCollectExec, StageInputExec};
 use crate::shuffle::ShuffleBackendKind;
 
 /// Canonical structural key identifying a deterministic, side-effect-free stage modulo Sail's
@@ -284,6 +289,14 @@ impl JobGraph {
     }
 }
 
+fn file_extensions_are_safe(f: &datafusion::datasource::listing::PartitionedFile) -> bool {
+    f.extensions.is_empty()
+        || (f.extensions.len() == 1
+            && f.extensions
+                .get::<sail_common_datafusion::scan::ParquetScanMetadata>()
+                .is_some())
+}
+
 /// Returns `true` if `stage` consists strictly of allowlisted deterministic, side-effect-free
 /// operators without dynamic filters, volatile expressions, or opaque file-scan extensions.
 fn is_stage_reusable(stage: &Stage) -> bool {
@@ -297,7 +310,7 @@ fn is_stage_reusable(stage: &Stage) -> bool {
                 .is_some_and(|cfg| {
                     cfg.file_groups
                         .iter()
-                        .all(|fg| fg.files().iter().all(|f| f.extensions.is_empty()))
+                        .all(|fg| fg.files().iter().all(file_extensions_are_safe))
                 })
         } else {
             node.is::<StageInputExec<usize>>()
@@ -424,9 +437,11 @@ fn normalize_defined_aliases(
     let mut out = String::with_capacity(input.len());
     let mut i = 0;
     while i < bytes.len() {
-        let prev_is_ident =
-            i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
-        if bytes[i] == b'#' && !prev_is_ident && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit()
+        let prev_is_ident = i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+        if bytes[i] == b'#'
+            && !prev_is_ident
+            && i + 1 < bytes.len()
+            && bytes[i + 1].is_ascii_digit()
         {
             let start = i;
             i += 1;
@@ -515,9 +530,10 @@ fn collect_structural_signatures(
                     .iter()
                     .map(|o| normalize_defined_aliases(&o.to_string(), defined_aliases, alias_map))
                     .collect();
-                let filter = agg.filter_expr().get(i).and_then(|f| f.as_ref()).map(|f| {
-                    normalize_defined_aliases(&f.to_string(), defined_aliases, alias_map)
-                });
+                let filter =
+                    agg.filter_expr().get(i).and_then(|f| f.as_ref()).map(|f| {
+                        normalize_defined_aliases(&f.to_string(), defined_aliases, alias_map)
+                    });
                 sig.push_str(&format!(
                     "fn={}({}) distinct={} ignore_nulls={} order={:?} filter={:?};",
                     aggr.fun().name(),
@@ -628,6 +644,607 @@ fn build_stage_fingerprint(stage: &Stage, equiv_stage: &[usize]) -> StageFingerp
         file_scan_signatures,
         aggregate_signatures,
         plan_text,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct SubsumedParquetKey {
+    file_sig: String,
+    projected_table_cols: Vec<usize>,
+    hash_key_cols: Vec<usize>,
+    hash_channels: usize,
+    scan_placement: TaskPlacement,
+    scan_group: String,
+    scan_partitions: usize,
+    blocking_placement: TaskPlacement,
+    blocking_group: String,
+    blocking_distribution: String,
+    runtime_filters: Vec<(usize, String, String)>,
+}
+
+struct SubsumedParquetCandidate {
+    scan_stage: usize,
+    blocking_stage: usize,
+    key: SubsumedParquetKey,
+    static_preds: Vec<Arc<dyn PhysicalExpr>>,
+    runtime_filter_ids: Vec<u64>,
+}
+
+fn peel_cooperative(mut plan: &Arc<dyn ExecutionPlan>) -> &Arc<dyn ExecutionPlan> {
+    while let Some(coop) = plan.downcast_ref::<CooperativeExec>() {
+        plan = coop.input();
+    }
+    plan
+}
+
+fn split_and_predicates(
+    expr: &Arc<dyn PhysicalExpr>,
+    runtime_filter_map: &HashMap<u64, (usize, String, String)>,
+    static_preds: &mut Vec<Arc<dyn PhysicalExpr>>,
+    runtime_filters: &mut Vec<(usize, String, String)>,
+    runtime_filter_ids: &mut Vec<u64>,
+) -> bool {
+    if let Some(bin) = expr.downcast_ref::<BinaryExpr>()
+        && *bin.op() == Operator::And
+    {
+        return split_and_predicates(
+            bin.left(),
+            runtime_filter_map,
+            static_preds,
+            runtime_filters,
+            runtime_filter_ids,
+        ) && split_and_predicates(
+            bin.right(),
+            runtime_filter_map,
+            static_preds,
+            runtime_filters,
+            runtime_filter_ids,
+        );
+    }
+    if let Some(df) = expr.downcast_ref::<DynamicFilterPhysicalExpr>() {
+        if let Some(id) = df.expression_id()
+            && let Some(spec) = runtime_filter_map.get(&id)
+        {
+            runtime_filters.push(spec.clone());
+            runtime_filter_ids.push(id);
+        }
+        return true;
+    }
+    let mut ok = true;
+    let res = expr.apply(|sub| {
+        if sub.is_volatile_node() || sub.downcast_ref::<DynamicFilterPhysicalExpr>().is_some() {
+            ok = false;
+            return Ok(TreeNodeRecursion::Stop);
+        }
+        Ok(TreeNodeRecursion::Continue)
+    });
+    if res.is_err() || !ok {
+        return false;
+    }
+    static_preds.push(Arc::clone(expr));
+    true
+}
+
+impl JobGraph {
+    /// Merges filtered `Blocking` Parquet scan stages into an unfiltered twin scanning the exact
+    /// same Parquet files with the same projected columns, hash distribution, and runtime Bloom
+    /// filters (e.g. TPC-H Q21's `l2` and `l3` scans of `lineitem`).
+    ///
+    /// Runs AFTER `plan_blocking_semi_join_filters` so runtime Bloom filters are verified
+    /// identical before merging. The shared scan appends one boolean flag column per merged
+    /// filtered consumer (`__sail_subsumed_pred_<i>`), adding only 1 bit per surviving row to the
+    /// shuffle stream while eliminating an entire duplicate scan of the Parquet dataset.
+    pub fn merge_subsumed_parquet_blocking_stages(
+        &mut self,
+        extra_stage_deps: &mut Vec<(usize, usize)>,
+    ) -> ExecutionResult<usize> {
+        if !matches!(
+            self.options.shuffle_backend,
+            ShuffleBackendKind::Storage { .. }
+        ) || !self.range_shuffles.is_empty()
+            || self.stages.len() < 4
+        {
+            return Ok(0);
+        }
+
+        // Index all cross-blocking RuntimeFilterCollectExec specs by filter_id.
+        let mut runtime_filter_map: HashMap<u64, (usize, String, String)> = HashMap::new();
+        for (s, stage) in self.stages.iter().enumerate() {
+            let _ = stage.plan.apply(|node| {
+                if let Some(rfc) = node.downcast_ref::<RuntimeFilterCollectExec>() {
+                    for spec in rfc.specs() {
+                        runtime_filter_map.insert(
+                            spec.filter_id,
+                            (
+                                s,
+                                spec.build_key_expr.to_string(),
+                                spec.probe_key_expr.to_string(),
+                            ),
+                        );
+                    }
+                }
+                Ok(TreeNodeRecursion::Continue)
+            });
+        }
+
+        // Count direct consumers of every stage so we only merge scan stages owned solely by
+        // their blocking shuffle stage.
+        let num_stages = self.stages.len();
+        let mut direct_consumers = vec![0usize; num_stages];
+        for stage in &self.stages {
+            for input in &stage.inputs {
+                direct_consumers[input.stage] += 1;
+            }
+        }
+
+        let mut candidates: Vec<SubsumedParquetCandidate> = Vec::new();
+        for b_idx in 0..num_stages {
+            let b_stage = &self.stages[b_idx];
+            if !matches!(b_stage.mode, OutputMode::Blocking)
+                || b_stage.inputs.len() != 1
+                || !matches!(b_stage.inputs[0].mode, InputMode::Shuffle)
+                || !peel_cooperative(&b_stage.plan).is::<StageInputExec<usize>>()
+            {
+                continue;
+            }
+            let s_idx = b_stage.inputs[0].stage;
+            if direct_consumers[s_idx] != 1 {
+                continue;
+            }
+            let s_stage = &self.stages[s_idx];
+            if !matches!(s_stage.mode, OutputMode::Pipelined) || !s_stage.inputs.is_empty() {
+                continue;
+            }
+            let OutputDistribution::Hash { keys, channels } = &s_stage.distribution else {
+                continue;
+            };
+            let Some(ds) = peel_cooperative(&s_stage.plan).downcast_ref::<DataSourceExec>() else {
+                continue;
+            };
+            if ds.fetch().is_some() {
+                continue;
+            }
+            let Some((file_scan, parquet)) = ds.downcast_to_file_source::<ParquetSource>() else {
+                continue;
+            };
+            if file_scan.limit.is_some()
+                || !file_scan
+                    .file_groups
+                    .iter()
+                    .all(|fg| fg.files().iter().all(file_extensions_are_safe))
+            {
+                continue;
+            }
+            let Some(proj) = parquet.projection() else {
+                continue;
+            };
+            let Some(projected_table_cols): Option<Vec<usize>> = proj
+                .iter()
+                .map(|pe| pe.expr.downcast_ref::<Column>().map(|c| c.index()))
+                .collect()
+            else {
+                continue;
+            };
+            let Some(hash_key_cols): Option<Vec<usize>> = keys
+                .iter()
+                .map(|k| {
+                    k.downcast_ref::<Column>()
+                        .and_then(|c| projected_table_cols.get(c.index()).copied())
+                })
+                .collect()
+            else {
+                continue;
+            };
+
+            let mut static_preds = Vec::new();
+            let mut runtime_filters = Vec::new();
+            let mut runtime_filter_ids = Vec::new();
+            if let Some(filter) = parquet.filter()
+                && !split_and_predicates(
+                    &filter,
+                    &runtime_filter_map,
+                    &mut static_preds,
+                    &mut runtime_filters,
+                    &mut runtime_filter_ids,
+                )
+            {
+                continue;
+            }
+            runtime_filters.sort();
+
+            let mut file_sig = format!(
+                "url={};comp={:?};opts={:?};pcols={:?};files=[",
+                file_scan.object_store_url,
+                file_scan.file_compression_type,
+                parquet.table_parquet_options(),
+                file_scan.table_partition_cols(),
+            );
+            for fg in &file_scan.file_groups {
+                file_sig.push('[');
+                for f in fg.files() {
+                    file_sig.push_str(&format!(
+                        "{}:{}:{:?}:{:?}:{:?}:{:?};",
+                        f.object_meta.location,
+                        f.object_meta.size,
+                        f.object_meta.e_tag,
+                        f.object_meta.version,
+                        f.range,
+                        f.partition_values,
+                    ));
+                }
+                file_sig.push(']');
+            }
+            file_sig.push_str("];schema=[");
+            for field in file_scan.file_schema().fields() {
+                file_sig.push_str(&format!(
+                    "{}:{}:{};",
+                    field.name(),
+                    field.data_type(),
+                    field.is_nullable()
+                ));
+            }
+            file_sig.push(']');
+
+            candidates.push(SubsumedParquetCandidate {
+                scan_stage: s_idx,
+                blocking_stage: b_idx,
+                key: SubsumedParquetKey {
+                    file_sig,
+                    projected_table_cols,
+                    hash_key_cols,
+                    hash_channels: *channels,
+                    scan_placement: s_stage.placement,
+                    scan_group: s_stage.group.clone(),
+                    scan_partitions: s_stage.plan.output_partitioning().partition_count(),
+                    blocking_placement: b_stage.placement,
+                    blocking_group: b_stage.group.clone(),
+                    blocking_distribution: b_stage.distribution.to_string(),
+                    runtime_filters,
+                },
+                static_preds,
+                runtime_filter_ids,
+            });
+        }
+
+        // Group candidates by identical key.
+        let mut groups: HashMap<SubsumedParquetKey, Vec<usize>> = HashMap::new();
+        for (i, c) in candidates.iter().enumerate() {
+            groups.entry(c.key.clone()).or_default().push(i);
+        }
+
+        // Map: base_blocking_stage -> (base_scan_stage, Vec<(sub_scan, sub_blocking, pred_expr, dead_filter_ids)>)
+        #[allow(clippy::type_complexity)]
+        let mut merges: HashMap<
+            usize,
+            (usize, Vec<(usize, usize, Arc<dyn PhysicalExpr>, Vec<u64>)>),
+        > = HashMap::new();
+
+        for indices in groups.values() {
+            if indices.len() < 2 {
+                continue;
+            }
+            let Some(&base_i) = indices
+                .iter()
+                .find(|&&i| candidates[i].static_preds.is_empty())
+            else {
+                continue;
+            };
+            let base = &candidates[base_i];
+            for &sub_i in indices {
+                if sub_i == base_i || candidates[sub_i].static_preds.is_empty() {
+                    continue;
+                }
+                let sub = &candidates[sub_i];
+                // Ensure `base.blocking_stage` precedes every consumer of `sub.blocking_stage`
+                // so topological stage order is preserved.
+                let topo_ok = self.stages.iter().enumerate().all(|(cs, st)| {
+                    !st.inputs.iter().any(|inp| inp.stage == sub.blocking_stage)
+                        || base.blocking_stage < cs
+                });
+                if !topo_ok {
+                    continue;
+                }
+                let mut pred = Arc::clone(&sub.static_preds[0]);
+                for p in &sub.static_preds[1..] {
+                    pred = Arc::new(BinaryExpr::new(pred, Operator::And, Arc::clone(p)));
+                }
+                merges
+                    .entry(base.blocking_stage)
+                    .or_insert_with(|| (base.scan_stage, Vec::new()))
+                    .1
+                    .push((
+                        sub.scan_stage,
+                        sub.blocking_stage,
+                        pred,
+                        sub.runtime_filter_ids.clone(),
+                    ));
+            }
+        }
+
+        if merges.is_empty() {
+            return Ok(0);
+        }
+
+        // Apply merges: extend each base scan & blocking stage with boolean predicate flag(s),
+        // redirect sub consumers, and drop merged sub stages + duplicate RuntimeFilterSpecs.
+        let mut base_orig_col_count: HashMap<usize, usize> = HashMap::new();
+        // sub_blocking -> (base_blocking, pred_col_idx, sub_expected_schema)
+        let mut sub_redirect: HashMap<usize, (usize, usize, SchemaRef)> = HashMap::new();
+        let mut dead_stages: HashSet<usize> = HashSet::new();
+        let mut dead_filter_ids: HashSet<u64> = HashSet::new();
+
+        for (&base_b, (base_s, subs)) in &merges {
+            let s_was_coop = self.stages[*base_s].plan.is::<CooperativeExec>();
+            let ds = peel_cooperative(&self.stages[*base_s].plan)
+                .downcast_ref::<DataSourceExec>()
+                .ok_or_else(|| {
+                    ExecutionError::InternalError("expected DataSourceExec in base scan".into())
+                })?;
+            let (file_scan, parquet) =
+                ds.downcast_to_file_source::<ParquetSource>()
+                    .ok_or_else(|| {
+                        ExecutionError::InternalError("expected ParquetSource in base scan".into())
+                    })?;
+            let orig_proj = parquet.projection().ok_or_else(|| {
+                ExecutionError::InternalError("expected projection in base ParquetSource".into())
+            })?;
+            let orig_len = orig_proj.iter().count();
+            base_orig_col_count.insert(base_b, orig_len);
+
+            let mut new_exprs: Vec<ProjectionExpr> = orig_proj.iter().cloned().collect();
+            for (k, (sub_s, sub_b, pred, fids)) in subs.iter().enumerate() {
+                let pred_col_idx = orig_len + k;
+                new_exprs.push(ProjectionExpr {
+                    expr: Arc::clone(pred),
+                    alias: format!("__sail_subsumed_pred_{k}"),
+                });
+                sub_redirect.insert(
+                    *sub_b,
+                    (base_b, pred_col_idx, self.stages[*sub_b].plan.schema()),
+                );
+                dead_stages.insert(*sub_s);
+                dead_stages.insert(*sub_b);
+                dead_filter_ids.extend(fids.iter().copied());
+            }
+
+            let mut new_pq = ParquetSource::new(parquet.table_schema().clone())
+                .with_table_parquet_options(parquet.table_parquet_options().clone());
+            if let Some(filter) = parquet.filter() {
+                new_pq = new_pq.with_predicate(filter);
+            }
+            let Some(new_fs) = new_pq.try_pushdown_projection(&ProjectionExprs::new(new_exprs))?
+            else {
+                return Err(ExecutionError::InternalError(
+                    "ParquetSource rejected subsumed projection pushdown".into(),
+                ));
+            };
+            let mut new_file_scan = file_scan.clone();
+            new_file_scan.file_source = new_fs;
+            let new_ds = DataSourceExec::from_data_source(new_file_scan);
+            let new_base_schema = new_ds.schema();
+            self.stages[*base_s].plan = if s_was_coop {
+                Arc::new(CooperativeExec::new(new_ds))
+            } else {
+                new_ds
+            };
+
+            // Update `base_b` StageInputExec schema to include the appended boolean column(s).
+            let b_was_coop = self.stages[base_b].plan.is::<CooperativeExec>();
+            let b_input = peel_cooperative(&self.stages[base_b].plan)
+                .downcast_ref::<StageInputExec<usize>>()
+                .ok_or_else(|| {
+                    ExecutionError::InternalError("expected StageInputExec in base blocking".into())
+                })?;
+            let new_eq = EquivalenceProperties::new(Arc::clone(&new_base_schema));
+            let new_props = b_input
+                .properties()
+                .as_ref()
+                .clone()
+                .with_eq_properties(new_eq);
+            let new_b_plan: Arc<dyn ExecutionPlan> =
+                Arc::new(StageInputExec::new(*b_input.input(), Arc::new(new_props)));
+            self.stages[base_b].plan = if b_was_coop {
+                Arc::new(CooperativeExec::new(new_b_plan))
+            } else {
+                new_b_plan
+            };
+        }
+
+        // Rewrite consumer stages referencing either `base_b` (strip extra flag cols) or `sub_b`
+        // (redirect to `base_b`, filter by flag col, rename back to `sub_b`'s expected schema).
+        let base_schemas: HashMap<usize, SchemaRef> = merges
+            .keys()
+            .map(|&b| (b, self.stages[b].plan.schema()))
+            .collect();
+
+        for s in 0..num_stages {
+            if dead_stages.contains(&s) {
+                continue;
+            }
+            // Strip dead duplicate RuntimeFilterSpecs from build stages.
+            if !dead_filter_ids.is_empty() {
+                self.stages[s].plan = Arc::clone(&self.stages[s].plan)
+                    .transform_up(|node| {
+                        let Some(rfc) = node.downcast_ref::<RuntimeFilterCollectExec>() else {
+                            return Ok(Transformed::no(node));
+                        };
+                        let kept: Vec<_> = rfc
+                            .specs()
+                            .iter()
+                            .filter(|sp| !dead_filter_ids.contains(&sp.filter_id))
+                            .cloned()
+                            .collect();
+                        if kept.len() == rfc.specs().len() {
+                            return Ok(Transformed::no(node));
+                        }
+                        if kept.is_empty() {
+                            return Ok(Transformed::yes(Arc::clone(rfc.input())));
+                        }
+                        Ok(Transformed::yes(Arc::new(RuntimeFilterCollectExec::new(
+                            Arc::clone(rfc.input()),
+                            kept,
+                        ))))
+                    })?
+                    .data;
+            }
+
+            // Determine per-input rewrite action for this consumer stage.
+            enum InputRewrite {
+                StripFlags {
+                    base_schema: SchemaRef,
+                    orig_cols: usize,
+                },
+                FilterAndRename {
+                    base_schema: SchemaRef,
+                    pred_col_idx: usize,
+                    expected_schema: SchemaRef,
+                },
+            }
+            let mut rewrites: HashMap<usize, InputRewrite> = HashMap::new();
+            for (input_idx, input) in self.stages[s].inputs.iter_mut().enumerate() {
+                if let Some((base_b, pred_col_idx, expected_schema)) =
+                    sub_redirect.get(&input.stage)
+                {
+                    input.stage = *base_b;
+                    rewrites.insert(
+                        input_idx,
+                        InputRewrite::FilterAndRename {
+                            base_schema: Arc::clone(&base_schemas[base_b]),
+                            pred_col_idx: *pred_col_idx,
+                            expected_schema: Arc::clone(expected_schema),
+                        },
+                    );
+                } else if let Some(&orig_cols) = base_orig_col_count.get(&input.stage) {
+                    rewrites.insert(
+                        input_idx,
+                        InputRewrite::StripFlags {
+                            base_schema: Arc::clone(&base_schemas[&input.stage]),
+                            orig_cols,
+                        },
+                    );
+                }
+            }
+            if rewrites.is_empty() {
+                continue;
+            }
+            self.stages[s].plan = Arc::clone(&self.stages[s].plan)
+                .transform_up(|node| {
+                    let Some(si) = node.downcast_ref::<StageInputExec<usize>>() else {
+                        return Ok(Transformed::no(node));
+                    };
+                    let Some(action) = rewrites.get(si.input()) else {
+                        return Ok(Transformed::no(node));
+                    };
+                    match action {
+                        InputRewrite::StripFlags {
+                            base_schema,
+                            orig_cols,
+                        } => {
+                            let new_props = si.properties().as_ref().clone().with_eq_properties(
+                                EquivalenceProperties::new(Arc::clone(base_schema)),
+                            );
+                            let new_si: Arc<dyn ExecutionPlan> =
+                                Arc::new(StageInputExec::new(*si.input(), Arc::new(new_props)));
+                            let proj_exprs: Vec<ProjectionExpr> = (0..*orig_cols)
+                                .map(|i| {
+                                    let name = base_schema.field(i).name().clone();
+                                    ProjectionExpr {
+                                        expr: Arc::new(Column::new(&name, i)),
+                                        alias: name,
+                                    }
+                                })
+                                .collect();
+                            Ok(Transformed::yes(Arc::new(ProjectionExec::try_new(
+                                proj_exprs, new_si,
+                            )?)))
+                        }
+                        InputRewrite::FilterAndRename {
+                            base_schema,
+                            pred_col_idx,
+                            expected_schema,
+                        } => {
+                            let new_part = remap_partitioning_column_names(
+                                si.properties().output_partitioning(),
+                                base_schema,
+                            );
+                            let new_props = si
+                                .properties()
+                                .as_ref()
+                                .clone()
+                                .with_partitioning(new_part)
+                                .with_eq_properties(EquivalenceProperties::new(Arc::clone(
+                                    base_schema,
+                                )));
+                            let new_si: Arc<dyn ExecutionPlan> =
+                                Arc::new(StageInputExec::new(*si.input(), Arc::new(new_props)));
+                            let pred_field = base_schema.field(*pred_col_idx);
+                            let filter_exec: Arc<dyn ExecutionPlan> =
+                                Arc::new(FilterExec::try_new(
+                                    Arc::new(Column::new(pred_field.name(), *pred_col_idx)),
+                                    new_si,
+                                )?);
+                            let proj_exprs: Vec<ProjectionExpr> = expected_schema
+                                .fields()
+                                .iter()
+                                .enumerate()
+                                .map(|(i, dst)| {
+                                    let src = base_schema.field(i);
+                                    ProjectionExpr {
+                                        expr: Arc::new(Column::new(src.name(), i)),
+                                        alias: dst.name().clone(),
+                                    }
+                                })
+                                .collect();
+                            Ok(Transformed::yes(Arc::new(ProjectionExec::try_new(
+                                proj_exprs,
+                                filter_exec,
+                            )?)))
+                        }
+                    }
+                })?
+                .data;
+        }
+
+        // Compact stage indices and remap `extra_stage_deps`.
+        let mut old_to_new: Vec<Option<usize>> = vec![None; num_stages];
+        let mut next_idx = 0usize;
+        for s in 0..num_stages {
+            if !dead_stages.contains(&s) {
+                old_to_new[s] = Some(next_idx);
+                next_idx += 1;
+            }
+        }
+        let mut new_stages = Vec::with_capacity(next_idx);
+        for (old_s, mut stage) in self.stages.drain(..).enumerate() {
+            if dead_stages.contains(&old_s) {
+                continue;
+            }
+            for input in &mut stage.inputs {
+                input.stage = old_to_new[input.stage].ok_or_else(|| {
+                    ExecutionError::InternalError(format!(
+                        "stage {old_s} references pruned stage {}",
+                        input.stage
+                    ))
+                })?;
+            }
+            new_stages.push(stage);
+        }
+        self.stages = new_stages;
+
+        let remapped_deps: Vec<(usize, usize)> = extra_stage_deps
+            .iter()
+            .filter_map(|&(b, p)| Some((old_to_new[b]?, old_to_new[p]?)))
+            .collect();
+        *extra_stage_deps = remapped_deps;
+
+        let removed = dead_stages.len();
+        debug!(
+            "merged subsumed Parquet blocking stage(s): removed {} stage(s) ({} -> {} total stages)",
+            removed,
+            num_stages,
+            self.stages.len()
+        );
+        Ok(removed)
     }
 }
 
@@ -747,7 +1364,10 @@ mod tests {
         let mut graph = JobGraph::try_new(plan, storage_options())?;
         let before = graph.stages().len();
         let removed = graph.deduplicate_blocking_stages()?;
-        assert_eq!(removed, 2, "expected scan + blocking shuffle stages removed");
+        assert_eq!(
+            removed, 2,
+            "expected scan + blocking shuffle stages removed"
+        );
         assert_eq!(graph.stages().len(), before - 2);
         let final_stage = graph.stages().last().unwrap();
         assert_eq!(final_stage.plan.schema(), expected_schema);
@@ -776,12 +1396,16 @@ mod tests {
     fn never_deduplicates_in_memory_sources_or_files_with_extensions() -> ExecutionResult<()> {
         // 1. In-memory sources with different row contents.
         let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
-        let b1 =
-            RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(Int64Array::from(vec![1]))])
-                .unwrap();
-        let b2 =
-            RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(Int64Array::from(vec![2]))])
-                .unwrap();
+        let b1 = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int64Array::from(vec![1]))],
+        )
+        .unwrap();
+        let b2 = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int64Array::from(vec![2]))],
+        )
+        .unwrap();
         let left = Arc::new(RepartitionExec::try_new(
             MemorySourceConfig::try_new_exec(&[vec![b1]], Arc::clone(&schema), None)?,
             Partitioning::Hash(vec![Arc::new(Column::new("k", 0))], 4),
@@ -793,10 +1417,7 @@ mod tests {
         let join = Arc::new(HashJoinExec::try_new(
             left,
             right,
-            vec![(
-                Arc::new(Column::new("k", 0)),
-                Arc::new(Column::new("k", 0)),
-            )],
+            vec![(Arc::new(Column::new("k", 0)), Arc::new(Column::new("k", 0)))],
             None,
             &JoinType::Inner,
             None,
@@ -823,10 +1444,7 @@ mod tests {
         let ext_join = Arc::new(HashJoinExec::try_new(
             make_ext_scan()?,
             make_ext_scan()?,
-            vec![(
-                Arc::new(Column::new("k", 0)),
-                Arc::new(Column::new("k", 0)),
-            )],
+            vec![(Arc::new(Column::new("k", 0)), Arc::new(Column::new("k", 0)))],
             None,
             &JoinType::Inner,
             None,
@@ -869,10 +1487,7 @@ mod tests {
         let join = Arc::new(HashJoinExec::try_new(
             make_agg(sum_udaf(), "#10")?,
             make_agg(max_udaf(), "#20")?,
-            vec![(
-                Arc::new(Column::new("k", 0)),
-                Arc::new(Column::new("k", 0)),
-            )],
+            vec![(Arc::new(Column::new("k", 0)), Arc::new(Column::new("k", 0)))],
             None,
             &JoinType::Inner,
             None,
@@ -904,10 +1519,7 @@ mod tests {
         let join = Arc::new(HashJoinExec::try_new(
             left,
             right,
-            vec![(
-                Arc::new(Column::new("k", 0)),
-                Arc::new(Column::new("k", 0)),
-            )],
+            vec![(Arc::new(Column::new("k", 0)), Arc::new(Column::new("k", 0)))],
             None,
             &JoinType::Inner,
             None,
@@ -997,10 +1609,7 @@ mod tests {
         let join = Arc::new(HashJoinExec::try_new(
             make_filtered(1)?,
             make_filtered(2)?,
-            vec![(
-                Arc::new(Column::new("k", 0)),
-                Arc::new(Column::new("k", 0)),
-            )],
+            vec![(Arc::new(Column::new("k", 0)), Arc::new(Column::new("k", 0)))],
             None,
             &JoinType::Inner,
             None,
@@ -1010,6 +1619,86 @@ mod tests {
         )?);
         let mut graph = JobGraph::try_new(join, storage_options())?;
         assert_eq!(graph.deduplicate_blocking_stages()?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn merges_subsumed_parquet_blocking_stages_with_parquet_scan_metadata() -> ExecutionResult<()> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("l_orderkey", DataType::Int64, false),
+            Field::new("l_suppkey", DataType::Int64, false),
+            Field::new("l_commitdate", DataType::Int64, false),
+            Field::new("l_receiptdate", DataType::Int64, false),
+        ]));
+        let make_scan = |alias_k: &str,
+                         alias_s: &str,
+                         with_late_pred: bool|
+         -> ExecutionResult<Arc<dyn ExecutionPlan>> {
+            let mut pq = ParquetSource::new(Arc::clone(&schema));
+            if with_late_pred {
+                let pred: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+                    Arc::new(Column::new("l_receiptdate", 3)),
+                    Operator::Gt,
+                    Arc::new(Column::new("l_commitdate", 2)),
+                ));
+                pq = pq.with_predicate(pred);
+            }
+            let proj = ProjectionExprs::new(vec![
+                ProjectionExpr {
+                    expr: Arc::new(Column::new("l_orderkey", 0)),
+                    alias: alias_k.to_string(),
+                },
+                ProjectionExpr {
+                    expr: Arc::new(Column::new("l_suppkey", 1)),
+                    alias: alias_s.to_string(),
+                },
+            ]);
+            let pq_fs = pq.try_pushdown_projection(&proj)?.unwrap();
+            let mut pf = PartitionedFile::new("lineitem.parquet".to_string(), 1024);
+            // Real Sail Parquet scans attach `ParquetScanMetadata` in `file.extensions`.
+            pf.extensions
+                .insert(sail_common_datafusion::scan::ParquetScanMetadata { row_groups: vec![] });
+            let cfg = FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), pq_fs)
+                .with_file(pf)
+                .build();
+            let ds: Arc<dyn ExecutionPlan> =
+                Arc::new(CooperativeExec::new(DataSourceExec::from_data_source(cfg)));
+            Ok(Arc::new(RepartitionExec::try_new(
+                ds,
+                Partitioning::Hash(vec![Arc::new(Column::new(alias_k, 0))], 4),
+            )?))
+        };
+
+        let l2 = make_scan("#36", "#38", false)?;
+        let l3 = make_scan("#68", "#70", true)?;
+        let join = Arc::new(HashJoinExec::try_new(
+            l2,
+            l3,
+            vec![(
+                Arc::new(Column::new("#36", 0)),
+                Arc::new(Column::new("#68", 0)),
+            )],
+            None,
+            &JoinType::Inner,
+            None,
+            PartitionMode::Partitioned,
+            NullEquality::NullEqualsNothing,
+            false,
+        )?);
+        let expected_schema = join.schema();
+        let mut graph = JobGraph::try_new(join, storage_options())?;
+        let before = graph.stages().len();
+        let mut extra_deps = vec![];
+        let removed = graph.merge_subsumed_parquet_blocking_stages(&mut extra_deps)?;
+        assert_eq!(
+            removed, 2,
+            "expected l3 scan + blocking shuffle stages merged into l2"
+        );
+        assert_eq!(graph.stages().len(), before - 2);
+        let final_stage = graph.stages().last().unwrap();
+        assert_eq!(final_stage.plan.schema(), expected_schema);
+        assert_eq!(final_stage.inputs.len(), 2);
+        assert_eq!(final_stage.inputs[0].stage, final_stage.inputs[1].stage);
         Ok(())
     }
 }

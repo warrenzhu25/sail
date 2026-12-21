@@ -548,6 +548,27 @@ fn stage_file_scan_bytes(plan: &Arc<dyn ExecutionPlan>) -> Option<u64> {
     found_file_scan.then_some(total_bytes)
 }
 
+/// Returns `true` when `plan` contains a selective `HAVING` (`FilterExec` above `AggregateExec`),
+/// indicating a heavily reduced intermediate output (e.g. TPC-H Q18 `HAVING sum(l_quantity) > 313`
+/// joined with `orders`) that is safe and high-value to push as a swapped Bloom filter build side.
+fn stage_has_selective_having(plan: &Arc<dyn ExecutionPlan>) -> bool {
+    let mut found = false;
+    let _ = plan.apply(|node| {
+        if let Some(filter) = node.downcast_ref::<FilterExec>() {
+            let mut cur = filter.input();
+            while let Some(proj) = cur.downcast_ref::<ProjectionExec>() {
+                cur = proj.input();
+            }
+            if cur.is::<AggregateExec>() {
+                found = true;
+                return Ok(TreeNodeRecursion::Stop);
+            }
+        }
+        Ok(TreeNodeRecursion::Continue)
+    });
+    found
+}
+
 /// Computes the total file scan size across all `consumer_stages` referencing a dynamic filter.
 /// Returns `u64::MAX` if any consumer stage has an unknown or non-file source so gating errs on
 /// the side of keeping dynamic filter pushdown enabled.
@@ -1357,7 +1378,10 @@ pub fn plan_blocking_semi_join_filters(
                     .unwrap_or((build_stage, build_col_idx));
                     let build_scan_bytes =
                         stage_file_scan_bytes(&graph.stages()[build_origin_stage].plan);
-                    if is_transitive_or_swapped && build_scan_bytes.is_none() {
+                    if is_transitive_or_swapped
+                        && build_scan_bytes.is_none()
+                        && !stage_has_selective_having(&graph.stages()[build_origin_stage].plan)
+                    {
                         continue;
                     }
                     // Guard against pushing from a larger build scan into a smaller probe scan.

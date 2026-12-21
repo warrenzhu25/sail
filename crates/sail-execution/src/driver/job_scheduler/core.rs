@@ -100,7 +100,7 @@ impl JobScheduler {
         if let Err(err) = graph.deduplicate_blocking_stages() {
             warn!("skipping blocking stage deduplication for job {job_id}: {err}");
         }
-        let extra_stage_deps = if self.options.enable_distributed_dynamic_filter_pushdown {
+        let mut extra_stage_deps = if self.options.enable_distributed_dynamic_filter_pushdown {
             crate::dynamic_filter::plan_blocking_semi_join_filters(
                 &mut graph,
                 self.options.distributed_dynamic_filter_min_scan_bytes,
@@ -108,6 +108,9 @@ impl JobScheduler {
         } else {
             vec![]
         };
+        if let Err(err) = graph.merge_subsumed_parquet_blocking_stages(&mut extra_stage_deps) {
+            warn!("skipping subsumed Parquet stage merge for job {job_id}: {err}");
+        }
         debug!("job {job_id} job graph \n{graph}");
         let (context, abort_cleanups) = Self::register_abort_cleanups(&graph, &context)?;
 

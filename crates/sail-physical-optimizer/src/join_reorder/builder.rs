@@ -467,13 +467,8 @@ impl GraphBuilder {
 
         for ((left_endpoint, right_endpoint), preds) in grouped {
             let (filter, equi_pairs) = Self::combine_predicates(preds)?;
-            let mut edge = JoinEdge::new(
-                left_endpoint,
-                right_endpoint,
-                filter,
-                join_type,
-                equi_pairs,
-            );
+            let mut edge =
+                JoinEdge::new(left_endpoint, right_endpoint, filter, join_type, equi_pairs);
             edge.null_equality = null_equality;
             self.graph.add_edge(edge)?;
         }
@@ -1683,7 +1678,24 @@ impl GraphBuilder {
                 {
                     return Some(0.0);
                 }
-                return ndv_sel;
+                if let Some(sel) = ndv_sel {
+                    return Some(sel);
+                }
+                // Small lookup/dimension tables (e.g. `nation` with 25 rows) often lack Parquet
+                // `distinct_count` on string columns; an equality predicate on a small table is
+                // typically far more selective than the generic 20% fallback used for large-table
+                // status flags (e.g. `o_orderstatus = 'F'`).
+                if matches!(
+                    lit.value().data_type(),
+                    datafusion::arrow::datatypes::DataType::Utf8
+                        | datafusion::arrow::datatypes::DataType::LargeUtf8
+                        | datafusion::arrow::datatypes::DataType::Utf8View
+                ) && let Precision::Exact(n) | Precision::Inexact(n) = input_stats.num_rows
+                    && (11..=200).contains(&n)
+                {
+                    return Some((2.0 / n as f64).min(0.2));
+                }
+                return None;
             }
             return None;
         };
