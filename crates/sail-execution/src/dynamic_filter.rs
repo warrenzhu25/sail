@@ -1259,8 +1259,13 @@ pub fn plan_blocking_semi_join_filters(
                 let Some(right_col) = right_key.downcast_ref::<Column>() else {
                     continue;
                 };
+                // Trace build key through transparent operators including `LeftSemi` / `LeftAnti`
+                // / `Inner` joins: any row output by those joins has a key present in the upstream
+                // blocking stage (a valid superset for Bloom filtering, zero false negatives).
+                // This lets chained semi/anti joins (e.g. TPC-H Q21's `LeftAnti(LeftSemi(l1, l2), l3)`)
+                // push the same selective Bloom filter into `l3` as well as `l2`.
                 let Some((left_input_idx, build_col_idx)) =
-                    trace_column_to_stage_input(&left_child, left_col.index(), is_swapped)
+                    trace_column_to_stage_input(&left_child, left_col.index(), true)
                 else {
                     continue;
                 };
@@ -4687,6 +4692,88 @@ mod tests {
         assert!(
             edges_na.is_empty(),
             "null-aware LeftAnti must skip cross-blocking Bloom filter"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn chained_left_anti_over_left_semi_pushes_bloom_filter_to_both_right_scans()
+    -> ExecutionResult<()> {
+        use crate::job_graph::JobGraph;
+        use datafusion::common::NullEquality;
+        use datafusion::datasource::memory::MemorySourceConfig;
+        use datafusion::logical_expr::JoinType;
+        use datafusion::physical_expr::expressions::Column;
+        use datafusion::physical_plan::Partitioning;
+        use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode};
+        use datafusion::physical_plan::repartition::RepartitionExec;
+
+        // Simulates TPC-H Q21 Stage 16:
+        // LeftAnti(LeftSemi(l1, l2), l3)
+        // `l1`'s Bloom filter must be pushed to BOTH `l2` AND `l3`!
+        let make_src = |col_name: &str| -> ExecutionResult<Arc<dyn ExecutionPlan>> {
+            let schema = Arc::new(Schema::new(vec![Field::new(
+                col_name,
+                DataType::Int64,
+                true,
+            )]));
+            Ok(MemorySourceConfig::try_new_exec(&[vec![]], schema, None)?)
+        };
+        let l1 = Arc::new(RepartitionExec::try_new(
+            make_src("l1_ok")?,
+            Partitioning::Hash(vec![Arc::new(Column::new("l1_ok", 0))], 4),
+        )?);
+        let l2 = Arc::new(RepartitionExec::try_new(
+            make_src("l2_ok")?,
+            Partitioning::Hash(vec![Arc::new(Column::new("l2_ok", 0))], 4),
+        )?);
+        let l3 = Arc::new(RepartitionExec::try_new(
+            make_src("l3_ok")?,
+            Partitioning::Hash(vec![Arc::new(Column::new("l3_ok", 0))], 4),
+        )?);
+        let semi = Arc::new(HashJoinExec::try_new(
+            l1,
+            l2,
+            vec![(
+                Arc::new(Column::new("l1_ok", 0)) as Arc<dyn PhysicalExpr>,
+                Arc::new(Column::new("l2_ok", 0)) as Arc<dyn PhysicalExpr>,
+            )],
+            None,
+            &JoinType::LeftSemi,
+            None,
+            PartitionMode::Partitioned,
+            NullEquality::NullEqualsNothing,
+            false,
+        )?);
+        let anti = Arc::new(HashJoinExec::try_new(
+            semi,
+            l3,
+            vec![(
+                Arc::new(Column::new("l1_ok", 0)) as Arc<dyn PhysicalExpr>,
+                Arc::new(Column::new("l3_ok", 0)) as Arc<dyn PhysicalExpr>,
+            )],
+            None,
+            &JoinType::LeftAnti,
+            None,
+            PartitionMode::Partitioned,
+            NullEquality::NullEqualsNothing,
+            false,
+        )?);
+
+        let mut graph = JobGraph::try_new(anti, blocking_storage_graph_options())?;
+        let edges = plan_blocking_semi_join_filters(&mut graph, 0);
+        assert_eq!(
+            edges.len(),
+            2,
+            "expected Bloom filters from l1 to BOTH l2 (LeftSemi) and l3 (LeftAnti), got {edges:?}"
+        );
+        assert_eq!(
+            edges[0].0, edges[1].0,
+            "both Bloom filters should share the same l1 build stage"
+        );
+        assert_ne!(
+            edges[0].1, edges[1].1,
+            "the two Bloom filters should target the two distinct probe stages (l2 and l3)"
         );
         Ok(())
     }

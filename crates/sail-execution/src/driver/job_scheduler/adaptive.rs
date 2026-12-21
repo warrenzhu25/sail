@@ -240,14 +240,15 @@ fn coalesce_stage(
     let mut switched_join = false;
     let mut is_hash_join_after_switch = join.is_some_and(|j| !j.is_sort_merge);
     if options.shuffled_hash_join_max_partition_bytes > 0
-        && let Some(join) = join
+        && let Some(switch_join) =
+            join.or_else(|| find_partitioned_join_for_in_place_switch(&consumer_plan, &inputs))
         && let Some((new_plan, now_hash_join)) = maybe_switch_partitioned_join(
             job_id,
             stage,
             has_consumers,
             &consumer_plan,
             &sizes,
-            &join,
+            &switch_join,
             partitions,
             options,
         )
@@ -369,6 +370,26 @@ fn find_partitioned_join(
     plan: &Arc<dyn ExecutionPlan>,
     inputs: &[usize],
 ) -> Option<PartitionedJoin> {
+    find_partitioned_join_inner(plan, inputs, false)
+}
+
+/// Like [`find_partitioned_join`], but also walks past operators that are safe for
+/// partition-preserving in-place join strategy switching (`SMJ <-> HashJoin`):
+/// - `AggregateExec` in `SinglePartitioned` mode (with no input ordering requirement)
+/// - `SortExec` above the join (e.g., `TopK(fetch=100)` above a post-join aggregate), which
+///   sorts its own input and therefore does not depend on the join's output ordering.
+fn find_partitioned_join_for_in_place_switch(
+    plan: &Arc<dyn ExecutionPlan>,
+    inputs: &[usize],
+) -> Option<PartitionedJoin> {
+    find_partitioned_join_inner(plan, inputs, true)
+}
+
+fn find_partitioned_join_inner(
+    plan: &Arc<dyn ExecutionPlan>,
+    inputs: &[usize],
+    allow_in_place_ancestors: bool,
+) -> Option<PartitionedJoin> {
     fn is_transparent(node: &Arc<dyn ExecutionPlan>, allow_pure_sort: bool) -> bool {
         node.downcast_ref::<ProjectionExec>().is_some()
             || node.downcast_ref::<FilterExec>().is_some()
@@ -426,11 +447,29 @@ fn find_partitioned_join(
                 true,
             );
         }
-        let partial = node.downcast_ref::<AggregateExec>().is_some_and(|x| {
-            matches!(x.mode(), AggregateMode::Partial)
-                && x.required_input_ordering().iter().all(Option::is_none)
+        let allowed_agg = node.downcast_ref::<AggregateExec>().is_some_and(|x| {
+            let no_ordered_aggrs = x.aggr_expr().iter().all(|e| e.order_bys().is_empty());
+            if allow_in_place_ancestors {
+                // For partition-preserving in-place SMJ -> HashJoin upgrades, allow `Partial`
+                // and `SinglePartitioned` aggregates whose aggregate expressions do not require
+                // input ordering (even if DataFusion set `InputOrderMode::Sorted` from the SMJ's
+                // group-by prefix, because `rewrite_smj_to_partitioned_hash_join` rebuilds the
+                // `AggregateExec` so it recomputes `InputOrderMode::Linear`).
+                matches!(
+                    x.mode(),
+                    AggregateMode::Partial | AggregateMode::SinglePartitioned
+                ) && no_ordered_aggrs
+                    && x.limit_options().is_none()
+            } else {
+                matches!(x.mode(), AggregateMode::Partial)
+                    && x.required_input_ordering().iter().all(Option::is_none)
+            }
         });
-        if !partial && !is_transparent(&node, false) {
+        let allowed_outer_sort = allow_in_place_ancestors
+            && node
+                .downcast_ref::<SortExec>()
+                .is_some_and(|s| s.preserve_partitioning());
+        if !allowed_agg && !allowed_outer_sort && !is_transparent(&node, false) {
             return None;
         }
         let child = match node.children().as_slice() {
@@ -530,10 +569,10 @@ fn rewrite_broadcast_join_plan(
                 Arc::new(properties),
             )) as Arc<dyn ExecutionPlan>));
         }
-        if let Some(hash_join) = node
-            .downcast_ref::<HashJoinExec>()
-            .or_else(|| node.downcast_ref::<SpillableHashJoinExec>().map(|s| s.inner().as_ref()))
-            && matches!(hash_join.partition_mode(), PartitionMode::Partitioned)
+        if let Some(hash_join) = node.downcast_ref::<HashJoinExec>().or_else(|| {
+            node.downcast_ref::<SpillableHashJoinExec>()
+                .map(|s| s.inner().as_ref())
+        }) && matches!(hash_join.partition_mode(), PartitionMode::Partitioned)
         {
             // Reconstruct a clean HashJoinExec without any pre-existing local dynamic
             // filter before converting or swapping inputs: DataFusion's `swap_inputs()`
@@ -737,9 +776,7 @@ fn rewrite_smj_to_partitioned_hash_join(
 ) -> Option<Arc<dyn ExecutionPlan>> {
     let mut rewritten_once = false;
     let result = Arc::clone(plan).transform_up(|node| {
-        if !rewritten_once
-            && let Some(smj) = node.downcast_ref::<SortMergeJoinExec>()
-        {
+        if !rewritten_once && let Some(smj) = node.downcast_ref::<SortMergeJoinExec>() {
             rewritten_once = true;
             let left = strip_pure_sorts(Arc::clone(smj.left()))?;
             let right = strip_pure_sorts(Arc::clone(smj.right()))?;
@@ -766,6 +803,20 @@ fn rewrite_smj_to_partitioned_hash_join(
             };
             return Ok(Transformed::yes(join_exec));
         }
+        if rewritten_once && let Some(agg) = node.downcast_ref::<AggregateExec>() {
+            // Rebuild `AggregateExec` over its new unordered HashJoin child so DataFusion
+            // recomputes `InputOrderMode::Linear` instead of retaining a stale `Sorted` /
+            // `PartiallySorted` streaming mode derived from the removed `SortMergeJoinExec`.
+            let rebuilt = AggregateExec::try_new(
+                *agg.mode(),
+                agg.group_expr().clone(),
+                agg.aggr_expr().to_vec(),
+                agg.filter_expr().to_vec(),
+                Arc::clone(agg.input()),
+                Arc::clone(&agg.input_schema),
+            )?;
+            return Ok(Transformed::yes(Arc::new(rebuilt) as Arc<dyn ExecutionPlan>));
+        }
         Ok(Transformed::no(node))
     });
     match result {
@@ -790,10 +841,10 @@ fn swap_partitioned_hash_join_build(
             return Ok(Transformed::no(node));
         }
         let was_spillable = node.downcast_ref::<SpillableHashJoinExec>().is_some();
-        if let Some(hash_join) = node
-            .downcast_ref::<HashJoinExec>()
-            .or_else(|| node.downcast_ref::<SpillableHashJoinExec>().map(|s| s.inner().as_ref()))
-            && matches!(hash_join.partition_mode(), PartitionMode::Partitioned)
+        if let Some(hash_join) = node.downcast_ref::<HashJoinExec>().or_else(|| {
+            node.downcast_ref::<SpillableHashJoinExec>()
+                .map(|s| s.inner().as_ref())
+        }) && matches!(hash_join.partition_mode(), PartitionMode::Partitioned)
             && !hash_join.null_aware
         {
             rewritten_once = true;
@@ -816,6 +867,20 @@ fn swap_partitioned_hash_join_build(
             };
             return Ok(Transformed::yes(join_exec));
         }
+        if rewritten_once && let Some(agg) = node.downcast_ref::<AggregateExec>() {
+            // Rebuild `AggregateExec` over its new unordered HashJoin child so DataFusion
+            // recomputes `InputOrderMode::Linear` instead of retaining a stale `Sorted` /
+            // `PartiallySorted` streaming mode derived from the removed `SortMergeJoinExec`.
+            let rebuilt = AggregateExec::try_new(
+                *agg.mode(),
+                agg.group_expr().clone(),
+                agg.aggr_expr().to_vec(),
+                agg.filter_expr().to_vec(),
+                Arc::clone(agg.input()),
+                Arc::clone(&agg.input_schema),
+            )?;
+            return Ok(Transformed::yes(Arc::new(rebuilt) as Arc<dyn ExecutionPlan>));
+        }
         Ok(Transformed::no(node))
     });
     match result {
@@ -837,9 +902,10 @@ fn rewrite_partitioned_hash_join_to_smj(
     let mut rewritten_once = false;
     let result = Arc::clone(plan).transform_up(|node| {
         if !rewritten_once
-            && let Some(hash_join) = node
-                .downcast_ref::<HashJoinExec>()
-                .or_else(|| node.downcast_ref::<SpillableHashJoinExec>().map(|s| s.inner().as_ref()))
+            && let Some(hash_join) = node.downcast_ref::<HashJoinExec>().or_else(|| {
+                node.downcast_ref::<SpillableHashJoinExec>()
+                    .map(|s| s.inner().as_ref())
+            })
             && matches!(hash_join.partition_mode(), PartitionMode::Partitioned)
             && !hash_join.null_aware
             && !hash_join.on().is_empty()
@@ -883,6 +949,20 @@ fn rewrite_partitioned_hash_join_to_smj(
                 smj = smj.with_projection(Some(projection.to_vec()))?;
             }
             return Ok(Transformed::yes(Arc::new(smj) as Arc<dyn ExecutionPlan>));
+        }
+        if rewritten_once && let Some(agg) = node.downcast_ref::<AggregateExec>() {
+            // Rebuild `AggregateExec` over its new unordered HashJoin child so DataFusion
+            // recomputes `InputOrderMode::Linear` instead of retaining a stale `Sorted` /
+            // `PartiallySorted` streaming mode derived from the removed `SortMergeJoinExec`.
+            let rebuilt = AggregateExec::try_new(
+                *agg.mode(),
+                agg.group_expr().clone(),
+                agg.aggr_expr().to_vec(),
+                agg.filter_expr().to_vec(),
+                Arc::clone(agg.input()),
+                Arc::clone(&agg.input_schema),
+            )?;
+            return Ok(Transformed::yes(Arc::new(rebuilt) as Arc<dyn ExecutionPlan>));
         }
         Ok(Transformed::no(node))
     });
@@ -2524,7 +2604,10 @@ mod tests {
             }
             Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
         })?;
-        assert!(has_smj, "expected HashJoinExec to downgrade to SortMergeJoinExec");
+        assert!(
+            has_smj,
+            "expected HashJoinExec to downgrade to SortMergeJoinExec"
+        );
         assert_eq!(sort_count, 2, "expected SortExec on both SMJ inputs");
         Ok(())
     }
@@ -2566,7 +2649,10 @@ mod tests {
             }
             Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
         })?;
-        assert!(!has_smj, "should swap HashJoin build side instead of downgrading to SMJ");
+        assert!(
+            !has_smj,
+            "should swap HashJoin build side instead of downgrading to SMJ"
+        );
         assert!(has_hj, "expected partitioned HashJoinExec");
         Ok(())
     }
@@ -2576,8 +2662,8 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         use datafusion::arrow::datatypes::{DataType, Field, Schema};
         use datafusion::common::NullEquality;
-        use datafusion::physical_expr::expressions::col;
         use datafusion::physical_expr::EquivalenceProperties;
+        use datafusion::physical_expr::expressions::col;
         use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
 
         let left_schema = Arc::new(Schema::new(vec![
@@ -2639,8 +2725,130 @@ mod tests {
             }
             Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
         })?;
-        assert!(has_spillable, "expected SpillableHashJoinExec after upgrade");
+        assert!(
+            has_spillable,
+            "expected SpillableHashJoinExec after upgrade"
+        );
         assert!(!has_sort, "expected pure SortExec nodes to be stripped");
+        Ok(())
+    }
+
+    #[test]
+    fn test_aqe_in_place_smj_upgrade_under_topk_and_single_partitioned_aggregate()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::common::NullEquality;
+        use datafusion::physical_expr::EquivalenceProperties;
+        use datafusion::physical_expr::expressions::col;
+        use datafusion::physical_plan::aggregates::PhysicalGroupBy;
+        use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
+
+        // Simulates TPC-H Q18 Stage 12:
+        // SortExec(TopK fetch=100) -> AggregateExec(SinglePartitioned) -> SortMergeJoinExec
+        let left_schema = Arc::new(Schema::new(vec![
+            Field::new("lk", DataType::Int32, false),
+            Field::new("lv", DataType::Int64, true),
+        ]));
+        let right_schema = Arc::new(Schema::new(vec![
+            Field::new("rk", DataType::Int32, false),
+            Field::new("rv", DataType::Int64, true),
+        ]));
+        let left_props = Arc::new(PlanProperties::new(
+            EquivalenceProperties::new(Arc::clone(&left_schema)),
+            Partitioning::UnknownPartitioning(4),
+            EmissionType::Incremental,
+            Boundedness::Bounded,
+        ));
+        let right_props = Arc::new(PlanProperties::new(
+            EquivalenceProperties::new(Arc::clone(&right_schema)),
+            Partitioning::UnknownPartitioning(4),
+            EmissionType::Incremental,
+            Boundedness::Bounded,
+        ));
+        let left_sort: Arc<dyn ExecutionPlan> = Arc::new(
+            SortExec::new(
+                [PhysicalSortExpr::new_default(col("lk", &left_schema)?)].into(),
+                Arc::new(StageInputExec::new(0usize, left_props)),
+            )
+            .with_preserve_partitioning(true),
+        );
+        let right_sort: Arc<dyn ExecutionPlan> = Arc::new(
+            SortExec::new(
+                [PhysicalSortExpr::new_default(col("rk", &right_schema)?)].into(),
+                Arc::new(StageInputExec::new(1usize, right_props)),
+            )
+            .with_preserve_partitioning(true),
+        );
+        let smj: Arc<dyn ExecutionPlan> = Arc::new(SortMergeJoinExec::try_new(
+            left_sort,
+            right_sort,
+            vec![(col("lk", &left_schema)?, col("rk", &right_schema)?)],
+            None,
+            JoinType::Inner,
+            vec![SortOptions::default()],
+            NullEquality::NullEqualsNothing,
+        )?);
+        let smj_schema = smj.schema();
+        let agg: Arc<dyn ExecutionPlan> = Arc::new(AggregateExec::try_new(
+            AggregateMode::SinglePartitioned,
+            PhysicalGroupBy::new_single(vec![(col("lk", &smj_schema)?, "lk".to_string())]),
+            vec![],
+            vec![],
+            smj,
+            smj_schema,
+        )?);
+        let agg_schema = agg.schema();
+        let topk: Arc<dyn ExecutionPlan> = Arc::new(
+            SortExec::new(
+                [PhysicalSortExpr::new_default(col("lk", &agg_schema)?)].into(),
+                agg,
+            )
+            .with_fetch(Some(100))
+            .with_preserve_partitioning(true),
+        );
+
+        let inputs = [0usize, 1usize];
+        // Regular find_partitioned_join skips SinglePartitioned/TopK (unsafe for skew split).
+        assert!(find_partitioned_join(&topk, &inputs).is_none());
+        // In-place join switch finder recognizes it safely!
+        let found = find_partitioned_join_for_in_place_switch(&topk, &inputs)
+            .expect("expected in-place join finder to locate SMJ under TopK + SinglePartitioned");
+        assert!(found.is_sort_merge);
+
+        // Upgrading SMJ -> SpillableHashJoinExec strips the 2 inner SortExecs but preserves outer TopK!
+        let upgraded = rewrite_smj_to_partitioned_hash_join(&topk, true, 4, true)
+            .expect("expected SMJ -> SpillableHashJoinExec upgrade");
+        assert_eq!(upgraded.output_partitioning().partition_count(), 4);
+        assert!(
+            upgraded
+                .downcast_ref::<SortExec>()
+                .is_some_and(|s| s.fetch() == Some(100)),
+            "outer TopK SortExec must be preserved"
+        );
+        let mut sort_count = 0usize;
+        let mut has_spillable = false;
+        let mut agg_is_linear = false;
+        upgraded.apply(|node| {
+            if node.downcast_ref::<SortExec>().is_some() {
+                sort_count += 1;
+            }
+            if node.downcast_ref::<SpillableHashJoinExec>().is_some() {
+                has_spillable = true;
+            }
+            if let Some(agg) = node.downcast_ref::<AggregateExec>() {
+                agg_is_linear = agg.required_input_ordering().iter().all(Option::is_none);
+            }
+            Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
+        })?;
+        assert!(has_spillable);
+        assert!(
+            agg_is_linear,
+            "AggregateExec above upgraded HashJoin must recompute InputOrderMode::Linear"
+        );
+        assert_eq!(
+            sort_count, 1,
+            "only the outer TopK SortExec should remain after stripping the 2 inner SMJ sorts"
+        );
         Ok(())
     }
 }

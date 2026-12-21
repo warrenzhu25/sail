@@ -209,6 +209,16 @@ impl DriverOptions {
 /// switching (analogous to Spark's `spark.sql.adaptive.maxShuffledHashJoinLocalMapThreshold`),
 /// anchored strictly on single-worker memory and per-worker concurrency (never cluster total RAM).
 fn resolve_shuffled_hash_join_max_partition_bytes(config: &AppConfig) -> u64 {
+    let available_cpus = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    resolve_shuffled_hash_join_max_partition_bytes_with_cpus(config, available_cpus)
+}
+
+fn resolve_shuffled_hash_join_max_partition_bytes_with_cpus(
+    config: &AppConfig,
+    host_cpus: usize,
+) -> u64 {
     if !config.optimizer.prefer_hash_join {
         return 0;
     }
@@ -216,18 +226,35 @@ fn resolve_shuffled_hash_join_max_partition_bytes(config: &AppConfig) -> u64 {
     if m == 0 {
         return 0;
     }
-    let s = config.cluster.worker_task_slots.max(1) as u128;
+    let raw_slots = config.cluster.worker_task_slots.max(1);
+    // In local cluster modes, `worker_task_slots` is often inflated by the UNION expansion
+    // factor (e.g., 128–256 logical slots on a 16-core worker). Cap the concurrency divisor
+    // at per-worker physical cores so logical slot inflation doesn't collapse the per-partition
+    // hash-join budget.
+    let effective_slots = match config.mode {
+        ExecutionMode::LocalCluster | ExecutionMode::LocalProcessCluster => {
+            let workers = config
+                .cluster
+                .worker_max_count
+                .max(config.cluster.worker_initial_count)
+                .max(1);
+            let per_worker_cpus = (host_cpus / workers).max(1);
+            raw_slots.min(per_worker_cpus)
+        }
+        ExecutionMode::Local | ExecutionMode::KubernetesCluster => raw_slots,
+    } as u128;
     let bytes = if config.optimizer.enable_spillable_hash_join {
         // Allow up to 2x slot RAM raw (~5x HT, 1-pass Grace spill), floored at min(256 MiB, M/2)
         // and capped at 1.2x worker RAM so a single skewed partition never explodes worker RAM.
-        let per_slot = m.saturating_mul(2) / s;
+        // Only apply the physical-CPU cap in spillable mode where Grace spilling prevents OOM.
+        let per_slot = m.saturating_mul(2) / effective_slots;
         let floor = (256 * 1024 * 1024u128).min(m / 2);
         let cap = m.saturating_mul(6) / 5;
         per_slot.min(cap).max(floor)
     } else {
-        // Non-spillable: 0.2x slot RAM raw (~0.5x HT after ~2.5x Arrow expansion), floored at
-        // min(64 MiB, M/4) and capped at 0.3x worker RAM.
-        let per_slot = m / s.saturating_mul(5);
+        // Non-spillable: conservatively use raw `worker_task_slots` so concurrent in-flight hash
+        // tables never exceed worker RAM (0.2x slot RAM raw -> ~0.5x HT after ~2.5x expansion).
+        let per_slot = m / (raw_slots as u128).saturating_mul(5);
         let floor = (64 * 1024 * 1024u128).min(m / 4);
         let cap = m.saturating_mul(3) / 10;
         per_slot.min(cap).max(floor)
@@ -312,5 +339,37 @@ mod tests {
             Some(host_ram),
         );
         assert_eq!(k8s, 0);
+    }
+
+    #[test]
+    fn shuffled_hash_join_max_partition_bytes_caps_inflated_slots_at_worker_cpus()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use sail_common::config::{FairMemoryPoolConfig, MemoryPoolConfig};
+
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let mut config = AppConfig::load()?;
+        config.mode = ExecutionMode::LocalProcessCluster;
+        config.cluster.worker_initial_count = 4;
+        config.cluster.worker_max_count = 4;
+        config.cluster.worker_task_slots = 128; // inflated for UNION ALL
+        config.runtime.memory_pool = MemoryPoolConfig::Fair(FairMemoryPoolConfig {
+            max_size: (8 * GIB) as usize,
+        });
+        config.optimizer.prefer_hash_join = true;
+        config.optimizer.enable_spillable_hash_join = true;
+
+        // 64 host CPUs / 4 workers = 16 CPUs/worker -> 2 * 8 GiB / 16 = 1 GiB (not 256 MiB).
+        assert_eq!(
+            resolve_shuffled_hash_join_max_partition_bytes_with_cpus(&config, 64),
+            GIB
+        );
+
+        // Disabling prefer_hash_join disables runtime SMJ <-> HJ switching.
+        config.optimizer.prefer_hash_join = false;
+        assert_eq!(
+            resolve_shuffled_hash_join_max_partition_bytes_with_cpus(&config, 64),
+            0
+        );
+        Ok(())
     }
 }
