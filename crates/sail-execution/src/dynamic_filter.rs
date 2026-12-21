@@ -548,6 +548,108 @@ fn stage_file_scan_bytes(plan: &Arc<dyn ExecutionPlan>) -> Option<u64> {
     found_file_scan.then_some(total_bytes)
 }
 
+/// Minimum raw scan size (64 MiB) above which an completely unfiltered build subtree
+/// (no `FilterExec`, no `ParquetSource` predicate, no Semi/Anti join, no `fetch` limit) is
+/// skipped as a cross-blocking-shuffle Bloom filter producer.
+///
+/// Unfiltered multi-GB dimension tables (e.g. unfiltered `customer` in TPC-H Q18 or unfiltered
+/// `supplier ⋈ nation` in TPC-H Q9) match ~100% of foreign keys on the probe side, so building,
+/// merging, broadcasting, and probing a 32 MiB Bloom filter wastes CPU, memory, and Parquet
+/// filter-column I/O for zero row reduction.
+const UNFILTERED_BLOOM_BUILD_MAX_SCAN_BYTES: u64 = 64 * 1024 * 1024;
+const UNFILTERED_BLOOM_BUILD_MAX_ROWS: usize = 1_000_000;
+
+/// Returns `true` if `expr` contains any real static filter predicate rather than only
+/// `DynamicFilterPhysicalExpr` placeholders (which DataFusion may push from an unfiltered
+/// dimension table such as `nation -> supplier` in TPC-H Q9).
+fn has_static_filter_predicate(expr: &Arc<dyn PhysicalExpr>) -> bool {
+    if expr.downcast_ref::<DynamicFilterPhysicalExpr>().is_some() {
+        return false;
+    }
+    if let Some(bin) = expr.downcast_ref::<BinaryExpr>()
+        && *bin.op() == Operator::And
+    {
+        return has_static_filter_predicate(bin.left()) || has_static_filter_predicate(bin.right());
+    }
+    true
+}
+
+/// Inspects `root_stage` and all of its transitive upstream stages, returning
+/// `(is_selective, total_scan_bytes)` where `is_selective` is `true` if any stage contains a
+/// row-reducing operator (static `FilterExec`, static `ParquetSource` predicate, Semi/Anti join,
+/// or a row `fetch` limit).
+fn stage_subtree_selectivity_and_bytes(graph: &JobGraph, root_stage: usize) -> (bool, u64) {
+    let mut visited = HashSet::new();
+    let mut stack = vec![root_stage];
+    let mut is_selective = false;
+    let mut total_bytes: u64 = 0;
+
+    while let Some(s) = stack.pop() {
+        if !visited.insert(s) {
+            continue;
+        }
+        let stage = &graph.stages()[s];
+        if let Some(bytes) = stage_file_scan_bytes(&stage.plan) {
+            total_bytes = total_bytes.saturating_add(bytes);
+        }
+        if !is_selective {
+            let _ = stage.plan.apply(|node| {
+                if node.fetch().is_some() {
+                    is_selective = true;
+                    return Ok(TreeNodeRecursion::Stop);
+                }
+                if let Some(filter) = node.downcast_ref::<FilterExec>()
+                    && has_static_filter_predicate(filter.predicate())
+                {
+                    is_selective = true;
+                    return Ok(TreeNodeRecursion::Stop);
+                }
+                if let Some(ds) = node.downcast_ref::<DataSourceExec>()
+                    && let Some((_, parquet)) = ds.downcast_to_file_source::<ParquetSource>()
+                    && parquet
+                        .filter()
+                        .as_ref()
+                        .is_some_and(has_static_filter_predicate)
+                {
+                    is_selective = true;
+                    return Ok(TreeNodeRecursion::Stop);
+                }
+                if let Some(hj) = node.downcast_ref::<HashJoinExec>().or_else(|| {
+                    node.downcast_ref::<SpillableHashJoinExec>()
+                        .map(|s| s.inner().as_ref())
+                }) && matches!(
+                    *hj.join_type(),
+                    JoinType::LeftSemi
+                        | JoinType::LeftAnti
+                        | JoinType::RightSemi
+                        | JoinType::RightAnti
+                ) {
+                    is_selective = true;
+                    return Ok(TreeNodeRecursion::Stop);
+                }
+                if let Some(smj) = node.downcast_ref::<SortMergeJoinExec>()
+                    && matches!(
+                        smj.join_type,
+                        JoinType::LeftSemi
+                            | JoinType::LeftAnti
+                            | JoinType::RightSemi
+                            | JoinType::RightAnti
+                    )
+                {
+                    is_selective = true;
+                    return Ok(TreeNodeRecursion::Stop);
+                }
+                Ok(TreeNodeRecursion::Continue)
+            });
+        }
+        for input in &stage.inputs {
+            stack.push(input.stage);
+        }
+    }
+
+    (is_selective, total_bytes)
+}
+
 /// Returns `true` when `plan` contains a selective `HAVING` (`FilterExec` above `AggregateExec`),
 /// indicating a heavily reduced intermediate output (e.g. TPC-H Q18 `HAVING sum(l_quantity) > 313`
 /// joined with `orders`) that is safe and high-value to push as a swapped Bloom filter build side.
@@ -1430,6 +1532,17 @@ pub fn plan_blocking_semi_join_filters(
                     {
                         debug!(
                             "skipping cross-blocking-shuffle Bloom filter build_stage={build_stage} (origin={build_origin_stage}) -> probe_stage={probe_stage}: build_scan_bytes {bytes} > MAX_BLOOM_BUILD_SCAN_BYTES {MAX_BLOOM_BUILD_SCAN_BYTES}"
+                        );
+                        continue;
+                    }
+                    let (build_selective, build_subtree_bytes) =
+                        stage_subtree_selectivity_and_bytes(graph, build_stage);
+                    if !build_selective
+                        && (build_subtree_bytes > UNFILTERED_BLOOM_BUILD_MAX_SCAN_BYTES
+                            || est_rows.is_some_and(|r| r > UNFILTERED_BLOOM_BUILD_MAX_ROWS))
+                    {
+                        debug!(
+                            "skipping cross-blocking-shuffle Bloom filter build_stage={build_stage} (origin={build_origin_stage}) -> probe_stage={probe_stage}: unfiltered build subtree (subtree_bytes={build_subtree_bytes}, est_rows={est_rows:?})"
                         );
                         continue;
                     }
@@ -3853,9 +3966,17 @@ mod tests {
             "build_scan_bytes above MAX_BLOOM_BUILD_SCAN_BYTES must be skipped"
         );
 
-        // Case 2: `build_scan_bytes == MAX_BLOOM_BUILD_SCAN_BYTES` (at threshold) -> still planned.
-        let ok_build = Arc::new(RepartitionExec::try_new(
+        // Case 2: `build_scan_bytes == MAX_BLOOM_BUILD_SCAN_BYTES` (at threshold, filtered) -> still planned.
+        let ok_build_filtered = Arc::new(FilterExec::try_new(
+            Arc::new(BinaryExpr::new(
+                col("id", &schema)?,
+                Operator::Gt,
+                lit(0i64),
+            )),
             make_parquet_scan(MAX_BLOOM_BUILD_SCAN_BYTES),
+        )?) as Arc<dyn ExecutionPlan>;
+        let ok_build = Arc::new(RepartitionExec::try_new(
+            ok_build_filtered,
             Partitioning::Hash(vec![col("id", &schema)?], 2),
         )?) as Arc<dyn ExecutionPlan>;
         let probe2 = Arc::new(RepartitionExec::try_new(
@@ -3948,8 +4069,16 @@ mod tests {
         let (li_schema, li_scan) = make_scan("l_partkey", 100 * gib);
         let (ps_schema, ps_scan) = make_scan("ps_partkey", 40 * gib);
 
-        let part_rep = Arc::new(RepartitionExec::try_new(
+        let part_filtered = Arc::new(FilterExec::try_new(
+            Arc::new(BinaryExpr::new(
+                col("p_partkey", &part_schema)?,
+                Operator::Gt,
+                lit(0i64),
+            )),
             part_scan,
+        )?) as Arc<dyn ExecutionPlan>;
+        let part_rep = Arc::new(RepartitionExec::try_new(
+            part_filtered,
             Partitioning::Hash(vec![col("p_partkey", &part_schema)?], 2),
         )?) as Arc<dyn ExecutionPlan>;
         let li_rep = Arc::new(RepartitionExec::try_new(
@@ -4075,8 +4204,16 @@ mod tests {
         let (li1_schema, li1_scan) = make_scan("l1_partkey", 100 * gib);
         let (li2_schema, li2_scan) = make_scan("l2_partkey", 100 * gib);
 
-        let part_rep = Arc::new(RepartitionExec::try_new(
+        let part_filtered = Arc::new(FilterExec::try_new(
+            Arc::new(BinaryExpr::new(
+                col("p_partkey", &part_schema)?,
+                Operator::Gt,
+                lit(0i64),
+            )),
             part_scan,
+        )?) as Arc<dyn ExecutionPlan>;
+        let part_rep = Arc::new(RepartitionExec::try_new(
+            part_filtered,
             Partitioning::Hash(vec![col("p_partkey", &part_schema)?], 2),
         )?) as Arc<dyn ExecutionPlan>;
         let li1_rep = Arc::new(RepartitionExec::try_new(
@@ -4255,8 +4392,16 @@ mod tests {
         let (l1_schema, l1_scan) = make_scan(&["l1_orderkey", "l1_suppkey"], 100 * gib);
         let (l2_schema, l2_scan) = make_scan(&["l2_orderkey"], 100 * gib);
 
-        let sup_rep = Arc::new(RepartitionExec::try_new(
+        let sup_filtered = Arc::new(FilterExec::try_new(
+            Arc::new(BinaryExpr::new(
+                col("s_suppkey", &sup_schema)?,
+                Operator::Gt,
+                lit(0i64),
+            )),
             sup_scan,
+        )?) as Arc<dyn ExecutionPlan>;
+        let sup_rep = Arc::new(RepartitionExec::try_new(
+            sup_filtered,
             Partitioning::Hash(vec![col("s_suppkey", &sup_schema)?], 2),
         )?) as Arc<dyn ExecutionPlan>;
         let l1_rep = Arc::new(RepartitionExec::try_new(
@@ -5196,6 +5341,115 @@ mod tests {
             ))
         );
         assert!(bloom.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn blocking_semi_join_skips_large_unfiltered_build_and_ignores_dynamic_placeholder()
+    -> ExecutionResult<()> {
+        use datafusion::datasource::listing::PartitionedFile;
+        use datafusion::datasource::object_store::ObjectStoreUrl;
+        use datafusion::datasource::physical_plan::FileScanConfigBuilder;
+        use datafusion::physical_plan::Partitioning;
+        use datafusion::physical_plan::joins::PartitionMode;
+
+        let build_schema = Arc::new(Schema::new(vec![Field::new(
+            "s_suppkey",
+            DataType::Int64,
+            false,
+        )]));
+        let probe_schema = Arc::new(Schema::new(vec![Field::new(
+            "l_suppkey",
+            DataType::Int64,
+            false,
+        )]));
+
+        let make_plan = |build_filter: Option<Arc<dyn PhysicalExpr>>|
+         -> ExecutionResult<JobGraph> {
+            let mut build_pq = ParquetSource::new(Arc::clone(&build_schema));
+            if let Some(pred) = build_filter {
+                build_pq = build_pq.with_predicate(pred);
+            }
+            let build_cfg = FileScanConfigBuilder::new(
+                ObjectStoreUrl::local_filesystem(),
+                Arc::new(build_pq),
+            )
+            // 256 MiB > UNFILTERED_BLOOM_BUILD_MAX_SCAN_BYTES (64 MiB)
+            .with_file(PartitionedFile::new(
+                "supplier.parquet".to_string(),
+                256 * 1024 * 1024,
+            ))
+            .build();
+            let build_scan: Arc<dyn ExecutionPlan> = DataSourceExec::from_data_source(build_cfg);
+            let build_repart: Arc<dyn ExecutionPlan> = Arc::new(RepartitionExec::try_new(
+                build_scan,
+                Partitioning::Hash(vec![Arc::new(Column::new("s_suppkey", 0))], 4),
+            )?);
+
+            let probe_cfg = FileScanConfigBuilder::new(
+                ObjectStoreUrl::local_filesystem(),
+                Arc::new(ParquetSource::new(Arc::clone(&probe_schema))),
+            )
+            .with_file(PartitionedFile::new(
+                "lineitem.parquet".to_string(),
+                2 * 1024 * 1024 * 1024,
+            ))
+            .build();
+            let probe_scan: Arc<dyn ExecutionPlan> = DataSourceExec::from_data_source(probe_cfg);
+            let probe_repart: Arc<dyn ExecutionPlan> = Arc::new(RepartitionExec::try_new(
+                probe_scan,
+                Partitioning::Hash(vec![Arc::new(Column::new("l_suppkey", 0))], 4),
+            )?);
+
+            let join: Arc<dyn ExecutionPlan> = Arc::new(HashJoinExec::try_new(
+                build_repart,
+                probe_repart,
+                vec![(
+                    Arc::new(Column::new("s_suppkey", 0)),
+                    Arc::new(Column::new("l_suppkey", 0)),
+                )],
+                None,
+                &JoinType::Inner,
+                None,
+                PartitionMode::Partitioned,
+                NullEquality::NullEqualsNothing,
+                false,
+            )?);
+            JobGraph::try_new(join, blocking_storage_graph_options())
+        };
+
+        // 1. Large unfiltered build (256 MiB) -> skipped.
+        let mut graph_unfiltered = make_plan(None)?;
+        let edges_unfiltered = plan_blocking_semi_join_filters(&mut graph_unfiltered, 1024);
+        assert!(
+            edges_unfiltered.is_empty(),
+            "large unfiltered build must not push a Bloom filter"
+        );
+
+        // 2. Large build with only a DynamicFilterPhysicalExpr placeholder -> still skipped.
+        let dyn_only: Arc<dyn PhysicalExpr> = Arc::new(DynamicFilterPhysicalExpr::new(
+            vec![Arc::new(Column::new("s_suppkey", 0))],
+            lit(true),
+        ));
+        let mut graph_dyn_only = make_plan(Some(dyn_only))?;
+        let edges_dyn_only = plan_blocking_semi_join_filters(&mut graph_dyn_only, 1024);
+        assert!(
+            edges_dyn_only.is_empty(),
+            "DynamicFilterPhysicalExpr placeholder alone must not count as a static filter"
+        );
+
+        // 3. Large build with a real static predicate -> planned!
+        let static_pred: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            Arc::new(Column::new("s_suppkey", 0)),
+            Operator::Lt,
+            lit(1000i64),
+        ));
+        let mut graph_filtered = make_plan(Some(static_pred))?;
+        let edges_filtered = plan_blocking_semi_join_filters(&mut graph_filtered, 1024);
+        assert!(
+            !edges_filtered.is_empty(),
+            "filtered build must still plan cross-stage Bloom filter"
+        );
         Ok(())
     }
 }
