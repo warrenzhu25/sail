@@ -21,6 +21,7 @@ mod partition_sensitive_subquery;
 mod prune_seeded_random;
 mod push_down_semi_anti_join;
 mod resolve_lambda_variables;
+mod reuse_semi_join_aggregate;
 mod rewrite_binary_grouping;
 mod scalar_iterator_udf;
 mod scalar_subquery_domain;
@@ -41,6 +42,7 @@ pub use partition_sensitive_subquery::pull_up_correlated_filters_in_predicate_su
 use prune_seeded_random::PruneSeededRandomColumns;
 use push_down_semi_anti_join::PushLeftSemiLeftAntiThroughJoin;
 use resolve_lambda_variables::ResolveLambdaVariables;
+use reuse_semi_join_aggregate::ReuseSemiJoinAggregate;
 use rewrite_binary_grouping::RewriteBinaryGrouping;
 use scalar_iterator_udf::ExtractScalarIteratorUDF;
 use scalar_subquery_keys::NormalizeScalarSubqueryKeys;
@@ -114,6 +116,7 @@ pub fn default_optimizer_rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
             // and `orders('F')` in TPC-H Q21) are already attached to their scan subtrees before
             // `PushLeftSemiLeftAntiThroughJoin` evaluates its filtered-sibling selectivity guard.
             custom.push(Arc::new(PushLeftSemiLeftAntiThroughJoin));
+            custom.push(Arc::new(ReuseSemiJoinAggregate));
             continue;
         }
         if rule.name() == ScalarSubqueryToJoin::new().name() {
