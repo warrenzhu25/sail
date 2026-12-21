@@ -93,6 +93,13 @@ impl JobScheduler {
                 shuffle_backend: self.options.shuffle_backend.clone(),
             },
         )?;
+        // Deduplicate structurally identical Blocking Storage Shuffle stages (e.g. repeated CTEs)
+        // BEFORE planning cross-blocking runtime filters so shared stages match cleanly and
+        // `stage_consumer_counts` reflects all consumers. On any rewrite error, keep the
+        // unmodified graph rather than failing the job.
+        if let Err(err) = graph.deduplicate_blocking_stages() {
+            warn!("skipping blocking stage deduplication for job {job_id}: {err}");
+        }
         let extra_stage_deps = if self.options.enable_distributed_dynamic_filter_pushdown {
             crate::dynamic_filter::plan_blocking_semi_join_filters(
                 &mut graph,

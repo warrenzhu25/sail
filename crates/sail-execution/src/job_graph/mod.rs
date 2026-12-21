@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 mod planner;
+mod reuse;
 
 use std::collections::HashMap;
 use std::fmt;

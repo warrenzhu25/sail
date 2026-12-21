@@ -480,7 +480,10 @@ fn extract_bounds_expr(
 /// `(probe_expr, bounds, bloom)` components:
 /// - `(key >= min AND key <= max) AND BloomFilter(key)`
 /// - `BloomFilter(key)`
-/// - `key >= min AND key <= max`
+///
+/// Bare range predicates (`key >= min AND key <= max` without a `BloomFilterPhysicalExpr`) are
+/// intentionally NOT matched here so native DataFusion `HashJoinExec` dynamic filters continue to
+/// combine per-partition ranges via `combine_predicates_or`.
 fn decompose_runtime_filter_expr(expr: &Arc<dyn PhysicalExpr>) -> Option<RuntimeFilterParts> {
     if let Some(bloom) = expr.downcast_ref::<BloomFilterPhysicalExpr>() {
         return Some((
@@ -502,9 +505,6 @@ fn decompose_runtime_filter_expr(expr: &Arc<dyn PhysicalExpr>) -> Option<Runtime
             ));
         }
         return None;
-    }
-    if let Some((key, lo, hi)) = extract_bounds_expr(expr) {
-        return Some((key, Some((lo, hi)), None));
     }
     None
 }
@@ -4750,14 +4750,9 @@ mod tests {
         );
         assert!(bloom.is_some());
 
-        // 2. When Bloom saturates (partition 0 sends bounds-only without Bloom),
-        //    coordinator short-circuits immediately to `noop_complete()` so Parquet avoids
-        //    non-selective `RowFilter` overhead on saturated high-cardinality builds (e.g. Q21).
-        let bounds_only_0 = build_bounds_expr(
-            &key,
-            ScalarValue::Int64(Some(10)),
-            ScalarValue::Int64(Some(20)),
-        );
+        // 2. When a producer's Bloom saturates (partition 0 sends `lit(true)`), coordinator
+        //    short-circuits immediately to `noop_complete()` so Parquet avoids non-selective
+        //    `RowFilter` overhead on saturated high-cardinality builds (e.g. Q21).
         let mut coord2 = DynamicFilterCoordinator::new(0);
         coord2.register_filter(JobId::from(2), 43, Some(0), 2, HashSet::from([1]));
         coord2.register_consumer_target(
@@ -4766,7 +4761,7 @@ mod tests {
             DynamicFilterTarget::Worker(WorkerId::from(1)),
         );
 
-        let q0 = encode_dynamic_filter_update(&codec, &bounds_only_0, &schema, true)?;
+        let q0 = encode_dynamic_filter_update(&codec, &lit(true), &schema, true)?;
         let sent2 = coord2.report_update(JobId::from(2), 0, 0, 0, 43, q0, &ctx, &codec)?;
         assert_eq!(sent2.len(), 1);
         assert_eq!(sent2[0].1, DynamicFilterUpdatePayload::noop_complete());
