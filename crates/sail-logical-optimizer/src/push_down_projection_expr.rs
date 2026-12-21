@@ -3,12 +3,13 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use datafusion::arrow::datatypes::DataType;
 use datafusion::optimizer::{ApplyOrder, OptimizerConfig, OptimizerRule};
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion_common::{Column, DFSchemaRef, Result};
 use datafusion_expr::expr::{Alias, BinaryExpr, Cast, ScalarFunction};
 use datafusion_expr::logical_plan::{Join, Projection, build_join_schema};
-use datafusion_expr::{Expr, JoinType, LogicalPlan, Operator};
+use datafusion_expr::{Expr, ExprSchemable, JoinType, LogicalPlan, Operator};
 
 /// Pushes width-reducing or cardinality-reducing scalar expressions in a `Projection` above an
 /// `Inner` `Join` down into the single child whose schema supplies all their referenced columns.
@@ -40,8 +41,28 @@ fn peel_alias(mut expr: &Expr) -> &Expr {
 fn is_date_extract_name(name: &str) -> bool {
     matches!(
         name.to_ascii_lowercase().as_str(),
-        "date_part" | "extract" | "year" | "month" | "day" | "quarter" | "date_trunc"
+        "date_part" | "year" | "month" | "day" | "quarter"
     )
+}
+
+fn is_lossless_cast(from: &DataType, to: &DataType) -> bool {
+    if from == to {
+        return true;
+    }
+    match (from, to) {
+        (DataType::Int8, DataType::Int16 | DataType::Int32 | DataType::Int64)
+        | (DataType::Int16, DataType::Int32 | DataType::Int64)
+        | (DataType::Int32, DataType::Int64)
+        | (DataType::Float32, DataType::Float64) => true,
+        (DataType::Int8, DataType::Decimal128(p, s)) => *s >= 0 && (*p as i16 - *s as i16) >= 3,
+        (DataType::Int16, DataType::Decimal128(p, s)) => *s >= 0 && (*p as i16 - *s as i16) >= 5,
+        (DataType::Int32, DataType::Decimal128(p, s)) => *s >= 0 && (*p as i16 - *s as i16) >= 10,
+        (DataType::Int64, DataType::Decimal128(p, s)) => *s >= 0 && (*p as i16 - *s as i16) >= 19,
+        (DataType::Decimal128(p1, s1), DataType::Decimal128(p2, s2)) => {
+            *s2 >= *s1 && (*p2 as i16 - *s2 as i16) >= (*p1 as i16 - *s1 as i16)
+        }
+        _ => false,
+    }
 }
 
 fn is_date_extract_expr(expr: &Expr) -> bool {
@@ -54,12 +75,16 @@ fn is_date_extract_expr(expr: &Expr) -> bool {
 }
 
 /// Returns `true` if `expr` consists solely of safe, deterministic, non-throwing scalar
-/// operations that can be evaluated before an `Inner` join without changing error semantics.
-fn is_safe_pushdown_expr(expr: &Expr) -> bool {
+/// operations (wrapping `+`/`-`/`*`, lossless numeric widening casts, and date-part extraction)
+/// that can be evaluated before an `Inner` join without changing error semantics.
+fn is_safe_pushdown_expr(expr: &Expr, schema: &DFSchemaRef) -> bool {
     let mut ok = true;
     let _ = expr.apply(|e| {
         let allowed = match e {
-            Expr::Column(_) | Expr::Literal(_, _) | Expr::Alias(_) | Expr::Cast(_) => true,
+            Expr::Column(_) | Expr::Literal(_, _) | Expr::Alias(_) => true,
+            Expr::Cast(Cast { expr: inner, field }) => inner
+                .get_type(schema)
+                .is_ok_and(|from| is_lossless_cast(&from, field.data_type())),
             Expr::BinaryExpr(BinaryExpr { op, .. }) => {
                 matches!(op, Operator::Plus | Operator::Minus | Operator::Multiply)
             }
@@ -149,9 +174,9 @@ fn try_push_through_join(proj: &Projection) -> Result<Option<LogicalPlan>> {
                     r_set.insert(i);
                 }
                 _ => {
-                    // Ambiguous or unresolved column; mark both sides so this expr won't be pushed.
-                    l_set.insert(usize::MAX);
-                    r_set.insert(usize::MAX);
+                    // Ambiguous or unresolved column: bail out of the whole projection so
+                    // child column pruning never drops a column referenced by another expr.
+                    return Ok(None);
                 }
             }
         }
@@ -181,7 +206,9 @@ fn try_push_through_join(proj: &Projection) -> Result<Option<LogicalPlan>> {
 
     for (idx, e) in proj.expr.iter().enumerate() {
         let raw = peel_alias(e);
-        if matches!(raw, Expr::Column(_) | Expr::Literal(_, _)) || !is_safe_pushdown_expr(raw) {
+        if matches!(raw, Expr::Column(_) | Expr::Literal(_, _))
+            || !is_safe_pushdown_expr(raw, &join.schema)
+        {
             continue;
         }
         let l_cols = &expr_left_cols[idx];
@@ -440,6 +467,27 @@ mod tests {
             .build()?;
         let opt_shared = apply_rule(plan_shared.clone())?;
         assert_eq!(opt_shared, plan_shared);
+
+        // Lossy `CAST(utf8 AS INT)` may throw on rows filtered out by the join -> must NOT push.
+        let left_str = scan(
+            "left_s",
+            &[
+                ("k", DataType::Int64),
+                ("s", DataType::Utf8),
+                ("x", DataType::Int64),
+            ],
+        )?;
+        let right_str = scan("right_s", &[("rk", DataType::Int64)])?;
+        let joined_str = LogicalPlanBuilder::from(left_str)
+            .join(right_str, JoinType::Inner, (vec!["k"], vec!["rk"]), None)?
+            .build()?;
+        let lossy_cast =
+            (Expr::Cast(Cast::new(Box::new(col("s")), DataType::Int64)) + col("x")).alias("v");
+        let plan_cast = LogicalPlanBuilder::from(joined_str)
+            .project(vec![lossy_cast])?
+            .build()?;
+        let opt_cast = apply_rule(plan_cast.clone())?;
+        assert_eq!(opt_cast, plan_cast);
         Ok(())
     }
 }

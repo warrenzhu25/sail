@@ -13,6 +13,7 @@ use datafusion::object_store::path::Path as ObjectPath;
 use datafusion::object_store::{ObjectMeta, ObjectStore, ObjectStoreExt};
 use datafusion::parquet::arrow::arrow_reader::ArrowReaderOptions;
 use datafusion::parquet::arrow::async_reader::AsyncFileReader;
+use datafusion::parquet::basic::{ConvertedType, LogicalType};
 use datafusion::parquet::errors::{ParquetError, Result as ParquetResult};
 use datafusion::parquet::file::metadata::{
     FileMetaData, PageIndexPolicy, ParquetMetaData, ParquetMetaDataReader,
@@ -117,9 +118,10 @@ pub struct ParquetRowGroup {
     pub offset: i64,
     pub compressed_size: u64,
     pub num_rows: u64,
-    /// Exact `(min, max)` bounds for non-null `Int32`/`Int64` columns (indexed by Parquet leaf
-    /// column index), populated at zero extra I/O from the row-group footer statistics.
-    pub col_int_bounds: Vec<Option<(i64, i64)>>,
+    /// Exact `(col_name, min, max)` bounds for non-null, top-level signed `Int32`/`Int64`
+    /// columns, keyed by physical Parquet column name to remain immune to nested-column leaf
+    /// offset shifts and schema evolution column reordering.
+    pub col_int_bounds: Vec<(String, i64, i64)>,
 }
 
 /// Marks a [`PartitionedFile`] as protocol-immutable (e.g. Delta Lake or Iceberg data files)
@@ -216,19 +218,40 @@ pub async fn load_parquet_scan_metadata_with_validation(
                     let col_int_bounds = group
                         .columns()
                         .iter()
-                        .map(|col| {
+                        .filter_map(|col| {
+                            // Only record top-level primitive columns (no nested struct/list leaves).
+                            let path_parts = col.column_path().parts();
+                            if path_parts.len() != 1 {
+                                return None;
+                            }
+                            let descr = col.column_descr();
+                            // Skip unsigned integer logical/converted types where signed stats
+                            // comparison can wrap across the sign boundary.
+                            if matches!(
+                                descr.logical_type_ref(),
+                                Some(LogicalType::Integer(t)) if !t.is_signed
+                            ) || matches!(
+                                descr.converted_type(),
+                                ConvertedType::UINT_8
+                                    | ConvertedType::UINT_16
+                                    | ConvertedType::UINT_32
+                                    | ConvertedType::UINT_64
+                            ) {
+                                return None;
+                            }
                             let stats = col.statistics()?;
                             if stats.null_count_opt() != Some(0) {
                                 return None;
                             }
-                            match stats {
-                                ParquetStatistics::Int32(s) => Some((
+                            let (lo, hi) = match stats {
+                                ParquetStatistics::Int32(s) => (
                                     i64::from(*s.min_opt()?),
                                     i64::from(*s.max_opt()?),
-                                )),
-                                ParquetStatistics::Int64(s) => Some((*s.min_opt()?, *s.max_opt()?)),
-                                _ => None,
-                            }
+                                ),
+                                ParquetStatistics::Int64(s) => (*s.min_opt()?, *s.max_opt()?),
+                                _ => return None,
+                            };
+                            Some((path_parts[0].clone(), lo, hi))
                         })
                         .collect();
                     Some(ParquetRowGroup {

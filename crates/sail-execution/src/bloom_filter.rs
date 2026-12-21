@@ -185,7 +185,7 @@ impl SplitBlockBloomFilter {
     }
 
     /// Folds an oversized power-of-two filter down to the smallest power-of-two block count
-    /// (in `[MIN_BLOOM_BLOCKS, self.num_blocks]`) that maintains ~16 bits/key (~0.05% FPR)
+    /// (in `[MIN_BLOOM_BLOCKS, self.num_blocks]`) that maintains ~48 bits/key (~0.00001% FPR)
     /// based on the observed bit fill ratio.
     ///
     /// Because `block_offset` uses `((hash >> 32) as usize) & (num_blocks - 1)`, OR-ing blocks
@@ -193,6 +193,9 @@ impl SplitBlockBloomFilter {
     /// shrinking oversized multi-MiB filters down to L2-resident sizes when actual build
     /// cardinality is much smaller than the planning estimate.
     pub fn shrink_to_fit(&mut self) {
+        if !self.num_blocks.is_power_of_two() || self.blocks.len() != self.num_blocks * 8 {
+            return;
+        }
         let ratio = self.fill_ratio();
         if ratio <= 0.0 || ratio >= 0.25 {
             return;

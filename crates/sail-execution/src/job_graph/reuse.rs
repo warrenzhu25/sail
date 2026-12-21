@@ -1374,6 +1374,21 @@ impl JobGraph {
                 continue;
             };
 
+            // Ensure `c_input_idx` is referenced by exactly one `StageInputExec` in `c_idx`
+            // (after `deduplicate_blocking_stages`, a stage may reference the same input twice).
+            let mut input_ref_count = 0usize;
+            let _ = self.stages[c_idx].plan.apply(|node| {
+                if let Some(si) = node.downcast_ref::<StageInputExec<usize>>()
+                    && *si.input() == c_input_idx
+                {
+                    input_ref_count += 1;
+                }
+                Ok(TreeNodeRecursion::Continue)
+            });
+            if input_ref_count != 1 {
+                continue;
+            }
+
             struct MatchedHaving {
                 predicate: Arc<dyn PhysicalExpr>,
                 projection: Option<Vec<usize>>,
@@ -1559,20 +1574,27 @@ impl JobGraph {
             }
         }
 
-        // Transitive ancestor sets (including `extra_stage_deps`) for acyclicity checks.
-        let mut ancestors: Vec<HashSet<usize>> = vec![HashSet::new(); num_stages];
-        for s in 0..num_stages {
-            for input in &self.stages[s].inputs {
-                ancestors[s].insert(input.stage);
-                let up: Vec<usize> = ancestors[input.stage].iter().copied().collect();
-                ancestors[s].extend(up);
+        // Compute exact transitive ancestor sets over all combined edges (`stage.inputs` +
+        // `extra_stage_deps`) via reverse-edge BFS so cycle checks remain exact even when stage
+        // indices are not strictly ordered after earlier merge/dedupe passes.
+        let mut parents: Vec<Vec<usize>> = vec![Vec::new(); num_stages];
+        for (s, stage) in self.stages.iter().enumerate() {
+            for input in &stage.inputs {
+                parents[s].push(input.stage);
             }
         }
         for &(b, p) in extra_stage_deps.iter() {
             if b < num_stages && p < num_stages {
-                ancestors[p].insert(b);
-                let up: Vec<usize> = ancestors[b].iter().copied().collect();
-                ancestors[p].extend(up);
+                parents[p].push(b);
+            }
+        }
+        let mut ancestors: Vec<HashSet<usize>> = vec![HashSet::new(); num_stages];
+        for s in 0..num_stages {
+            let mut stack = parents[s].clone();
+            while let Some(u) = stack.pop() {
+                if ancestors[s].insert(u) {
+                    stack.extend(parents[u].iter().copied());
+                }
             }
         }
 
@@ -2058,6 +2080,17 @@ fn parquet_scan_is_disjoint_on_col(file_scan: &FileScanConfig, table_col_idx: us
     if file_scan.file_groups.len() < 2 {
         return false;
     }
+    let Some(field) = file_scan.file_schema().fields().get(table_col_idx) else {
+        return false;
+    };
+    let col_name = field.name().as_str();
+    if file_scan
+        .table_partition_cols()
+        .iter()
+        .any(|p| p.name() == col_name)
+    {
+        return false;
+    }
     let mut intervals: Vec<(i64, i64, usize)> = Vec::new();
     for (part_idx, fg) in file_scan.file_groups.iter().enumerate() {
         for file in fg.files() {
@@ -2075,13 +2108,17 @@ fn parquet_scan_is_disjoint_on_col(file_scan: &FileScanConfig, table_col_idx: us
                 if !in_range {
                     continue;
                 }
-                let Some(Some((lo, hi))) = rg.col_int_bounds.get(table_col_idx) else {
+                let Some(&(_, lo, hi)) = rg
+                    .col_int_bounds
+                    .iter()
+                    .find(|(name, _, _)| name == col_name)
+                else {
                     return false;
                 };
                 if lo > hi {
                     return false;
                 }
-                intervals.push((*lo, *hi, part_idx));
+                intervals.push((lo, hi, part_idx));
             }
         }
     }
@@ -2597,7 +2634,10 @@ mod tests {
                     num_rows: 100,
                     offset: 0,
                     compressed_size: 512,
-                    col_int_bounds: vec![bounds_p0, None],
+                    col_int_bounds: bounds_p0
+                        .into_iter()
+                        .map(|(lo, hi)| ("l_orderkey".to_string(), lo, hi))
+                        .collect(),
                 }],
             });
             let mut f1 = PartitionedFile::new("part1.parquet".to_string(), 1024);
@@ -2606,7 +2646,10 @@ mod tests {
                     num_rows: 100,
                     offset: 0,
                     compressed_size: 512,
-                    col_int_bounds: vec![bounds_p1, None],
+                    col_int_bounds: bounds_p1
+                        .into_iter()
+                        .map(|(lo, hi)| ("l_orderkey".to_string(), lo, hi))
+                        .collect(),
                 }],
             });
             let cfg = FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), pq)

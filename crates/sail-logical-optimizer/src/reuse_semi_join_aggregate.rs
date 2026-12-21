@@ -4,13 +4,13 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use datafusion::optimizer::{ApplyOrder, OptimizerConfig, OptimizerRule};
-use datafusion_common::tree_node::{Transformed, TreeNode};
+use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion_common::{Column, DFSchemaRef, NullEquality, Result, TableReference};
 use datafusion_expr::expr::{AggregateFunction, Alias, Cast};
 use datafusion_expr::logical_plan::{
     Aggregate, Filter, Join, Projection, SubqueryAlias, TableScan, build_join_schema,
 };
-use datafusion_expr::{Expr, JoinType, LogicalPlan};
+use datafusion_expr::{Expr, JoinType, LogicalPlan, TableSource};
 
 /// Eliminates a redundant self-join scan when an outer `Aggregate` joins a relation `O` with a
 /// `TableScan(L)` on `outer_k = L.k`, where `O` is already `LeftSemi`-joined with an aggregate
@@ -37,9 +37,10 @@ use datafusion_expr::{Expr, JoinType, LogicalPlan};
 #[derive(Debug, Default)]
 pub struct ReuseSemiJoinAggregate;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct ScanInfo {
     table_name: TableReference,
+    source: Arc<dyn TableSource>,
     filters: Vec<Expr>,
     /// Maps output column of the peeled scan subtree -> underlying `TableScan` column name.
     col_map: HashMap<Column, String>,
@@ -52,6 +53,7 @@ fn extract_scan_info(plan: &LogicalPlan) -> Option<ScanInfo> {
     match plan {
         LogicalPlan::TableScan(TableScan {
             table_name,
+            source,
             filters,
             fetch: None,
             projected_schema,
@@ -64,6 +66,7 @@ fn extract_scan_info(plan: &LogicalPlan) -> Option<ScanInfo> {
             }
             Some(ScanInfo {
                 table_name: table_name.clone(),
+                source: Arc::clone(source),
                 filters: filters.clone(),
                 col_map,
             })
@@ -87,6 +90,7 @@ fn extract_scan_info(plan: &LogicalPlan) -> Option<ScanInfo> {
             }
             Some(ScanInfo {
                 table_name: inner.table_name,
+                source: inner.source,
                 filters: inner.filters,
                 col_map,
             })
@@ -112,12 +116,37 @@ fn extract_scan_info(plan: &LogicalPlan) -> Option<ScanInfo> {
             }
             Some(ScanInfo {
                 table_name: inner.table_name,
+                source: inner.source,
                 filters: inner.filters,
                 col_map,
             })
         }
         _ => None,
     }
+}
+
+/// Checks if two scans refer to the same underlying table snapshot and pushed filters.
+fn scans_match(a: &ScanInfo, b: &ScanInfo) -> bool {
+    a.table_name == b.table_name
+        && a.filters == b.filters
+        && (Arc::ptr_eq(&a.source, &b.source)
+            || (a.source.table_type() == b.source.table_type()
+                && a.source.schema() == b.source.schema()))
+}
+
+/// Returns `true` if `expr` is a duplicate-insensitive aggregate (`MIN`, `MAX`, or any `DISTINCT`
+/// aggregate without `FILTER`/`ORDER BY`), whose value is unaffected when eliminating a 1:N join.
+fn is_duplicate_insensitive_agg(expr: &Expr) -> bool {
+    let Expr::AggregateFunction(AggregateFunction { func, params }) = peel_alias(expr) else {
+        return false;
+    };
+    if params.filter.is_some()
+        || !params.order_by.is_empty()
+        || params.null_treatment.is_some()
+    {
+        return false;
+    }
+    params.distinct || matches!(func.name().to_ascii_lowercase().as_str(), "min" | "max")
 }
 
 fn peel_alias(mut expr: &Expr) -> &Expr {
@@ -249,8 +278,7 @@ fn try_rewrite_semi_right(
     let Some(inner_scan) = extract_scan_info(inner_agg.input.as_ref()) else {
         return Ok(None);
     };
-    if inner_scan.table_name != target_scan.table_name || inner_scan.filters != target_scan.filters
-    {
+    if !scans_match(&inner_scan, target_scan) {
         return Ok(None);
     }
     let Some(inner_key_base) = lookup_col(&inner_scan.col_map, inner_key_col) else {
@@ -297,11 +325,13 @@ fn try_rewrite_semi_right(
         let (a_qual, a_field) = cur_schema.qualified_field(out_idx);
         proj_exprs.push(Expr::Column(Column::new(a_qual.cloned(), a_field.name())).alias(alias));
     }
-    let proj = Projection::try_new(proj_exprs, Arc::new(cur.clone()))?;
+    let Ok(proj) = Projection::try_new(proj_exprs, Arc::new(cur.clone())) else {
+        return Ok(None);
+    };
     Ok(Some(LogicalPlan::Projection(proj)))
 }
 
-/// Recursively searches `plan` (traversing only `Inner` joins, `Projection`, `SubqueryAlias`, and
+/// Recursively searches `plan` (traversing only `Inner`/`LeftSemi` joins, `Projection`, and
 /// `Filter` so every surviving row is strictly filtered by the `LeftSemi` join) for a matching
 /// `LeftSemi` join on `target_outer_key`, converts it to an `Inner` join carrying `agg_aliases`,
 /// and propagates `agg_aliases` back up to `plan`'s root.
@@ -470,8 +500,14 @@ fn columns_match(schema: &DFSchemaRef, a: &Column, b: &Column) -> bool {
     }
 }
 
-fn fresh_prefix(schema: &DFSchemaRef) -> String {
-    let existing: HashSet<&str> = schema.fields().iter().map(|f| f.name().as_str()).collect();
+fn fresh_prefix(plan: &LogicalPlan) -> String {
+    let mut existing: HashSet<String> = HashSet::new();
+    let _ = plan.apply(|node| {
+        for f in node.schema().fields() {
+            existing.insert(f.name().clone());
+        }
+        Ok(TreeNodeRecursion::Continue)
+    });
     let mut n = 0usize;
     loop {
         let prefix = format!("__semi_agg_{n}");
@@ -595,6 +631,13 @@ fn try_rewrite_aggregate(agg: &Aggregate) -> Result<Option<LogicalPlan>> {
                 break;
             }
             if !refs_scan {
+                // Eliminating the 1:N join with `L` changes row multiplicity of `other_plan`,
+                // so any aggregate not referencing `L` (e.g. `COUNT(*)`, `SUM(o_totalprice)`)
+                // is only safe if it is duplicate-insensitive (`MIN`, `MAX`, or `DISTINCT`).
+                if !is_duplicate_insensitive_agg(a) {
+                    aggr_ok = false;
+                    break;
+                }
                 aggr_rewrites.push(None);
                 continue;
             }
@@ -625,7 +668,7 @@ fn try_rewrite_aggregate(agg: &Aggregate) -> Result<Option<LogicalPlan>> {
             continue;
         }
 
-        let prefix = fresh_prefix(&outer_join.schema);
+        let prefix = fresh_prefix(join_plan);
         let key_alias = format!("{prefix}_k");
         let agg_aliases: Vec<String> = (0..needed.len()).map(|i| format!("{prefix}_{i}")).collect();
 
@@ -720,11 +763,19 @@ fn try_rewrite_aggregate(agg: &Aggregate) -> Result<Option<LogicalPlan>> {
             continue;
         };
 
-        // Ensure 100% schema invariance (e.g. `SUM(Decimal128(p+10, s))` widens precision by +10,
-        // so cast back to the original `Aggregate` field type when needed).
+        // Ensure 100% schema invariance (including nullability, metadata, and Decimal precision).
         let orig_schema = &agg.schema;
         let new_schema = &new_agg.schema;
         if orig_schema.fields().len() != new_schema.fields().len() {
+            continue;
+        }
+        let compat_nullability_and_meta = orig_schema
+            .iter()
+            .zip(new_schema.iter())
+            .all(|((_, of), (_, nf))| {
+                of.is_nullable() == nf.is_nullable() && of.metadata() == nf.metadata()
+            });
+        if !compat_nullability_and_meta {
             continue;
         }
         let needs_cast_or_rename = orig_schema
@@ -749,7 +800,10 @@ fn try_rewrite_aggregate(agg: &Aggregate) -> Result<Option<LogicalPlan>> {
                 typed.alias_qualified(oq.cloned(), of.name())
             })
             .collect();
-        let wrapped = Projection::try_new(proj_exprs, Arc::new(LogicalPlan::Aggregate(new_agg)))?;
+        let Ok(wrapped) = Projection::try_new(proj_exprs, Arc::new(LogicalPlan::Aggregate(new_agg)))
+        else {
+            continue;
+        };
         return Ok(Some(LogicalPlan::Projection(wrapped)));
     }
 
@@ -1024,6 +1078,77 @@ mod tests {
             )?
             .build()?;
         assert_eq!(count_table_scans(&apply_rule(plan2)?, "lineitem"), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn skips_when_outer_has_multiplicity_sensitive_non_scan_aggregate() -> Result<()> {
+        use datafusion::functions_aggregate::expr_fn::count;
+
+        let orders = scan(
+            "orders",
+            &[
+                ("o_orderkey", DataType::Int64),
+                ("o_totalprice", DataType::Int64),
+            ],
+        )?;
+        let lineitem1 = scan(
+            "lineitem",
+            &[
+                ("l_orderkey", DataType::Int64),
+                ("l_quantity", DataType::Int64),
+            ],
+        )?;
+        let lineitem2 = scan(
+            "lineitem",
+            &[
+                ("l_orderkey", DataType::Int64),
+                ("l_quantity", DataType::Int64),
+            ],
+        )?;
+        let sub = LogicalPlanBuilder::from(lineitem1)
+            .aggregate(vec![col("l_orderkey")], vec![sum(col("l_quantity"))])?
+            .filter(col("sum(lineitem.l_quantity)").gt(lit(313i64)))?
+            .project(vec![col("l_orderkey")])?
+            .alias("sub")?
+            .build()?;
+        let o_semi = LogicalPlanBuilder::from(orders)
+            .join_with_expr_keys(
+                sub,
+                JoinType::LeftSemi,
+                (vec![col("orders.o_orderkey")], vec![col("sub.l_orderkey")]),
+                None,
+            )?
+            .build()?;
+        let o_l = LogicalPlanBuilder::from(o_semi)
+            .join(
+                lineitem2,
+                JoinType::Inner,
+                (vec!["o_orderkey"], vec!["l_orderkey"]),
+                None,
+            )?
+            .build()?;
+
+        // Case 1: `COUNT(o_orderkey)` changes under 1:N join elimination -> must NOT rewrite.
+        let plan_count = LogicalPlanBuilder::from(o_l.clone())
+            .aggregate(
+                vec![col("o_orderkey")],
+                vec![count(col("o_orderkey")), sum(col("l_quantity"))],
+            )?
+            .build()?;
+        assert_eq!(count_table_scans(&apply_rule(plan_count)?, "lineitem"), 2);
+
+        // Case 2: `SUM(o_totalprice)` changes under 1:N join elimination -> must NOT rewrite.
+        let plan_sum_outer = LogicalPlanBuilder::from(o_l)
+            .aggregate(
+                vec![col("o_orderkey")],
+                vec![sum(col("o_totalprice")), sum(col("l_quantity"))],
+            )?
+            .build()?;
+        assert_eq!(
+            count_table_scans(&apply_rule(plan_sum_outer)?, "lineitem"),
+            2
+        );
         Ok(())
     }
 }
