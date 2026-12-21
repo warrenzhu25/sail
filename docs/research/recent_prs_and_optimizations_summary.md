@@ -1548,77 +1548,95 @@ AppConfig::effective_cluster_memory_bytes()
 - **PR Title**：`perf: add worker-level broadcast cache for replicated storage shuffle streams`
 - **PR Description**：在 Worker 内为 replicated（广播）Storage Shuffle 流新增基于单调 `u64` generation ID 的并发单飞缓存（消除 `Arc` 循环引用及陈旧失败误删问题），避免同 Worker 上 64 个并发 Task 对同一广播流重复发起 `LIST/GET` 和重复解码。
 
-#### A4. PR #3376 — `PushLeftSemiLeftAntiThroughJoin`（含本地最新 `PushDownFilter` 顺序修复）
-- **PR 链接**：`https://github.com/lakehq/sail/pull/3376` | **本地最新 Commit**：`git show ee521b93`（待 push 更新到 #3376） | **依赖**：独立
+#### A4. PR #3376 — `PushLeftSemiLeftAntiThroughJoin`（已推 `PushDownFilter` 顺序修复 + 全量 snapshot 刷新）
+- **PR 链接**：`https://github.com/lakehq/sail/pull/3376` | **最新 Commit**：`git show e75ef02e`（含 `ee521b93` 顺序修复 + `20f77ad8` + `e75ef02e` `_dev/spark` snapshot 刷新，已 push） | **依赖**：独立
 - **PR Title**：`perf: add PushLeftSemiLeftAntiThroughJoin logical optimizer rule`
-- **PR Description**：对标 Spark Catalyst 经典规则，将只引用 Join 单侧列的 `LeftSemi`/`LeftAnti` 下推到目标子表，把 1 TB TPC-H Q18 从 600s 超时拉进 281s。最新增量 commit `ee521b93` 将规则调整到 `PushDownFilter` 之后执行，确保选择性维度过滤先下推到扫描节点，避免未聚合的 Semi-Join 被误下推到已过滤兄弟分支下方（121/121 单测 + 0 clippy 警告）。
+- **PR Description**：对标 Spark Catalyst 经典规则，将只引用 Join 单侧列的 `LeftSemi`/`LeftAnti` 下推到目标子表，把 1 TB TPC-H Q18 从 600s 超时拉进 281s。增量更新将规则调整到 `PushDownFilter` 之后执行，确保选择性维度过滤先下推到扫描节点，并同步刷新了 `spark/` 与 `_dev/spark/` 全部 plan snapshot。
 
 #### A5. PR #3381 — 超大 Partitioned Join 自动切 `SortMergeJoinExec`
-- **PR 链接**：`https://github.com/lakehq/sail/pull/3381` | **Commit**：`git show 03231f0c` | **依赖**：独立
-- **PR Title**：`feat(sail-physical-optimizer): add SelectLargeSortMergeJoin rule for large partitioned joins`
+- **PR 链接**：`https://github.com/lakehq/sail/pull/3381` | **Commit**：`git show 03231f0c`（CI ALL GREEN） | **依赖**：独立
+- **PR Title**：`feat: add SelectLargeSortMergeJoin rule for large partitioned joins`
 - **PR Description**：新增 `SelectLargeSortMergeJoin` 物理优化规则与实验性配置 `optimizer.sort_merge_join_threshold_bytes`（默认 `0` 关闭）。当 Partitioned `HashJoinExec` 估算 build 侧总字节数达到阈值且键类型受 `SortMergeJoinExec` 支持时，自动转为可落盘的 `SortMergeJoinExec`（保留 projection、filter、null_equality，并由下游自动补齐排序与重分区）。
 
 #### A6. PR #3382 — `SpillableHashJoinExec`（Grace Hash Join 落盘 + SMJ 倾斜兜底）
-- **PR 链接**：`https://github.com/lakehq/sail/pull/3382` | **Commit**：`git show e8e6f108` | **依赖**：独立
-- **PR Title**：`feat(physical-plan,optimizer,execution): add SpillableHashJoinExec with Grace Hash Join spill and SMJ skew fallback`
+- **PR 链接**：`https://github.com/lakehq/sail/pull/3382` | **Commit**：`git show a7d2301d`（已 rebase 最新 `upstream/main` + 修复 `nightly fmt`，CI ALL GREEN） | **依赖**：独立
+- **PR Title**：`feat: add SpillableHashJoinExec with Grace Hash Join spill and SMJ skew fallback`
 - **PR Description**：新增 `SpillableHashJoinExec` 与默认关闭开关 `optimizer.enable_spillable_hash_join`。三段式自适应执行：内存充足走原生 `HashJoinExec` 快路径；build 侧 OOM 自动切 Grace Hash Join 分桶落盘（对标 DuckDB / Velox / Trino）；极端单 key 倾斜递归分桶仍放不下时自动回退外部 `SortMergeJoinExec`（对标 Spark / Velox）。实测 1 TB TPC-H Q9 峰值内存从 **80 GiB OOM 降至 7.34 GiB 通过（>10× 下降）**。
 
 #### A7. PR #3383 — Worker 级共享 `PreparedHashJoinBuild`
-- **PR 链接**：`https://github.com/lakehq/sail/pull/3383` | **Commit**：`git show 6a9b3591` | **依赖**：独立
-- **PR Title**：`perf(sail-execution): share PreparedHashJoinBuild across tasks on the same worker`
+- **PR 链接**：`https://github.com/lakehq/sail/pull/3383` | **Commit**：`git show 6a9b3591`（CI ALL GREEN） | **依赖**：独立
+- **PR Title**：`perf: share PreparedHashJoinBuild across tasks on the same worker`
 - **PR Description**：对标 Spark `BroadcastExchangeExec` 和 Trino `LookupSourceFactory`，在同 Worker 并发 sibling task 之间通过 `OnceCell` 共享同一份 `JoinLeftData`（复用 DataFusion `HashJoinExec::with_prepared_build`），按 `JobId` 回收并受单条/总字节 FIFO 预算保护（`cluster.prepared_hash_build_cache_max_entry_bytes` / `max_total_bytes`），仅对 replicated `StageInputExec` 白名单生效。TPC-DS SF100 实测触发共享复用 **83 次**。
 
 #### A8. PR #3384 — `join_reorder` 支持 `SortMergeJoinExec`
-- **PR 链接**：`https://github.com/lakehq/sail/pull/3384` | **Commit**：`git show d40e29b7` | **依赖**：独立
-- **PR Title**：`feat(sail-physical-optimizer): support SortMergeJoinExec in join_reorder`
+- **PR 链接**：`https://github.com/lakehq/sail/pull/3384` | **Commit**：`git show d40e29b7`（CI ALL GREEN） | **依赖**：独立
+- **PR Title**：`feat: support SortMergeJoinExec in join_reorder`
 - **PR Description**：扩展 `JoinReorder` 复用原有 `HashJoinExec` 构图与 DP 重排逻辑以同时支持 `SortMergeJoinExec`，修补 `prefer_hash_join = false` 时多表 Join 重排失效的缺口，并严格保留 `projection`、`filter` 和 `null_equality`（117/117 单测 + 0 clippy 警告）。
 
 ---
 
-### B. 新增已复核瘦身、待确认发 PR（2 个新 PR + 1 个 #3376 更新）
+### B. 新增已复核瘦身、待确认发 PR（4 个本地独立/堆叠分支，均未 push）
 
-#### B1. `pr/reuse-blocking-shuffle-stage` — 分布式 CTE / 子查询相同 Blocking Stage 复用
-- **分支 / Commit**：`pr/reuse-blocking-shuffle-stage` (`git show 1b7aaad2`) | **依赖**：完全独立（基于 `upstream/main`）
-- **PR Title（英文）**：`perf(sail-execution): deduplicate identical blocking storage shuffle stages in JobGraph`
+#### B1. `pr/reuse-blocking-shuffle-stage` — 分布式 CTE / 子查询相同 Blocking Stage 复用（含 Q15 `DataSourceExec` 别名修复）
+- **分支 / Commit**：`pr/reuse-blocking-shuffle-stage` (`git show 0824d8ef` + `git show 948ba9e4`) | **依赖**：完全独立（基于 `upstream/main`）
+- **PR Title（英文）**：`perf: deduplicate identical blocking storage shuffle stages in JobGraph`
 - **PR Description（中文，英文版对应提交）**：
-  - **做什么**：在 Storage Shuffle 模式下，于 `JobGraph` 层自动识别并合并结构完全相同的 `Blocking` Stage（例如 SQL 中的重复 CTE 或相同子查询扫描/聚合，如 TPC-H Q15、TPC-DS Q4/Q11/Q31/Q74），让多个下游消费者直接共享同一份已落盘的 Shuffle 输出，避免重复扫表和重复 Shuffle。
+  - **做什么**：在 Storage Shuffle 模式下，于 `JobGraph` 层自动识别并合并结构完全相同的 `Blocking` Stage（例如 SQL 中的重复 CTE 或相同子查询扫描/聚合，如 TPC-H Q15、TPC-DS Q4/Q11/Q31/Q74），让多个下游消费者直接共享同一份已落盘的 Shuffle 输出，避免重复扫表和重复 Shuffle。`948ba9e4` 补上了 `collect_stage_defined_aliases` 对 `DataSourceExec` 投影出的 `#<digits>` 匿名别名的收集，实测 **1 TB TPC-H Q15 直接从 `196.8s` 降至 `99.9s`（-96.9s / -49.2% / 1.97×）**。
   - **为什么需要**：Storage Shuffle 产出的中间文件会持久化到整个 Job 结束，天然支持多消费者复用；但此前 `JobGraph` 对每处 CTE 引用都会重复生成并执行整条上游扫描/聚合 Stage 链。
-  - **核心设计与业界参照**：对标 Spark 的 `ReuseExchange`，采用严格白名单（仅允许确定性、无副作用、无动态过滤器、无 volatile UDAF、无不透明 `extensions` 的 `ParquetSource` 与核心算子）+ 结构化签名（涵盖 Parquet 路径/范围/e-tag/`partition_values`/选项、Aggregate `GROUPING SETS` 与 UDAF 签名、带类型的 `ScalarValue` 字面量签名以及 Arrow Schema/Field metadata），自动忽略 Sail 匿名列别名 `#<digits>` 并在消费者侧插入轻量重命名 `ProjectionExec` 同时保留排序与哈希分区属性；全量 staged 校验后原子提交，遇到 `range_shuffles` 或 `barriers` 自动跳过。
-  - **验证**：4 组单测全绿（含 7 种负面防误合并表格测试：内存源、文件 `extensions`、`sum` vs `max`、路径含 `#N`、不同过滤条件、字符串字面量撞 `#N` 别名、不同 `partition_values`，以及保序 `output_ordering` 回归测试），`clippy --no-deps --tests -- -D warnings` 0 警告。
+  - **核心设计与业界参照**：对标 Spark 的 `ReuseExchange`，采用严格白名单（仅允许确定性、无副作用、无动态过滤器、无 volatile UDAF、仅含安全 `ParquetScanMetadata` 的 `ParquetSource` 与核心算子）+ 结构化签名，自动忽略 Sail 匿名列别名 `#<digits>` 并在消费者侧插入轻量重命名 `ProjectionExec` 同时保留排序与哈希分区属性。
 
 #### B2. `pr/auto-smj-threshold` — 单 Worker 内存自动推导 SMJ 阈值（Hybrid Option C）
 - **分支 / Commit**：`pr/auto-smj-threshold` (`git show d0579e28`) | **依赖**：**基于 PR #3381（`pr/select-large-sort-merge-join`）**，等 #3381 合入后提交
-- **PR Title（英文）**：`perf(sail-physical-optimizer): derive auto SMJ threshold from per-worker memory and target_partitions`
+- **PR Title（英文）**：`perf: derive auto SMJ threshold from per-worker memory and target_partitions`
 - **PR Description（中文，英文版对应提交）**：
-  - **做什么**：将 `SelectLargeSortMergeJoin` 的固定字节阈值升级为 `SortMergeJoinThreshold::{Disabled, Fixed(u64), Auto { executor_memory_bytes, worker_task_slots }}`。当 `optimizer.sort_merge_join_threshold_bytes = 0`（默认）时，基于**单 Worker 内存 `M`、单 Worker 并发槽位 `S` 与查询分区数 `P`** 自动推导阈值，完全不依赖集群总节点数 `worker_max_count`。
-  - **为什么需要**：多租户集群上不同 Job 并发共享集群，按集群总内存估算阈值会在并发负载下 OOM；单条 Join 能否放进内存取决于单个 Worker 的内存容量与并发度。
-  - **核心公式（Hybrid Option C）**：取两道安全上界的较小值——① 均匀分槽上界 `M * P / (5 * S)`（保证 `S` 个并发分区在 2.5× 哈希开销下不超过单 Worker 50% 内存）；② 10% 热点 key 倾斜 + 并发均匀负载联合上界 `3 * M * P / (P + 9 * S)`（保证热点 Worker 在 2.5× 哈希开销下不超过 75% 内存，且随 `P/S → ∞` 平滑趋近 `3 * M`）；下限保护 `min(256 MiB, M/4).max(1)`；`worker_task_slots = None / Some(0)` 保守按 `S = P` 处理。
-  - **验证**：`sail-common` 13 组公式矩阵 + worker-scoped 配置单测全绿，`sail-physical-optimizer` `sort_merge_join` 全绿，`sail-common / sail-physical-optimizer / sail-session` `clippy --no-deps --tests -- -D warnings` 0 警告。
+  - **做什么**：将 `SelectLargeSortMergeJoin` 的固定字节阈值升级为 `SortMergeJoinThreshold::{Disabled, Fixed(u64), Auto { executor_memory_bytes, worker_task_slots }}`。基于单 Worker 内存 `M`、并发槽位 `S` 与查询分区数 `P` 自动推导阈值，不依赖集群总节点数。
+  - **核心公式（Hybrid Option C）**：取 `min(M * P / (5 * S), 3 * M * P / (P + 9 * S))` 并带下限保护 `min(256 MiB, M/4).max(1)`。
+
+#### B3. `pr/reuse-semi-join-aggregate` — `ReuseSemiJoinAggregate` 逻辑优化规则（攻克 Q18 二次扫表）
+- **分支 / Commit**：`pr/reuse-semi-join-aggregate` (`git show c16b8ec0`) | **依赖**：完全独立（基于 `upstream/main`）
+- **PR Title（英文）**：`perf: add ReuseSemiJoinAggregate logical optimizer rule to eliminate redundant self-join scans`
+- **PR Description（中文，英文版对应提交）**：
+  - **做什么**：当外层 `Aggregate` 对 `TableScan(L)` 做内连接、另一侧已与同表同过滤的 `LeftSemi` 单键聚合子查询相连且外层仅消费匹配的 `SUM/MIN/MAX` 时，将 `LeftSemi` 转为 `Inner` 透传预聚合列并直接消除冗余的外层 `TableScan(L)`。
+  - **严谨性保护（经 Claude Opus 5.5 交叉 review 加固）**：拦截外层非 `L` 的重数敏感聚合（如 `COUNT(*)`、`SUM(o_totalprice)`），仅允许 `MIN`/`MAX`/`DISTINCT`；校验 `TableSource` 身份与 schema、输出 schema 含 `is_nullable`/`metadata` 与 `Decimal128` 精度不变性；所有 builder 错误优雅降级为 `Ok(None)`。
+  - **验证**：1 TB TPC-H SF1000 **`q18` 从 `179.2s` 降至 `117.1s`（-62.1s）**；`sail-logical-optimizer` 126/126 全绿 + `clippy` 0 警告。
+
+#### B4. `pr/push-down-projection-expr` — `PushDownProjectionExpressionsThroughJoin` 逻辑优化规则（攻克 Q9 宽表 Shuffle）
+- **分支 / Commit**：`pr/push-down-projection-expr` (`git show 83445cd1`) | **依赖**：完全独立（基于 `upstream/main`）
+- **PR Title（英文）**：`perf: add PushDownProjectionExpressionsThroughJoin logical optimizer rule`
+- **PR Description（中文，英文版对应提交）**：
+  - **做什么**：将 `Inner Join` 上方安全、确定性、非抛错的标量表达式（`+`/`-`/`*`、无损数值拓宽 `Cast`、以及 `date_part`/`year`/`month`/`day`/`quarter`）自顶向下下推到覆盖其全部引用列的单个 Join 子节点，前提是能严格缩减列数（丢弃 ≥2 列换 1 列，如 Q9 将 4 个 `Decimal128` 压成 1 个 `amount`）或将日期压为极低基数年份整数便于 Zstd 压缩。
+  - **严谨性保护（经 Claude Opus 5.5 交叉 review 加固）**：拦截可能抛错的窄化/字符串 `Cast`（如 `CAST(utf8 AS INT)`）、除法/取模、共享列及歧义/未解析列。
+  - **验证**：1 TB TPC-H SF1000 **`q9` 从 `277.9s` 降至 `253.7s`（-24.2s）**；`sail-logical-optimizer` 126/126 全绿 + `clippy` 0 警告。
 
 ---
 
 ## 第五部分：终端审阅 Diff 命令速查
 
 ```bash
-# 已发 PR（均已瘦身并验证）
+# 已发 PR（#3323/#3360/#3375/#3381/#3382/#3383/#3384 均已全绿，#3376 最新 snapshot CI 运行中）
 git show 10fbc61   # PR #3323: Storage Shuffle 写缓冲纳入 MemoryPool
 git show f7218211  # PR #3360: Storage Shuffle 流式读写 (Multipart + StreamDecoder)
 git show 0ab6e00f  # PR #3375: Worker 级 Storage Broadcast Cache
-git show ee521b93  # PR #3376 增量更新: PushLeftSemiLeftAntiThroughJoin 调至 PushDownFilter 之后
+git show e75ef02e  # PR #3376: PushLeftSemiLeftAntiThroughJoin（含 PushDownFilter 顺序修复 + _dev/spark snapshot）
 git show 03231f0c  # PR #3381: SelectLargeSortMergeJoin
-git show e8e6f108  # PR #3382: SpillableHashJoinExec (Grace Hash Join + SMJ 倾斜兜底)
+git show a7d2301d  # PR #3382: SpillableHashJoinExec (Grace Hash Join + SMJ 倾斜兜底)
 git show 6a9b3591  # PR #3383: Worker 级共享 PreparedHashJoinBuild
 git show d40e29b7  # PR #3384: join_reorder 支持 SortMergeJoinExec
 
-# 新增已三模型复核就绪、待确认发 PR
-git show 1b7aaad2  # pr/reuse-blocking-shuffle-stage: 分布式 CTE/子查询 Blocking Stage 复用（独立）
+# 本地已交叉复核就绪、待确认发 PR（均未 push）
+git show 948ba9e4  # pr/reuse-blocking-shuffle-stage: 分布式 CTE/子查询 Blocking Stage 复用 + Q15 别名修复（独立）
 git show d0579e28  # pr/auto-smj-threshold: 单 Worker 内存自动推导 SMJ 阈值（依赖 #3381）
+git show c16b8ec0  # pr/reuse-semi-join-aggregate: 复用 LeftSemi 聚合消除自连接重扫（独立，Q18 -62s）
+git show 83445cd1  # pr/push-down-projection-expr: 减宽/降基数投影表达式下推 Join 下方（独立，Q9 -24s）
 
-# dev 上最新优化 commit（AQE / 分布式 Bloom Filter 底座线）
-git show ca34e670  # 跨 Blocking Shuffle 分布式 Semi-Join Bloom Filter 剪枝
-git show a05ec43c  # ParquetSource Bloom Filter 下推 + Late Materialization
-git show 8624c127  # LeftAnti Bloom Filter + 跨 Stage Min/Max RowGroup 剪枝
-git show 4ade70ac  # AQE 运行时 SMJ <-> Partitioned HashJoin 双向切换
-git show 5741cb3d  # Q21 链式 LeftAnti Bloom 下推 + Spillable AQE 槽位封顶 + TopK/Agg 下 SMJ->HJ
-git show 6932928e  # AQE 运行时 HashJoin Build/Probe 翻转 + Forward/Merge 保序就地 SMJ->HJ
+# dev 上最新优化 commit（含 1 TB TPC-H 22/22 全量通关 2879.6s LTO=off）
+git show 5c1d9415  # 合并包含关系 Parquet Blocking Stage（Q21 307.4s -> 242.6s）+ 小表等值选择性
+git show 08c18119  # 延迟 EnsureCooperative 到物理优化末尾 / Worker 任务执行前
+git show 03ed6177  # 不重叠 RowGroup 折叠 HAVING 聚合 + 稀疏 Bloom Filter 无损对折（Q18 257.5s -> 179.2s）
+git show 41282623  # ReuseSemiJoinAggregate 逻辑优化（Q18 179.2s -> 117.1s）
+git show 06bceecd  # 跳过大型未过滤 build 侧的无用跨 stage Bloom filter（Q18 -> 108.8s, Q9 -> 277.9s）
+git show bf547b5a  # PushDownProjectionExpressionsThroughJoin（Q9 277.9s -> 253.7s）
+git show d46236b4  # 复用匹配 Parquet Blocking Shuffle 消除 Partial+FinalPartitioned 重扫（Q17 175.0s -> 109.4s）
+git show 5c9a9a0f  # 修复 DataSourceExec 匿名别名收集（Q15 196.8s -> 99.9s）
+git show 616ee442  # Claude Opus 5.5 交叉 review 边界 bug 加固（全量单测 + clippy 0 警告）
 ```
