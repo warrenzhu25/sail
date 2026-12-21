@@ -68,6 +68,11 @@ pub struct PhysicalOptimizerOptions {
     pub join_reorder: JoinReorderOptions,
     pub enable_spillable_hash_join: bool,
     pub sort_merge_join_threshold: SortMergeJoinThreshold,
+    /// When `true` (used in distributed cluster mode), omit `EnsureCooperative` from the
+    /// physical optimizer pipeline so downstream `JobGraph` planning, stage reuse, runtime
+    /// filter pushdown, AQE, and protobuf serialization operate on clean plans without
+    /// `CooperativeExec` wrappers. Workers inject `EnsureCooperative` right before task execution.
+    pub defer_cooperative: bool,
 }
 
 pub fn get_physical_optimizers(
@@ -112,7 +117,6 @@ pub fn get_physical_optimizers(
     rules.push(Arc::new(TopKRepartition::new()));
     rules.push(Arc::new(ContextSafeProjectionPushdown::new()));
     rules.push(Arc::new(PushdownSort::new()));
-    rules.push(Arc::new(EnsureCooperative::new()));
     rules.push(Arc::new(PostFilterPushdown));
     rules.push(Arc::new(PushDownStreamedJoinInputFileMetadata));
     rules.push(Arc::new(RewriteInputFileMetadataFallback::new()));
@@ -127,6 +131,12 @@ pub fn get_physical_optimizers(
         rules.push(Arc::new(RewriteSpillableHashJoin::new()));
     }
     rules.push(Arc::new(EnforceBarrierPartitioning::new()));
+    // Keep `EnsureCooperative` last so Sail's physical rules see unwrapped operators; in
+    // distributed cluster mode (`defer_cooperative = true`), workers apply it right before
+    // execution after `JobGraph`, stage reuse, dynamic filters, and AQE have finished.
+    if !options.defer_cooperative {
+        rules.push(Arc::new(EnsureCooperative::new()));
+    }
 
     rules
 }
@@ -141,8 +151,14 @@ mod tests {
     fn test_optimizer_rules() -> datafusion::common::Result<()> {
         let datafusion_optimizers = PhysicalOptimizer::default().rules;
 
-        let datafusion_optimizer_names: Vec<&str> =
+        let mut datafusion_optimizer_names: Vec<&str> =
             datafusion_optimizers.iter().map(|opt| opt.name()).collect();
+        // `EnsureCooperative` is intentionally deferred to the very end of the pipeline so
+        // Sail's post-pushdown physical rules see unwrapped operators.
+        let coop = EnsureCooperative::new();
+        let coop_name = coop.name();
+        datafusion_optimizer_names.retain(|&name| name != coop_name);
+        datafusion_optimizer_names.push(coop_name);
         // `JoinReorder` and `JoinSelection` estimate cardinality from the `FilterExec` above
         // a scan, which `FilterPushdown` removes when the source applies the predicate exactly
         // (e.g. Parquet with `pushdown_filters`). Enabling join reorder must not move it earlier.
@@ -152,6 +168,7 @@ mod tests {
                 ..Default::default()
             });
             let names: Vec<_> = optimizers.iter().map(|rule| rule.name()).collect();
+            assert_eq!(names.last(), Some(&EnsureCooperative::new().name()));
             assert!(names.windows(3).any(|rules| rules
                 == [
                     PostFilterPushdown.name(),
@@ -168,6 +185,17 @@ mod tests {
                 "the custom physical optimizer rules should include all the default DataFusion optimizer rules in the same order (enable_join_reorder = {enable_join_reorder})"
             );
         }
+
+        let deferred = get_physical_optimizers(PhysicalOptimizerOptions {
+            defer_cooperative: true,
+            ..Default::default()
+        });
+        assert!(
+            !deferred
+                .iter()
+                .any(|rule| rule.name() == EnsureCooperative::new().name()),
+            "defer_cooperative=true must omit EnsureCooperative from physical optimizer rules"
+        );
 
         Ok(())
     }

@@ -12,6 +12,8 @@ use datafusion::datasource::physical_plan::{FileScanConfig, FileScanConfigBuilde
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_expr::{Partitioning, PhysicalExpr};
 use datafusion::physical_expr_adapter::PhysicalExprAdapterFactory;
+use datafusion::physical_optimizer::PhysicalOptimizerRule;
+use datafusion::physical_optimizer::ensure_coop::EnsureCooperative;
 use datafusion::physical_plan::display::DisplayableExecutionPlan;
 use datafusion::physical_plan::joins::{
     CrossJoinExec, HashJoinExec, NestedLoopJoinExec, PartitionMode,
@@ -107,6 +109,12 @@ impl TaskPreparation {
                         "task canceled during preparation".into(),
                     ));
                 }
+                // Inject `CooperativeExec` right before execution (deferred from physical
+                // optimization in cluster mode so `JobGraph`, stage reuse, dynamic filters, AQE,
+                // and protobuf serialization operate on unwrapped plans). Idempotent if already
+                // wrapped.
+                let plan = EnsureCooperative::new()
+                    .optimize(plan, prepared.context.session_config().options())?;
                 let stream = plan.execute(partition, prepared.context)?;
                 Ok(release_unexecuted_on_drop(
                     stream,

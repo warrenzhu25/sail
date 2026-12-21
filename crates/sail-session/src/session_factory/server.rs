@@ -228,6 +228,7 @@ impl ServerSessionFactory {
                 enable_join_reorder: self.config.optimizer.enable_join_reorder,
                 enable_spillable_hash_join: self.config.optimizer.enable_spillable_hash_join,
                 sort_merge_join_threshold: self.config.sort_merge_join_threshold(),
+                defer_cooperative: !matches!(self.config.mode, ExecutionMode::Local),
                 ..Default::default()
             }))
             .with_statistics_registry(sail_statistics_registry())
