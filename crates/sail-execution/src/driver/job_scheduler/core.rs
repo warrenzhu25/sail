@@ -100,6 +100,9 @@ impl JobScheduler {
         if let Err(err) = graph.deduplicate_blocking_stages() {
             warn!("skipping blocking stage deduplication for job {job_id}: {err}");
         }
+        if let Err(err) = graph.collapse_disjoint_key_having_aggregates() {
+            warn!("skipping disjoint-key HAVING aggregate collapse for job {job_id}: {err}");
+        }
         let mut extra_stage_deps = if self.options.enable_distributed_dynamic_filter_pushdown {
             crate::dynamic_filter::plan_blocking_semi_join_filters(
                 &mut graph,

@@ -1376,11 +1376,20 @@ pub fn plan_blocking_semi_join_filters(
                         None,
                     )
                     .unwrap_or((build_stage, build_col_idx));
-                    let build_scan_bytes =
-                        stage_file_scan_bytes(&graph.stages()[build_origin_stage].plan);
+                    let has_selective_having =
+                        stage_has_selective_having(&graph.stages()[build_origin_stage].plan);
+                    let build_scan_bytes = if has_selective_having {
+                        // A `HAVING` (`FilterExec` above `AggregateExec`) dramatically reduces
+                        // output cardinality; using the raw pre-aggregation scan bytes (e.g. a
+                        // collapsed single-stage `DataSourceExec -> SinglePartitioned -> HAVING`)
+                        // would falsely reject Bloom pushdown and oversize `num_blocks`.
+                        None
+                    } else {
+                        stage_file_scan_bytes(&graph.stages()[build_origin_stage].plan)
+                    };
                     if is_transitive_or_swapped
                         && build_scan_bytes.is_none()
-                        && !stage_has_selective_having(&graph.stages()[build_origin_stage].plan)
+                        && !has_selective_having
                     {
                         continue;
                     }
@@ -1878,10 +1887,19 @@ impl DynamicFilterCoordinator {
                     .as_ref()
                     .is_some_and(|f| f.fill_ratio() > MAX_BLOOM_FILL_RATIO);
             let bloom_expr: Option<Arc<dyn PhysicalExpr>> = if !bloom_saturated {
-                merged.filter.and_then(|f| {
+                merged.filter.and_then(|mut f| {
                     if f.is_empty() {
                         None
                     } else {
+                        let before_blocks = f.num_blocks();
+                        f.shrink_to_fit();
+                        if f.num_blocks() < before_blocks {
+                            debug!(
+                                "shrunk merged Bloom filter job={job_id} filter={filter_id}: blocks {before_blocks} -> {} ({} bytes)",
+                                f.num_blocks(),
+                                f.byte_len()
+                            );
+                        }
                         Some(Arc::new(BloomFilterPhysicalExpr::new(
                             Arc::clone(&merged.probe_expr),
                             Arc::new(f),

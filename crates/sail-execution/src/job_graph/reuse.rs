@@ -13,12 +13,12 @@ use datafusion::physical_expr::projection::ProjectionExprs;
 use datafusion::physical_expr::{
     EquivalenceProperties, LexOrdering, Partitioning, PhysicalExpr, PhysicalSortExpr,
 };
-use datafusion::physical_plan::aggregates::AggregateExec;
+use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode};
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::coop::CooperativeExec;
 use datafusion::physical_plan::display::DisplayableExecutionPlan;
 use datafusion::physical_plan::empty::EmptyExec;
-use datafusion::physical_plan::filter::FilterExec;
+use datafusion::physical_plan::filter::{FilterExec, FilterExecBuilder};
 use datafusion::physical_plan::joins::{CrossJoinExec, HashJoinExec, SortMergeJoinExec};
 use datafusion::physical_plan::limit::{GlobalLimitExec, LocalLimitExec};
 use datafusion::physical_plan::placeholder_row::PlaceholderRowExec;
@@ -1246,6 +1246,325 @@ impl JobGraph {
         );
         Ok(removed)
     }
+
+    /// Collapses `Partial Aggregate -> Blocking Shuffle -> FinalPartitioned Aggregate + HAVING`
+    /// into `SinglePartitioned Aggregate + HAVING -> Blocking Shuffle` when Parquet row-group
+    /// `[min, max]` statistics (with `null_count == 0`) prove that at least one integer group-by
+    /// key is strictly disjoint across all scan partitions.
+    ///
+    /// Runs BEFORE `plan_blocking_semi_join_filters` so the tiny post-HAVING blocking stage can
+    /// also push cross-stage Bloom filters into downstream large tables (e.g. TPC-H Q18 `orders`).
+    pub fn collapse_disjoint_key_having_aggregates(&mut self) -> ExecutionResult<usize> {
+        let num_stages = self.stages.len();
+        if num_stages < 3 {
+            return Ok(0);
+        }
+
+        // Count direct consumers per stage so we only rewrite exclusive Partial -> Blocking ->
+        // FinalPartitioned pipelines.
+        let mut direct_consumers = vec![0usize; num_stages];
+        for stage in &self.stages {
+            for input in &stage.inputs {
+                direct_consumers[input.stage] += 1;
+            }
+        }
+
+        let mut collapsed = 0usize;
+        for b_idx in 0..num_stages {
+            if direct_consumers[b_idx] != 1 {
+                continue;
+            }
+            let (p_idx, b_plan_is_input) = {
+                let b_stage = &self.stages[b_idx];
+                if !matches!(b_stage.mode, OutputMode::Blocking)
+                    || b_stage.inputs.len() != 1
+                    || !matches!(b_stage.inputs[0].mode, InputMode::Shuffle)
+                {
+                    continue;
+                }
+                (
+                    b_stage.inputs[0].stage,
+                    peel_cooperative(&b_stage.plan).is::<StageInputExec<usize>>(),
+                )
+            };
+            if !b_plan_is_input || direct_consumers[p_idx] != 1 {
+                continue;
+            }
+
+            // Check producer stage `p_idx`: `AggregateExec(Partial)` over `DataSourceExec(ParquetSource)`
+            // with Hash distribution and a partition-disjoint integer group-by key.
+            let (single_agg, orig_hash_keys, hash_channels) = {
+                let p_stage = &self.stages[p_idx];
+                if !matches!(p_stage.mode, OutputMode::Pipelined) || !p_stage.inputs.is_empty() {
+                    continue;
+                }
+                let OutputDistribution::Hash { keys, channels } = &p_stage.distribution else {
+                    continue;
+                };
+                let Some(partial) = peel_cooperative(&p_stage.plan).downcast_ref::<AggregateExec>()
+                else {
+                    continue;
+                };
+                if *partial.mode() != AggregateMode::Partial
+                    || partial.limit_options().is_some()
+                    || partial.group_expr().groups().len() > 1
+                {
+                    continue;
+                }
+                let Some(ds) = peel_cooperative(partial.input()).downcast_ref::<DataSourceExec>()
+                else {
+                    continue;
+                };
+                if ds.fetch().is_some() {
+                    continue;
+                }
+                let Some((file_scan, parquet)) = ds.downcast_to_file_source::<ParquetSource>()
+                else {
+                    continue;
+                };
+                if file_scan.limit.is_some() {
+                    continue;
+                }
+                let Some(proj) = parquet.projection() else {
+                    continue;
+                };
+                let mut found_disjoint = false;
+                for (gby_expr, _) in partial.group_expr().expr() {
+                    let Some(col) = gby_expr.downcast_ref::<Column>() else {
+                        continue;
+                    };
+                    let Some(pe) = proj.iter().nth(col.index()) else {
+                        continue;
+                    };
+                    let Some(table_col) = pe.expr.downcast_ref::<Column>() else {
+                        continue;
+                    };
+                    if parquet_scan_is_disjoint_on_col(file_scan, table_col.index()) {
+                        found_disjoint = true;
+                        break;
+                    }
+                }
+                if !found_disjoint {
+                    continue;
+                }
+                let single = Arc::new(AggregateExec::try_new(
+                    AggregateMode::SinglePartitioned,
+                    partial.group_expr().clone(),
+                    partial.aggr_expr().to_vec(),
+                    partial.filter_expr().to_vec(),
+                    Arc::clone(partial.input()),
+                    partial.input_schema(),
+                )?);
+                (single, keys.clone(), *channels)
+            };
+
+            // Find the sole consumer stage `c_idx` reading `b_idx` via Forward and look for
+            // `FilterExec(HAVING) <- AggregateExec(FinalPartitioned) <- StageInputExec(input_idx)`.
+            let Some((c_idx, c_input_idx)) = self.stages.iter().enumerate().find_map(|(cs, st)| {
+                st.inputs.iter().enumerate().find_map(|(ii, inp)| {
+                    (inp.stage == b_idx && matches!(inp.mode, InputMode::Forward))
+                        .then_some((cs, ii))
+                })
+            }) else {
+                continue;
+            };
+
+            struct MatchedHaving {
+                predicate: Arc<dyn PhysicalExpr>,
+                projection: Option<Vec<usize>>,
+                schema: SchemaRef,
+            }
+            let mut matched_filter: Option<MatchedHaving> = None;
+            let rewritten_c = Arc::clone(&self.stages[c_idx].plan)
+                .transform_up(|node| {
+                    if matched_filter.is_some() {
+                        return Ok(Transformed::no(node));
+                    }
+                    let Some(filter) = node.downcast_ref::<FilterExec>() else {
+                        return Ok(Transformed::no(node));
+                    };
+                    let Some(final_agg) = filter.input().downcast_ref::<AggregateExec>() else {
+                        return Ok(Transformed::no(node));
+                    };
+                    if *final_agg.mode() != AggregateMode::FinalPartitioned
+                        || final_agg.limit_options().is_some()
+                        || final_agg.schema() != single_agg.schema()
+                    {
+                        return Ok(Transformed::no(node));
+                    }
+                    let Some(si) = final_agg.input().downcast_ref::<StageInputExec<usize>>() else {
+                        return Ok(Transformed::no(node));
+                    };
+                    if *si.input() != c_input_idx {
+                        return Ok(Transformed::no(node));
+                    }
+                    let filter_out_schema = filter.schema();
+                    let remapped_keys: Option<Vec<Arc<dyn PhysicalExpr>>> = orig_hash_keys
+                        .iter()
+                        .map(|key| {
+                            let col = key.downcast_ref::<Column>()?;
+                            let out_idx = match filter.projection() {
+                                None => col.index(),
+                                Some(indices) => {
+                                    indices.iter().position(|&src| src == col.index())?
+                                }
+                            };
+                            let field = filter_out_schema.fields().get(out_idx)?;
+                            Some(
+                                Arc::new(Column::new(field.name(), out_idx))
+                                    as Arc<dyn PhysicalExpr>,
+                            )
+                        })
+                        .collect();
+                    let Some(remapped_keys) = remapped_keys else {
+                        return Ok(Transformed::no(node));
+                    };
+
+                    matched_filter = Some(MatchedHaving {
+                        predicate: Arc::clone(filter.predicate()),
+                        projection: filter.projection().as_ref().map(|p| p.to_vec()),
+                        schema: Arc::clone(&filter_out_schema),
+                    });
+                    let new_props = si
+                        .properties()
+                        .as_ref()
+                        .clone()
+                        .with_partitioning(Partitioning::Hash(remapped_keys, hash_channels))
+                        .with_eq_properties(EquivalenceProperties::new(filter_out_schema));
+                    Ok(Transformed::yes(Arc::new(StageInputExec::new(
+                        c_input_idx,
+                        Arc::new(new_props),
+                    ))))
+                })?
+                .data;
+
+            let Some(MatchedHaving {
+                predicate,
+                projection,
+                schema: filter_out_schema,
+            }) = matched_filter
+            else {
+                continue;
+            };
+
+            // Remap producer's OutputDistribution keys through `projection`.
+            let remapped_dist_keys: Vec<Arc<dyn PhysicalExpr>> = orig_hash_keys
+                .iter()
+                .filter_map(|key| {
+                    let col = key.downcast_ref::<Column>()?;
+                    let out_idx = match &projection {
+                        None => col.index(),
+                        Some(indices) => indices.iter().position(|&src| src == col.index())?,
+                    };
+                    let field = filter_out_schema.fields().get(out_idx)?;
+                    Some(Arc::new(Column::new(field.name(), out_idx)) as Arc<dyn PhysicalExpr>)
+                })
+                .collect();
+            if remapped_dist_keys.len() != orig_hash_keys.len() {
+                continue;
+            }
+
+            let new_p_filter = FilterExecBuilder::new(predicate, single_agg)
+                .apply_projection(projection)?
+                .build()?;
+            let new_p_plan: Arc<dyn ExecutionPlan> = Arc::new(new_p_filter);
+
+            // Update blocking stage `b_idx` StageInputExec properties to match `filter_out_schema`.
+            let b_si = peel_cooperative(&self.stages[b_idx].plan)
+                .downcast_ref::<StageInputExec<usize>>()
+                .ok_or_else(|| {
+                    ExecutionError::InternalError("expected StageInputExec in blocking stage".into())
+                })?;
+            let new_b_props = b_si
+                .properties()
+                .as_ref()
+                .clone()
+                .with_partitioning(Partitioning::Hash(
+                    remapped_dist_keys.clone(),
+                    hash_channels,
+                ))
+                .with_eq_properties(EquivalenceProperties::new(Arc::clone(&filter_out_schema)));
+            let new_b_plan: Arc<dyn ExecutionPlan> =
+                Arc::new(StageInputExec::new(*b_si.input(), Arc::new(new_b_props)));
+
+            self.stages[p_idx].plan = new_p_plan;
+            self.stages[p_idx].distribution = OutputDistribution::Hash {
+                keys: remapped_dist_keys,
+                channels: hash_channels,
+            };
+            self.stages[b_idx].plan = new_b_plan;
+            self.stages[c_idx].plan = rewritten_c;
+            collapsed += 1;
+            debug!(
+                "collapse_disjoint_key_having_aggregates: collapsed producer stage {p_idx} -> blocking {b_idx} -> consumer {c_idx} into SinglePartitioned+HAVING"
+            );
+        }
+        Ok(collapsed)
+    }
+}
+
+fn parquet_scan_is_disjoint_on_col(file_scan: &FileScanConfig, table_col_idx: usize) -> bool {
+    if file_scan.file_groups.len() < 2 {
+        return false;
+    }
+    let mut intervals: Vec<(i64, i64, usize)> = Vec::new();
+    for (part_idx, fg) in file_scan.file_groups.iter().enumerate() {
+        for file in fg.files() {
+            let Some(meta) = file
+                .extensions
+                .get::<sail_common_datafusion::scan::ParquetScanMetadata>()
+            else {
+                return false;
+            };
+            for rg in &meta.row_groups {
+                let in_range = match &file.range {
+                    Some(r) => rg.offset >= r.start && rg.offset < r.end,
+                    None => true,
+                };
+                if !in_range {
+                    continue;
+                }
+                let Some(Some((lo, hi))) = rg.col_int_bounds.get(table_col_idx) else {
+                    return false;
+                };
+                if lo > hi {
+                    return false;
+                }
+                intervals.push((*lo, *hi, part_idx));
+            }
+        }
+    }
+    if intervals.len() < 2 {
+        return false;
+    }
+    intervals.sort_unstable_by_key(|&(lo, hi, _)| (lo, hi));
+    let mut max_hi = intervals[0].1;
+    let mut max_hi_part = intervals[0].2;
+    let mut prev_diff_max_hi: Option<i64> = None;
+    for &(lo, hi, part) in &intervals[1..] {
+        if part != max_hi_part {
+            if lo <= max_hi {
+                return false;
+            }
+            if hi > max_hi {
+                prev_diff_max_hi = Some(max_hi);
+                max_hi = hi;
+                max_hi_part = part;
+            } else {
+                prev_diff_max_hi = Some(prev_diff_max_hi.map_or(hi, |p| p.max(hi)));
+            }
+        } else {
+            if let Some(other_hi) = prev_diff_max_hi
+                && lo <= other_hi
+            {
+                return false;
+            }
+            if hi > max_hi {
+                max_hi = hi;
+            }
+        }
+    }
+    true
 }
 
 #[cfg(test)]
@@ -1699,6 +2018,134 @@ mod tests {
         assert_eq!(final_stage.plan.schema(), expected_schema);
         assert_eq!(final_stage.inputs.len(), 2);
         assert_eq!(final_stage.inputs[0].stage, final_stage.inputs[1].stage);
+        Ok(())
+    }
+
+    #[test]
+    fn collapse_disjoint_key_having_aggregates_respects_row_group_disjointness() -> ExecutionResult<()>
+    {
+        use datafusion::datasource::physical_plan::FileGroup;
+        use datafusion::functions_aggregate::sum::sum_udaf;
+        use datafusion::physical_expr::aggregate::AggregateExprBuilder;
+        use datafusion::physical_expr::expressions::lit;
+        use datafusion::physical_plan::aggregates::PhysicalGroupBy;
+        use sail_common_datafusion::scan::{ParquetRowGroup, ParquetScanMetadata};
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("l_orderkey", DataType::Int64, false),
+            Field::new("l_quantity", DataType::Int64, false),
+        ]));
+
+        let build_graph = |bounds_p0: Option<(i64, i64)>,
+                           bounds_p1: Option<(i64, i64)>|
+         -> ExecutionResult<(JobGraph, SchemaRef)> {
+            let pq = Arc::new(ParquetSource::new(Arc::clone(&schema)));
+            let mut f0 = PartitionedFile::new("part0.parquet".to_string(), 1024);
+            f0.extensions.insert(ParquetScanMetadata {
+                row_groups: vec![ParquetRowGroup {
+                    num_rows: 100,
+                    offset: 0,
+                    compressed_size: 512,
+                    col_int_bounds: vec![bounds_p0, None],
+                }],
+            });
+            let mut f1 = PartitionedFile::new("part1.parquet".to_string(), 1024);
+            f1.extensions.insert(ParquetScanMetadata {
+                row_groups: vec![ParquetRowGroup {
+                    num_rows: 100,
+                    offset: 0,
+                    compressed_size: 512,
+                    col_int_bounds: vec![bounds_p1, None],
+                }],
+            });
+            let cfg = FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), pq)
+                .with_file_group(FileGroup::new(vec![f0]))
+                .with_file_group(FileGroup::new(vec![f1]))
+                .build();
+            let ds: Arc<dyn ExecutionPlan> = DataSourceExec::from_data_source(cfg);
+
+            let aggr_expr = Arc::new(
+                AggregateExprBuilder::new(
+                    sum_udaf(),
+                    vec![Arc::new(Column::new("l_quantity", 1))],
+                )
+                .schema(Arc::clone(&schema))
+                .alias("sum_qty")
+                .build()?,
+            );
+            let partial_group = PhysicalGroupBy::new_single(vec![(
+                Arc::new(Column::new("l_orderkey", 0)) as Arc<dyn PhysicalExpr>,
+                "l_orderkey".to_string(),
+            )]);
+            let partial: Arc<dyn ExecutionPlan> = Arc::new(AggregateExec::try_new(
+                AggregateMode::Partial,
+                partial_group,
+                vec![Arc::clone(&aggr_expr)],
+                vec![None],
+                ds,
+                Arc::clone(&schema),
+            )?);
+            let repart: Arc<dyn ExecutionPlan> = Arc::new(RepartitionExec::try_new(
+                partial,
+                Partitioning::Hash(vec![Arc::new(Column::new("l_orderkey", 0))], 2),
+            )?);
+            let final_group = PhysicalGroupBy::new_single(vec![(
+                Arc::new(Column::new("l_orderkey", 0)) as Arc<dyn PhysicalExpr>,
+                "l_orderkey".to_string(),
+            )]);
+            let final_agg: Arc<dyn ExecutionPlan> = Arc::new(AggregateExec::try_new(
+                AggregateMode::FinalPartitioned,
+                final_group,
+                vec![aggr_expr],
+                vec![None],
+                repart,
+                Arc::clone(&schema),
+            )?);
+            let having: Arc<dyn ExecutionPlan> = Arc::new(FilterExec::try_new(
+                Arc::new(BinaryExpr::new(
+                    Arc::new(Column::new("sum_qty", 1)),
+                    Operator::Gt,
+                    lit(313i64),
+                )),
+                final_agg,
+            )?);
+            let proj: Arc<dyn ExecutionPlan> = Arc::new(ProjectionExec::try_new(
+                vec![ProjectionExpr {
+                    expr: Arc::new(Column::new("l_orderkey", 0)),
+                    alias: "l_orderkey".to_string(),
+                }],
+                having,
+            )?);
+            let expected_schema = proj.schema();
+            let graph = JobGraph::try_new(proj, storage_options())?;
+            Ok((graph, expected_schema))
+        };
+
+        // 1. Disjoint partitions [1, 100] and [101, 200] -> collapses into SinglePartitioned+HAVING.
+        let (mut graph, expected_schema) = build_graph(Some((1, 100)), Some((101, 200)))?;
+        let collapsed = graph.collapse_disjoint_key_having_aggregates()?;
+        assert_eq!(collapsed, 1);
+        assert_eq!(graph.stages().last().unwrap().plan.schema(), expected_schema);
+        // Producer stage (stage 0) now holds SinglePartitioned AggregateExec underneath FilterExec.
+        let mut found_single_agg = false;
+        let _ = graph.stages()[0].plan.apply(|node| {
+            if let Some(agg) = node.downcast_ref::<AggregateExec>()
+                && *agg.mode() == AggregateMode::SinglePartitioned
+            {
+                found_single_agg = true;
+            }
+            Ok(TreeNodeRecursion::Continue)
+        });
+        assert!(found_single_agg, "expected SinglePartitioned AggregateExec");
+
+        // 2. Overlapping partitions [1, 100] and [100, 200] -> must NOT collapse.
+        let (mut graph_overlap, _) = build_graph(Some((1, 100)), Some((100, 200)))?;
+        assert_eq!(graph_overlap.collapse_disjoint_key_having_aggregates()?, 0);
+
+        // 3. Missing stats / nullable partition -> must NOT collapse.
+        let (mut graph_missing, _) = build_graph(Some((1, 100)), None)?;
+        assert_eq!(graph_missing.collapse_disjoint_key_having_aggregates()?, 0);
+
         Ok(())
     }
 }

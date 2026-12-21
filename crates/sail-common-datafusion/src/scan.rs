@@ -17,6 +17,7 @@ use datafusion::parquet::errors::{ParquetError, Result as ParquetResult};
 use datafusion::parquet::file::metadata::{
     FileMetaData, PageIndexPolicy, ParquetMetaData, ParquetMetaDataReader,
 };
+use datafusion::parquet::file::statistics::Statistics as ParquetStatistics;
 use datafusion_common::{DataFusionError, Result};
 use futures::future::BoxFuture;
 use futures::{FutureExt, TryFutureExt, TryStreamExt};
@@ -116,6 +117,9 @@ pub struct ParquetRowGroup {
     pub offset: i64,
     pub compressed_size: u64,
     pub num_rows: u64,
+    /// Exact `(min, max)` bounds for non-null `Int32`/`Int64` columns (indexed by Parquet leaf
+    /// column index), populated at zero extra I/O from the row-group footer statistics.
+    pub col_int_bounds: Vec<Option<(i64, i64)>>,
 }
 
 /// Marks a [`PartitionedFile`] as protocol-immutable (e.g. Delta Lake or Iceberg data files)
@@ -209,12 +213,31 @@ pub async fn load_parquet_scan_metadata_with_validation(
                 .iter()
                 .map(|group| {
                     let column = group.columns().first()?;
+                    let col_int_bounds = group
+                        .columns()
+                        .iter()
+                        .map(|col| {
+                            let stats = col.statistics()?;
+                            if stats.null_count_opt() != Some(0) {
+                                return None;
+                            }
+                            match stats {
+                                ParquetStatistics::Int32(s) => Some((
+                                    i64::from(*s.min_opt()?),
+                                    i64::from(*s.max_opt()?),
+                                )),
+                                ParquetStatistics::Int64(s) => Some((*s.min_opt()?, *s.max_opt()?)),
+                                _ => None,
+                            }
+                        })
+                        .collect();
                     Some(ParquetRowGroup {
                         offset: column
                             .dictionary_page_offset()
                             .unwrap_or_else(|| column.data_page_offset()),
                         compressed_size: u64::try_from(group.compressed_size()).ok()?,
                         num_rows: u64::try_from(group.num_rows()).ok()?,
+                        col_int_bounds,
                     })
                 })
                 .collect::<Option<Vec<_>>>();

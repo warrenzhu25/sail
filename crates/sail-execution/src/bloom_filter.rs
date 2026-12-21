@@ -184,6 +184,44 @@ impl SplitBlockBloomFilter {
         self.blocks.iter().all(|&w| w == 0)
     }
 
+    /// Folds an oversized power-of-two filter down to the smallest power-of-two block count
+    /// (in `[MIN_BLOOM_BLOCKS, self.num_blocks]`) that maintains ~16 bits/key (~0.05% FPR)
+    /// based on the observed bit fill ratio.
+    ///
+    /// Because `block_offset` uses `((hash >> 32) as usize) & (num_blocks - 1)`, OR-ing blocks
+    /// at stride `target_blocks` is mathematically lossless (zero false negatives) while
+    /// shrinking oversized multi-MiB filters down to L2-resident sizes when actual build
+    /// cardinality is much smaller than the planning estimate.
+    pub fn shrink_to_fit(&mut self) {
+        let ratio = self.fill_ratio();
+        if ratio <= 0.0 || ratio >= 0.25 {
+            return;
+        }
+        let total_bits = (self.blocks.len() * 32) as f64;
+        // Standard Bloom filter distinct-key estimate with k = 8 hash functions:
+        // n ≈ -(m / k) * ln(1 - fill_ratio)
+        let est_keys = (-(total_bits / 8.0) * (1.0 - ratio).ln()).ceil() as usize;
+        // Target 48 bits/key (~0.00001% FPR) so billion-row probe scans (e.g. 6B-row lineitem)
+        // suffer virtually zero false positives while still shrinking oversized multi-MiB
+        // filters down to L2-resident sizes (e.g. 16K keys -> 4096 blocks = 128 KiB).
+        let target_blocks = ((est_keys as u128).saturating_mul(48) / 256)
+            .max(MIN_BLOOM_BLOCKS as u128)
+            .min(self.num_blocks as u128) as usize;
+        let target_blocks = target_blocks.next_power_of_two().min(self.num_blocks);
+        if target_blocks >= self.num_blocks {
+            return;
+        }
+        let target_words = target_blocks * 8;
+        let (dst, rest) = self.blocks.split_at_mut(target_words);
+        for chunk in rest.chunks_exact(target_words) {
+            for (d, &s) in dst.iter_mut().zip(chunk.iter()) {
+                *d |= s;
+            }
+        }
+        self.blocks.truncate(target_words);
+        self.num_blocks = target_blocks;
+    }
+
     /// Serializes the filter words in little-endian order compressed with LZ4.
     pub fn to_lz4_bytes(&self) -> Vec<u8> {
         let mut raw = Vec::with_capacity(self.byte_len());
@@ -892,6 +930,42 @@ mod tests {
                 ScalarValue::Utf8View(Some("a".to_string())),
                 ScalarValue::Utf8View(Some("z".to_string())),
             ))
+        );
+    }
+
+    #[test]
+    fn shrink_to_fit_folds_oversized_filter_without_false_negatives() {
+        let mut filter = SplitBlockBloomFilter::new(LARGE_JOIN_BLOOM_BLOCKS);
+        assert_eq!(filter.num_blocks(), LARGE_JOIN_BLOOM_BLOCKS);
+
+        // Empty filter is a no-op.
+        filter.shrink_to_fit();
+        assert_eq!(filter.num_blocks(), LARGE_JOIN_BLOOM_BLOCKS);
+
+        // Insert 2,000 distinct keys into the 16 MiB filter, then fold down.
+        for k in 0..2_000u64 {
+            filter.insert_hash(hash_u64(k));
+        }
+        filter.shrink_to_fit();
+        assert!(
+            filter.num_blocks() <= 1024,
+            "expected oversized filter to shrink dramatically, got {} blocks",
+            filter.num_blocks()
+        );
+        // Zero false negatives across all inserted keys.
+        for k in 0..2_000u64 {
+            assert!(
+                filter.contains_hash(hash_u64(k)),
+                "false negative for key {k} after shrink_to_fit"
+            );
+        }
+        // Very low false positive rate on absent keys.
+        let fps = (100_000..110_000u64)
+            .filter(|&k| filter.contains_hash(hash_u64(k)))
+            .count();
+        assert!(
+            fps < 50,
+            "unexpectedly high false positive count after shrink_to_fit: {fps}/10000"
         );
     }
 }
