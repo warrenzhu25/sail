@@ -49,7 +49,7 @@ pub struct DriverOptions {
 }
 
 /// Options for coalescing shuffle partitions at runtime.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct AdaptiveCoalesceOptions {
     pub target_partition_bytes: u64,
     pub min_partitions: usize,
@@ -61,6 +61,13 @@ pub struct AdaptiveCoalesceOptions {
     /// With worker-level broadcast caching and shared `PreparedHashJoinBuild`, broadcast read and
     /// build amplification scales with `min(n, broadcast_workers)` rather than `n`.
     pub broadcast_workers: usize,
+    /// Maximum actual post-shuffle byte size of any single build-side partition for keeping or
+    /// upgrading a partitioned join to `HashJoinExec` / `SpillableHashJoinExec` at runtime
+    /// (`0` disables runtime SMJ <-> HashJoin switching).
+    pub shuffled_hash_join_max_partition_bytes: u64,
+    /// Whether runtime `SortMergeJoinExec -> HashJoinExec` upgrades should wrap the join in
+    /// `SpillableHashJoinExec`.
+    pub enable_spillable_hash_join: bool,
 }
 
 /// Options for splitting skewed partitions of partitioned hash joins at runtime.
@@ -180,6 +187,9 @@ impl DriverOptions {
                         .worker_max_count
                         .max(config.cluster.worker_initial_count)
                         .max(1),
+                    shuffled_hash_join_max_partition_bytes:
+                        resolve_shuffled_hash_join_max_partition_bytes(config),
+                    enable_spillable_hash_join: config.optimizer.enable_spillable_hash_join,
                 }
             }),
             speculation,
@@ -193,6 +203,36 @@ impl DriverOptions {
             runtime,
         })
     }
+}
+
+/// Computes the runtime per-partition build-side byte limit for AQE SMJ <-> ShuffledHashJoin
+/// switching (analogous to Spark's `spark.sql.adaptive.maxShuffledHashJoinLocalMapThreshold`),
+/// anchored strictly on single-worker memory and per-worker concurrency (never cluster total RAM).
+fn resolve_shuffled_hash_join_max_partition_bytes(config: &AppConfig) -> u64 {
+    if !config.optimizer.prefer_hash_join {
+        return 0;
+    }
+    let m = config.effective_executor_memory_bytes() as u128;
+    if m == 0 {
+        return 0;
+    }
+    let s = config.cluster.worker_task_slots.max(1) as u128;
+    let bytes = if config.optimizer.enable_spillable_hash_join {
+        // Allow up to 2x slot RAM raw (~5x HT, 1-pass Grace spill), floored at min(256 MiB, M/2)
+        // and capped at 1.2x worker RAM so a single skewed partition never explodes worker RAM.
+        let per_slot = m.saturating_mul(2) / s;
+        let floor = (256 * 1024 * 1024u128).min(m / 2);
+        let cap = m.saturating_mul(6) / 5;
+        per_slot.min(cap).max(floor)
+    } else {
+        // Non-spillable: 0.2x slot RAM raw (~0.5x HT after ~2.5x Arrow expansion), floored at
+        // min(64 MiB, M/4) and capped at 0.3x worker RAM.
+        let per_slot = m / s.saturating_mul(5);
+        let floor = (64 * 1024 * 1024u128).min(m / 4);
+        let cap = m.saturating_mul(3) / 10;
+        per_slot.min(cap).max(floor)
+    };
+    bytes.min(u64::MAX as u128) as u64
 }
 
 /// Computes the per-worker `task_stream_memory_limit`.

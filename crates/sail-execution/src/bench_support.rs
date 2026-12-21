@@ -99,10 +99,7 @@ pub fn bench_aqe_coalesce_decision(
         &mut job,
         &AdaptiveCoalesceOptions {
             target_partition_bytes,
-            min_partitions: 0,
-            skew_join: None,
-            broadcast_join_threshold_bytes: 0,
-            broadcast_workers: 0,
+            ..Default::default()
         },
     );
     let decision_us = t0.elapsed().as_micros();
@@ -230,10 +227,8 @@ pub fn bench_aqe_broadcast_decision(
         &mut job,
         &AdaptiveCoalesceOptions {
             target_partition_bytes: 64 * 1024 * 1024,
-            min_partitions: 0,
-            skew_join: None,
             broadcast_join_threshold_bytes: broadcast_threshold_bytes,
-            broadcast_workers: 0,
+            ..Default::default()
         },
     );
     let decision_us = t0.elapsed().as_micros();

@@ -3656,10 +3656,8 @@ pub(super) mod tests {
             &mut job,
             &AdaptiveCoalesceOptions {
                 target_partition_bytes: 2500,
-                min_partitions: 0,
-                skew_join: None,
                 broadcast_join_threshold_bytes: 100,
-                broadcast_workers: 0,
+                ..Default::default()
             },
         );
 

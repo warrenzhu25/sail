@@ -12,9 +12,10 @@
 use std::ops::Range;
 use std::sync::Arc;
 
+use datafusion::arrow::compute::SortOptions;
 use datafusion::common::JoinType;
 use datafusion::common::tree_node::{Transformed, TreeNode};
-use datafusion::physical_expr::Partitioning;
+use datafusion::physical_expr::{LexOrdering, Partitioning, PhysicalSortExpr};
 use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode};
 use datafusion::physical_plan::filter::FilterExec;
 use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode, SortMergeJoinExec};
@@ -224,8 +225,10 @@ fn coalesce_stage(
     if inputs.is_empty() {
         return false;
     }
+    let mut consumer_plan = consumer_plan;
+    let join = find_partitioned_join(&consumer_plan, &inputs);
     if options.broadcast_join_threshold_bytes > 0
-        && let Some(join) = find_partitioned_join(&consumer_plan, &inputs)
+        && let Some(join) = join
         && let Some(small) =
             choose_broadcast_side(&join, &sizes, options.broadcast_join_threshold_bytes)
         && convert_to_broadcast_join(
@@ -234,8 +237,28 @@ fn coalesce_stage(
     {
         return true;
     }
+    let mut switched_join = false;
+    let mut is_hash_join_after_switch = join.is_some_and(|j| !j.is_sort_merge);
+    if options.shuffled_hash_join_max_partition_bytes > 0
+        && let Some(join) = join
+        && let Some((new_plan, now_hash_join)) = maybe_switch_partitioned_join(
+            job_id,
+            stage,
+            has_consumers,
+            &consumer_plan,
+            &sizes,
+            &join,
+            partitions,
+            options,
+        )
+    {
+        job.graph.set_stage_plan(stage, Arc::clone(&new_plan));
+        consumer_plan = new_plan;
+        switched_join = true;
+        is_hash_join_after_switch = now_hash_join;
+    }
     if !has_consumers {
-        return false;
+        return switched_join;
     }
     let skew = options.skew_join.as_ref().and_then(|skew| {
         find_skewed_partitions(
@@ -251,20 +274,24 @@ fn coalesce_stage(
         .map(|p| sizes.iter().map(|x| x[p]).fold(0u64, u64::saturating_add))
         .collect::<Vec<_>>();
     let total = bytes.iter().fold(0u64, |acc, x| acc.saturating_add(*x));
-    let target = effective_target_partition_bytes(
+    let mut target = effective_target_partition_bytes(
         total,
         options.target_partition_bytes,
         options.min_partitions,
     );
+    // Do not coalesce a partitioned hash join beyond the runtime per-partition build budget.
+    if is_hash_join_after_switch && options.shuffled_hash_join_max_partition_bytes > 0 {
+        target = target.min(options.shuffled_hash_join_max_partition_bytes);
+    }
     let specs = build_partition_specs(&bytes, target, skew.as_deref().unwrap_or(&[]));
     let n = specs.len();
     let skewed = specs.iter().filter(|x| x.slice.is_some()).count();
     if skewed == 0 && n >= partitions {
-        return false;
+        return switched_join;
     }
     let Some(plan) = rewrite_stage_plan(&consumer_plan, &inputs, partitions, n) else {
         debug!("job {job_id} stage {stage} cannot be coalesced");
-        return false;
+        return switched_join;
     };
     debug!(
         "job {job_id} stage {stage} coalesced from {partitions} to {n} partitions \
@@ -569,6 +596,306 @@ fn rewrite_broadcast_join_plan(
         }
     };
     (plan.output_partitioning().partition_count() == n).then_some(plan)
+}
+
+fn is_smj_supported_join_type(join_type: JoinType) -> bool {
+    matches!(
+        join_type,
+        JoinType::Inner
+            | JoinType::Left
+            | JoinType::Right
+            | JoinType::Full
+            | JoinType::LeftSemi
+            | JoinType::LeftAnti
+            | JoinType::RightSemi
+            | JoinType::RightAnti
+    )
+}
+
+/// Wraps a `HashJoinExec` (including one returned by `HashJoinExec::swap_inputs`, which
+/// may be wrapped in a column-reordering `ProjectionExec`) in `SpillableHashJoinExec`.
+fn wrap_spillable_hash_join(
+    plan: Arc<dyn ExecutionPlan>,
+) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {
+    if let Some(hj) = plan.downcast_ref::<HashJoinExec>() {
+        let rebuilt = HashJoinExec::try_new(
+            Arc::clone(hj.left()),
+            Arc::clone(hj.right()),
+            hj.on().to_vec(),
+            hj.filter().cloned(),
+            hj.join_type(),
+            hj.projection.as_deref().map(<[usize]>::to_vec),
+            *hj.partition_mode(),
+            hj.null_equality(),
+            hj.null_aware,
+        )?;
+        return Ok(Arc::new(SpillableHashJoinExec::try_new(Arc::new(rebuilt))?));
+    }
+    if let Some(proj) = plan.downcast_ref::<ProjectionExec>() {
+        let wrapped_input = wrap_spillable_hash_join(Arc::clone(proj.input()))?;
+        return Ok(Arc::new(ProjectionExec::try_new(
+            proj.expr().to_vec(),
+            wrapped_input,
+        )?));
+    }
+    Ok(plan)
+}
+
+/// Inspects actual post-shuffle per-partition byte sizes to dynamically switch a partitioned
+/// join between `SortMergeJoinExec` and `HashJoinExec` / `SpillableHashJoinExec` (analogous
+/// to Spark AQE `maxShuffledHashJoinLocalMapThreshold`, plus runtime downgrade to SMJ when a
+/// skewed or underestimated build partition exceeds the per-partition memory budget).
+///
+/// Returns `Some((new_plan, now_hash_join))` when the stage plan was rewritten.
+#[allow(clippy::too_many_arguments)]
+fn maybe_switch_partitioned_join(
+    job_id: JobId,
+    stage: usize,
+    has_consumers: bool,
+    plan: &Arc<dyn ExecutionPlan>,
+    sizes: &[Vec<u64>],
+    join: &PartitionedJoin,
+    partitions: usize,
+    options: &AdaptiveCoalesceOptions,
+) -> Option<(Arc<dyn ExecutionPlan>, bool)> {
+    let limit = options.shuffled_hash_join_max_partition_bytes;
+    if limit == 0 {
+        return None;
+    }
+    let left_max = sizes[join.left].iter().copied().max().unwrap_or(0);
+    let right_max = sizes[join.right].iter().copied().max().unwrap_or(0);
+    let left_total = sizes[join.left]
+        .iter()
+        .fold(0u64, |acc, &x| acc.saturating_add(x));
+    let right_total = sizes[join.right]
+        .iter()
+        .fold(0u64, |acc, &x| acc.saturating_add(x));
+
+    if join.is_sort_merge {
+        // Never strip SortExec / SortMergeJoinExec ordering from a consumerless final stage
+        // whose output ordering may satisfy a query-level `SORT BY`.
+        // (When `has_consumers` is true, `coalesce_stage` already verified every consumer
+        // reads this stage via Shuffle/Broadcast, and `find_partitioned_join` verified no
+        // ancestor inside this stage requires input ordering.)
+        if !has_consumers && plan.output_ordering().is_some() {
+            return None;
+        }
+        let build_is_left = match (left_max <= limit, right_max <= limit) {
+            (true, true) => left_total <= right_total,
+            (true, false) => true,
+            (false, true) => false,
+            (false, false) => return None,
+        };
+        let rewritten = rewrite_smj_to_partitioned_hash_join(
+            plan,
+            build_is_left,
+            partitions,
+            options.enable_spillable_hash_join,
+        )?;
+        debug!(
+            "job {job_id} stage {stage} AQE upgraded SortMergeJoinExec -> {}HashJoinExec \
+            (build_is_left={build_is_left}, left_max={left_max}, right_max={right_max}, limit={limit})",
+            if options.enable_spillable_hash_join {
+                "Spillable"
+            } else {
+                ""
+            }
+        );
+        return Some((rewritten, true));
+    }
+
+    // Partitioned HashJoinExec / SpillableHashJoinExec: if the actual build side (left) has a
+    // partition exceeding `limit`, either swap build side to right (if right fits) or downgrade
+    // to external `SortMergeJoinExec`.
+    if left_max <= limit {
+        return None;
+    }
+    if right_max <= limit {
+        let rewritten = swap_partitioned_hash_join_build(plan, partitions)?;
+        debug!(
+            "job {job_id} stage {stage} AQE swapped partitioned HashJoinExec build side to right \
+            (left_max={left_max} > limit={limit}, right_max={right_max})"
+        );
+        return Some((rewritten, true));
+    }
+    if !is_smj_supported_join_type(join.join_type) {
+        return None;
+    }
+    let rewritten = rewrite_partitioned_hash_join_to_smj(plan, partitions)?;
+    debug!(
+        "job {job_id} stage {stage} AQE downgraded HashJoinExec -> SortMergeJoinExec \
+        (left_max={left_max}, right_max={right_max} > limit={limit})"
+    );
+    Some((rewritten, false))
+}
+
+fn rewrite_smj_to_partitioned_hash_join(
+    plan: &Arc<dyn ExecutionPlan>,
+    build_is_left: bool,
+    partitions: usize,
+    enable_spillable: bool,
+) -> Option<Arc<dyn ExecutionPlan>> {
+    let mut rewritten_once = false;
+    let result = Arc::clone(plan).transform_up(|node| {
+        if !rewritten_once
+            && let Some(smj) = node.downcast_ref::<SortMergeJoinExec>()
+        {
+            rewritten_once = true;
+            let left = strip_pure_sorts(Arc::clone(smj.left()))?;
+            let right = strip_pure_sorts(Arc::clone(smj.right()))?;
+            let clean_join = HashJoinExec::try_new(
+                left,
+                right,
+                smj.on().to_vec(),
+                smj.filter().clone(),
+                &smj.join_type(),
+                smj.projection.clone(),
+                PartitionMode::Partitioned,
+                smj.null_equality(),
+                false,
+            )?;
+            let join_exec: Arc<dyn ExecutionPlan> = if build_is_left {
+                Arc::new(clean_join)
+            } else {
+                clean_join.swap_inputs(PartitionMode::Partitioned)?
+            };
+            let join_exec = if enable_spillable {
+                wrap_spillable_hash_join(join_exec)?
+            } else {
+                join_exec
+            };
+            return Ok(Transformed::yes(join_exec));
+        }
+        Ok(Transformed::no(node))
+    });
+    match result {
+        Ok(x) if x.transformed && x.data.output_partitioning().partition_count() == partitions => {
+            Some(x.data)
+        }
+        Ok(_) => None,
+        Err(e) => {
+            warn!("failed to upgrade SortMergeJoinExec to partitioned HashJoinExec: {e}");
+            None
+        }
+    }
+}
+
+fn swap_partitioned_hash_join_build(
+    plan: &Arc<dyn ExecutionPlan>,
+    partitions: usize,
+) -> Option<Arc<dyn ExecutionPlan>> {
+    let mut rewritten_once = false;
+    let result = Arc::clone(plan).transform_up(|node| {
+        if rewritten_once {
+            return Ok(Transformed::no(node));
+        }
+        let was_spillable = node.downcast_ref::<SpillableHashJoinExec>().is_some();
+        if let Some(hash_join) = node
+            .downcast_ref::<HashJoinExec>()
+            .or_else(|| node.downcast_ref::<SpillableHashJoinExec>().map(|s| s.inner().as_ref()))
+            && matches!(hash_join.partition_mode(), PartitionMode::Partitioned)
+            && !hash_join.null_aware
+        {
+            rewritten_once = true;
+            let clean_join = HashJoinExec::try_new(
+                Arc::clone(hash_join.left()),
+                Arc::clone(hash_join.right()),
+                hash_join.on().to_vec(),
+                hash_join.filter().cloned(),
+                hash_join.join_type(),
+                hash_join.projection.as_deref().map(<[usize]>::to_vec),
+                PartitionMode::Partitioned,
+                hash_join.null_equality(),
+                false,
+            )?;
+            let swapped = clean_join.swap_inputs(PartitionMode::Partitioned)?;
+            let join_exec = if was_spillable {
+                wrap_spillable_hash_join(swapped)?
+            } else {
+                swapped
+            };
+            return Ok(Transformed::yes(join_exec));
+        }
+        Ok(Transformed::no(node))
+    });
+    match result {
+        Ok(x) if x.transformed && x.data.output_partitioning().partition_count() == partitions => {
+            Some(x.data)
+        }
+        Ok(_) => None,
+        Err(e) => {
+            warn!("failed to swap partitioned HashJoinExec build side: {e}");
+            None
+        }
+    }
+}
+
+fn rewrite_partitioned_hash_join_to_smj(
+    plan: &Arc<dyn ExecutionPlan>,
+    partitions: usize,
+) -> Option<Arc<dyn ExecutionPlan>> {
+    let mut rewritten_once = false;
+    let result = Arc::clone(plan).transform_up(|node| {
+        if !rewritten_once
+            && let Some(hash_join) = node
+                .downcast_ref::<HashJoinExec>()
+                .or_else(|| node.downcast_ref::<SpillableHashJoinExec>().map(|s| s.inner().as_ref()))
+            && matches!(hash_join.partition_mode(), PartitionMode::Partitioned)
+            && !hash_join.null_aware
+            && !hash_join.on().is_empty()
+            && is_smj_supported_join_type(*hash_join.join_type())
+        {
+            rewritten_once = true;
+            let left_exprs: Vec<PhysicalSortExpr> = hash_join
+                .on()
+                .iter()
+                .map(|(l, _)| PhysicalSortExpr::new(Arc::clone(l), SortOptions::default()))
+                .collect();
+            let right_exprs: Vec<PhysicalSortExpr> = hash_join
+                .on()
+                .iter()
+                .map(|(_, r)| PhysicalSortExpr::new(Arc::clone(r), SortOptions::default()))
+                .collect();
+            let (Some(left_ordering), Some(right_ordering)) =
+                (LexOrdering::new(left_exprs), LexOrdering::new(right_exprs))
+            else {
+                return Ok(Transformed::no(node));
+            };
+            let left_sorted: Arc<dyn ExecutionPlan> = Arc::new(
+                SortExec::new(left_ordering, Arc::clone(hash_join.left()))
+                    .with_preserve_partitioning(true),
+            );
+            let right_sorted: Arc<dyn ExecutionPlan> = Arc::new(
+                SortExec::new(right_ordering, Arc::clone(hash_join.right()))
+                    .with_preserve_partitioning(true),
+            );
+            let sort_options = vec![SortOptions::default(); hash_join.on().len()];
+            let mut smj = SortMergeJoinExec::try_new(
+                left_sorted,
+                right_sorted,
+                hash_join.on().to_vec(),
+                hash_join.filter().cloned(),
+                *hash_join.join_type(),
+                sort_options,
+                hash_join.null_equality(),
+            )?;
+            if let Some(projection) = hash_join.projection.as_deref() {
+                smj = smj.with_projection(Some(projection.to_vec()))?;
+            }
+            return Ok(Transformed::yes(Arc::new(smj) as Arc<dyn ExecutionPlan>));
+        }
+        Ok(Transformed::no(node))
+    });
+    match result {
+        Ok(x) if x.transformed && x.data.output_partitioning().partition_count() == partitions => {
+            Some(x.data)
+        }
+        Ok(_) => None,
+        Err(e) => {
+            warn!("failed to downgrade partitioned HashJoinExec to SortMergeJoinExec: {e}");
+            None
+        }
+    }
 }
 
 /// Converts a partitioned hash join stage into a broadcast (`CollectLeft`) hash join,
@@ -899,10 +1226,7 @@ mod tests {
         }
         let options = AdaptiveCoalesceOptions {
             target_partition_bytes: 12,
-            min_partitions: 0,
-            skew_join: None,
-            broadcast_join_threshold_bytes: 0,
-            broadcast_workers: 0,
+            ..Default::default()
         };
         coalesce_job_stages(JobId::from(1), &mut job, &options);
         let coalesced = job.stages[consumer]
@@ -1273,10 +1597,8 @@ mod tests {
                 build_partitioned_hash_join_job(JoinType::Inner, 4, left_bytes, right_bytes, true)?;
             let options = AdaptiveCoalesceOptions {
                 target_partition_bytes: 2500, // 4x1000 -> 2 coalesced probe partitions [0..2, 2..4]
-                min_partitions: 0,
-                skew_join: None,
                 broadcast_join_threshold_bytes: 100,
-                broadcast_workers: 0,
+                ..Default::default()
             };
             coalesce_job_stages(JobId::from(10 + small_side as u64), &mut job, &options);
 
@@ -1332,10 +1654,8 @@ mod tests {
         )?;
         let options = AdaptiveCoalesceOptions {
             target_partition_bytes: 2500,
-            min_partitions: 0,
-            skew_join: None,
             broadcast_join_threshold_bytes: 100,
-            broadcast_workers: 0,
+            ..Default::default()
         };
         coalesce_job_stages(JobId::from(20), &mut job, &options);
         assert!(job.stages[join_stage].coalesced.is_none());
@@ -1364,10 +1684,8 @@ mod tests {
         )?;
         let options = AdaptiveCoalesceOptions {
             target_partition_bytes: 1000, // 4x1000 -> stays 4 partitions (n == partitions)
-            min_partitions: 0,
-            skew_join: None,
             broadcast_join_threshold_bytes: 1000,
-            broadcast_workers: 0,
+            ..Default::default()
         };
         coalesce_job_stages(JobId::from(21), &mut job, &options);
         assert!(job.stages[join_stage].coalesced.is_none());
@@ -1382,10 +1700,8 @@ mod tests {
         )?;
         let options2 = AdaptiveCoalesceOptions {
             target_partition_bytes: 2500, // 4x1000 -> 2 partitions
-            min_partitions: 0,
-            skew_join: None,
             broadcast_join_threshold_bytes: 100,
-            broadcast_workers: 0,
+            ..Default::default()
         };
         coalesce_job_stages(JobId::from(22), &mut job2, &options2);
         assert!(
@@ -1418,10 +1734,8 @@ mod tests {
                 build_partitioned_hash_join_job(join_type, 4, left_bytes, right_bytes, true)?;
             let options = AdaptiveCoalesceOptions {
                 target_partition_bytes: 2500,
-                min_partitions: 0,
-                skew_join: None,
                 broadcast_join_threshold_bytes: 100,
-                broadcast_workers: 0,
+                ..Default::default()
             };
             coalesce_job_stages(JobId::from(30 + idx as u64), &mut job, &options);
             assert!(
@@ -1539,10 +1853,7 @@ mod tests {
             &mut coalesce_job,
             &AdaptiveCoalesceOptions {
                 target_partition_bytes: 512 * 1024, // 512 KiB target -> 16x100KiB -> 4 partitions
-                min_partitions: 0,
-                skew_join: None,
-                broadcast_join_threshold_bytes: 0,
-                broadcast_workers: 0,
+                ..Default::default()
             },
         );
         let coalesce_after = coalesce_job.stages[2].tasks.len();
@@ -1564,13 +1875,11 @@ mod tests {
             &mut skew_job,
             &AdaptiveCoalesceOptions {
                 target_partition_bytes: 64 * mib,
-                min_partitions: 0,
                 skew_join: Some(SkewJoinOptions {
                     factor: 5.0,
                     threshold_bytes: 256 * mib,
                 }),
-                broadcast_join_threshold_bytes: 0,
-                broadcast_workers: 0,
+                ..Default::default()
             },
         );
         let skew_coalesced = skew_job.stages[skew_stage]
@@ -1601,13 +1910,12 @@ mod tests {
             &mut bcast_job,
             &AdaptiveCoalesceOptions {
                 target_partition_bytes: 64 * mib, // 8x32MiB -> 4 coalesced probe partitions
-                min_partitions: 0,
                 skew_join: Some(SkewJoinOptions {
                     factor: 5.0,
                     threshold_bytes: 256 * mib,
                 }),
                 broadcast_join_threshold_bytes: 32 * mib,
-                broadcast_workers: 0,
+                ..Default::default()
             },
         );
         let mut converted_to_collect_left = false;
@@ -2155,9 +2463,9 @@ mod tests {
             &AdaptiveCoalesceOptions {
                 target_partition_bytes: 400,
                 min_partitions: 1,
-                skew_join: None,
                 broadcast_join_threshold_bytes: 1000,
                 broadcast_workers: 0,
+                ..Default::default()
             },
         ));
 
@@ -2170,11 +2478,169 @@ mod tests {
             &AdaptiveCoalesceOptions {
                 target_partition_bytes: 400,
                 min_partitions: 1,
-                skew_join: None,
                 broadcast_join_threshold_bytes: 1000,
                 broadcast_workers: 2,
+                ..Default::default()
             },
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn test_aqe_runtime_hash_join_downgrades_to_smj_on_skewed_build_partition()
+    -> crate::error::ExecutionResult<()> {
+        // Both sides have a partition > limit (500 bytes): left has a 1000-byte skewed
+        // partition and right has 600-byte partitions -> AQE must downgrade HashJoin -> SMJ.
+        let (mut job, join_stage) = build_partitioned_hash_join_job(
+            JoinType::Inner,
+            4,
+            vec![100, 100, 1000, 100],
+            vec![600, 600, 600, 600],
+            true,
+        )?;
+        let changed = coalesce_stage(
+            JobId::from(50),
+            &mut job,
+            join_stage,
+            &AdaptiveCoalesceOptions {
+                target_partition_bytes: 100, // prevent coalescing so we isolate the HJ -> SMJ switch
+                min_partitions: 4,
+                shuffled_hash_join_max_partition_bytes: 500,
+                enable_spillable_hash_join: true,
+                ..Default::default()
+            },
+        );
+        assert!(changed);
+        let plan = &job.graph.stages()[join_stage].plan;
+        assert_eq!(plan.output_partitioning().partition_count(), 4);
+        let mut has_smj = false;
+        let mut sort_count = 0usize;
+        plan.apply(|node| {
+            if node.downcast_ref::<SortMergeJoinExec>().is_some() {
+                has_smj = true;
+            }
+            if node.downcast_ref::<SortExec>().is_some() {
+                sort_count += 1;
+            }
+            Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
+        })?;
+        assert!(has_smj, "expected HashJoinExec to downgrade to SortMergeJoinExec");
+        assert_eq!(sort_count, 2, "expected SortExec on both SMJ inputs");
+        Ok(())
+    }
+
+    #[test]
+    fn test_aqe_runtime_hash_join_swaps_build_side_when_only_right_fits()
+    -> crate::error::ExecutionResult<()> {
+        // Left has a 1000-byte partition (> 500 limit), right max is 200 (<= 500 limit):
+        // AQE should swap build side to right instead of paying SMJ sort.
+        let (mut job, join_stage) = build_partitioned_hash_join_job(
+            JoinType::Inner,
+            4,
+            vec![100, 100, 1000, 100],
+            vec![200, 200, 200, 200],
+            true,
+        )?;
+        let changed = coalesce_stage(
+            JobId::from(51),
+            &mut job,
+            join_stage,
+            &AdaptiveCoalesceOptions {
+                target_partition_bytes: 10_000,
+                min_partitions: 4,
+                shuffled_hash_join_max_partition_bytes: 500,
+                enable_spillable_hash_join: false,
+                ..Default::default()
+            },
+        );
+        assert!(changed);
+        let plan = &job.graph.stages()[join_stage].plan;
+        let mut has_smj = false;
+        let mut has_hj = false;
+        plan.apply(|node| {
+            if node.downcast_ref::<SortMergeJoinExec>().is_some() {
+                has_smj = true;
+            }
+            if let Some(hj) = node.downcast_ref::<HashJoinExec>() {
+                has_hj = matches!(hj.partition_mode(), PartitionMode::Partitioned);
+            }
+            Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
+        })?;
+        assert!(!has_smj, "should swap HashJoin build side instead of downgrading to SMJ");
+        assert!(has_hj, "expected partitioned HashJoinExec");
+        Ok(())
+    }
+
+    #[test]
+    fn test_aqe_runtime_smj_upgrades_to_spillable_hash_join_and_strips_sorts()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::common::NullEquality;
+        use datafusion::physical_expr::expressions::col;
+        use datafusion::physical_expr::EquivalenceProperties;
+        use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
+
+        let left_schema = Arc::new(Schema::new(vec![
+            Field::new("lk", DataType::Int32, false),
+            Field::new("lv", DataType::Utf8, true),
+        ]));
+        let right_schema = Arc::new(Schema::new(vec![
+            Field::new("rk", DataType::Int32, false),
+            Field::new("rv", DataType::Int64, true),
+        ]));
+        let left_props = Arc::new(PlanProperties::new(
+            EquivalenceProperties::new(Arc::clone(&left_schema)),
+            Partitioning::UnknownPartitioning(4),
+            EmissionType::Incremental,
+            Boundedness::Bounded,
+        ));
+        let right_props = Arc::new(PlanProperties::new(
+            EquivalenceProperties::new(Arc::clone(&right_schema)),
+            Partitioning::UnknownPartitioning(4),
+            EmissionType::Incremental,
+            Boundedness::Bounded,
+        ));
+        let left_sort: Arc<dyn ExecutionPlan> = Arc::new(
+            SortExec::new(
+                [PhysicalSortExpr::new_default(col("lk", &left_schema)?)].into(),
+                Arc::new(StageInputExec::new(0usize, left_props)),
+            )
+            .with_preserve_partitioning(true),
+        );
+        let right_sort: Arc<dyn ExecutionPlan> = Arc::new(
+            SortExec::new(
+                [PhysicalSortExpr::new_default(col("rk", &right_schema)?)].into(),
+                Arc::new(StageInputExec::new(1usize, right_props)),
+            )
+            .with_preserve_partitioning(true),
+        );
+        let smj: Arc<dyn ExecutionPlan> = Arc::new(SortMergeJoinExec::try_new(
+            left_sort,
+            right_sort,
+            vec![(col("lk", &left_schema)?, col("rk", &right_schema)?)],
+            None,
+            JoinType::Inner,
+            vec![SortOptions::default()],
+            NullEquality::NullEqualsNothing,
+        )?);
+
+        // Upgrade with spillable enabled, build on right (smaller) -> swaps inputs and strips sorts.
+        let upgraded = rewrite_smj_to_partitioned_hash_join(&smj, false, 4, true)
+            .expect("expected SMJ -> SpillableHashJoinExec upgrade");
+        assert_eq!(upgraded.output_partitioning().partition_count(), 4);
+        let mut has_spillable = false;
+        let mut has_sort = false;
+        upgraded.apply(|node| {
+            if node.downcast_ref::<SpillableHashJoinExec>().is_some() {
+                has_spillable = true;
+            }
+            if node.downcast_ref::<SortExec>().is_some() {
+                has_sort = true;
+            }
+            Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
+        })?;
+        assert!(has_spillable, "expected SpillableHashJoinExec after upgrade");
+        assert!(!has_sort, "expected pure SortExec nodes to be stripped");
         Ok(())
     }
 }
