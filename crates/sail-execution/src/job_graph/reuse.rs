@@ -387,6 +387,11 @@ fn collect_stage_defined_aliases(plan: &Arc<dyn ExecutionPlan>) -> HashSet<Strin
                     raw_source_cols.insert(field.name().clone());
                 }
             }
+            for field in ds.schema().fields() {
+                if is_sail_anonymous_alias(field.name()) {
+                    aliases.insert(field.name().clone());
+                }
+            }
         }
         if let Some(input) = node.downcast_ref::<StageInputExec<usize>>() {
             for field in input.schema().fields() {
@@ -2833,6 +2838,95 @@ mod tests {
             0
         );
 
+        Ok(())
+    }
+
+    #[test]
+    fn deduplicates_parquet_partial_agg_stages_with_projected_sail_aliases() -> ExecutionResult<()>
+    {
+        use datafusion::functions_aggregate::sum::sum_udaf;
+        use datafusion::physical_expr::aggregate::AggregateExprBuilder;
+        use datafusion::physical_plan::aggregates::PhysicalGroupBy;
+        use sail_common_datafusion::scan::ParquetScanMetadata;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("l_suppkey", DataType::Int64, false),
+            Field::new("l_extendedprice", DataType::Int64, false),
+        ]));
+
+        let make_branch = |k_alias: &str, v_alias: &str| -> ExecutionResult<Arc<dyn ExecutionPlan>> {
+            let pq = ParquetSource::new(Arc::clone(&schema));
+            let proj = ProjectionExprs::new(vec![
+                ProjectionExpr {
+                    expr: Arc::new(Column::new("l_suppkey", 0)),
+                    alias: k_alias.to_string(),
+                },
+                ProjectionExpr {
+                    expr: Arc::new(Column::new("l_extendedprice", 1)),
+                    alias: v_alias.to_string(),
+                },
+            ]);
+            let pq_fs = pq.try_pushdown_projection(&proj)?.unwrap();
+            let mut pf = PartitionedFile::new("lineitem.parquet".to_string(), 1024);
+            pf.extensions
+                .insert(ParquetScanMetadata { row_groups: vec![] });
+            let cfg = FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), pq_fs)
+                .with_file(pf)
+                .build();
+            let ds = DataSourceExec::from_data_source(cfg);
+            let ds_schema = ds.schema();
+            let aggr = Arc::new(
+                AggregateExprBuilder::new(
+                    sum_udaf(),
+                    vec![Arc::new(Column::new(v_alias, 1))],
+                )
+                .schema(Arc::clone(&ds_schema))
+                .alias(format!("sum({v_alias})"))
+                .build()?,
+            );
+            let partial: Arc<dyn ExecutionPlan> = Arc::new(AggregateExec::try_new(
+                AggregateMode::Partial,
+                PhysicalGroupBy::new_single(vec![(
+                    Arc::new(Column::new(k_alias, 0)) as Arc<dyn PhysicalExpr>,
+                    k_alias.to_string(),
+                )]),
+                vec![aggr],
+                vec![None],
+                ds,
+                ds_schema,
+            )?);
+            Ok(Arc::new(RepartitionExec::try_new(
+                partial,
+                Partitioning::Hash(vec![Arc::new(Column::new(k_alias, 0))], 4),
+            )?))
+        };
+
+        let left = make_branch("#29", "#32")?;
+        let right = make_branch("#9", "#12")?;
+        let join: Arc<dyn ExecutionPlan> = Arc::new(HashJoinExec::try_new(
+            left,
+            right,
+            vec![(
+                Arc::new(Column::new("#29", 0)),
+                Arc::new(Column::new("#9", 0)),
+            )],
+            None,
+            &JoinType::Inner,
+            None,
+            PartitionMode::Partitioned,
+            NullEquality::NullEqualsNothing,
+            false,
+        )?);
+        let expected_schema = join.schema();
+        let mut graph = JobGraph::try_new(join, storage_options())?;
+        let before = graph.stages().len();
+        let removed = graph.deduplicate_blocking_stages()?;
+        assert_eq!(
+            removed, 2,
+            "identical Parquet Partial Aggregate branches differing only by projected #aliases must deduplicate"
+        );
+        assert_eq!(graph.stages().len(), before - 2);
+        assert_eq!(graph.stages().last().unwrap().plan.schema(), expected_schema);
         Ok(())
     }
 }
