@@ -1269,11 +1269,12 @@
   type: number
   default: "0"
   description: |
-    When greater than 0, partitioned hash joins whose estimated build-side size in bytes
-    meets or exceeds this threshold are converted into spillable sort-merge joins.
-    Small broadcast (`CollectLeft`) joins are unaffected. Converting large joins to
-    sort-merge joins bounds memory usage via disk spilling, though it forgoes hash-join
-    optimizations such as dynamic filter pushdown.
+    Global build-side size threshold (in bytes) above which partitioned hash joins are
+    converted into spillable sort-merge joins. Small broadcast (`CollectLeft`) joins are
+    unaffected. When set to `0` (default), automatically derives a per-query threshold from
+    single-worker memory, per-worker task slots, `target_partitions`, and
+    `optimizer.enable_spillable_hash_join` (independent of cluster worker count). When
+    greater than `0`, acts as an explicit global build-side byte override.
   experimental: true
 
 - key: optimizer.broadcast_join_threshold_bytes

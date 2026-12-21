@@ -18,6 +18,7 @@ use datafusion::physical_optimizer::pushdown_sort::PushdownSort;
 use datafusion::physical_optimizer::topk_aggregation::TopKAggregation;
 use datafusion::physical_optimizer::topk_repartition::TopKRepartition;
 use datafusion::physical_optimizer::update_aggr_exprs::OptimizeAggregateOrder;
+pub use sail_common::config::SortMergeJoinThreshold;
 
 use crate::barrier::EnforceBarrierPartitioning;
 use crate::collect_left::RewriteCollectLeftHashJoin;
@@ -66,7 +67,7 @@ pub struct PhysicalOptimizerOptions {
     pub enable_join_reorder: bool,
     pub join_reorder: JoinReorderOptions,
     pub enable_spillable_hash_join: bool,
-    pub sort_merge_join_threshold_bytes: u64,
+    pub sort_merge_join_threshold: SortMergeJoinThreshold,
 }
 
 pub fn get_physical_optimizers(
@@ -84,9 +85,9 @@ pub fn get_physical_optimizers(
     }
     rules.push(Arc::new(JoinSelection::new()));
     rules.push(Arc::new(SelectSemiJoinBuildSide));
-    if options.sort_merge_join_threshold_bytes > 0 {
+    if options.sort_merge_join_threshold.is_enabled() {
         rules.push(Arc::new(
-            SelectLargeSortMergeJoin::new(options.sort_merge_join_threshold_bytes)
+            SelectLargeSortMergeJoin::with_threshold(options.sort_merge_join_threshold)
                 .with_skip_having_aggregates(options.enable_spillable_hash_join),
         ));
     }

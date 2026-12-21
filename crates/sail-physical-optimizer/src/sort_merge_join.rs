@@ -17,10 +17,11 @@ use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
 use log::debug;
+use sail_common::config::SortMergeJoinThreshold;
 
 /// Physical optimizer rule that converts partitioned [`HashJoinExec`] nodes whose
-/// estimated build-side byte size meets or exceeds `threshold_bytes` into spillable
-/// [`SortMergeJoinExec`] nodes.
+/// estimated build-side byte size meets or exceeds the resolved [`SortMergeJoinThreshold`]
+/// into spillable [`SortMergeJoinExec`] nodes.
 ///
 /// This runs after `JoinSelection` (so small broadcast `CollectLeft` joins are untouched
 /// and the smaller input has already been placed on the left build side) and before
@@ -28,7 +29,7 @@ use log::debug;
 /// `SortExec` operators are inserted automatically).
 #[derive(Debug, Clone)]
 pub struct SelectLargeSortMergeJoin {
-    threshold_bytes: u64,
+    threshold: SortMergeJoinThreshold,
     /// When `true` (safe when `SpillableHashJoinExec` is enabled as an OOM safety net), skip
     /// converting joins whose build side is a `HAVING`-filtered aggregate (`FilterExec` above
     /// `AggregateExec`), where static statistics cannot estimate post-aggregate selectivity.
@@ -36,9 +37,19 @@ pub struct SelectLargeSortMergeJoin {
 }
 
 impl SelectLargeSortMergeJoin {
+    #[cfg(test)]
     pub fn new(threshold_bytes: u64) -> Self {
+        let threshold = if threshold_bytes > 0 {
+            SortMergeJoinThreshold::Fixed(threshold_bytes)
+        } else {
+            SortMergeJoinThreshold::Disabled
+        };
+        Self::with_threshold(threshold)
+    }
+
+    pub fn with_threshold(threshold: SortMergeJoinThreshold) -> Self {
         Self {
-            threshold_bytes,
+            threshold,
             skip_having_aggregates: false,
         }
     }
@@ -95,13 +106,13 @@ impl PhysicalOptimizerRule for SelectLargeSortMergeJoin {
         plan: Arc<dyn ExecutionPlan>,
         config: &ConfigOptions,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        if self.threshold_bytes == 0
-            || config.execution.target_partitions <= 1
-            || !config.optimizer.repartition_joins
-        {
+        if config.execution.target_partitions <= 1 || !config.optimizer.repartition_joins {
             return Ok(plan);
         }
-        let threshold = self.threshold_bytes;
+        let threshold = self.threshold.resolve(config.execution.target_partitions);
+        if threshold == 0 {
+            return Ok(plan);
+        }
         let statistics = StatisticsContext::new_with_registry(crate::sail_statistics_registry());
         plan.transform_up(|node| {
             let Some(join) = node.downcast_ref::<HashJoinExec>() else {
@@ -590,7 +601,7 @@ mod tests {
 
         let mut smj_plan = build_plan()?;
         for rule in get_physical_optimizers(PhysicalOptimizerOptions {
-            sort_merge_join_threshold_bytes: 100_000,
+            sort_merge_join_threshold: SortMergeJoinThreshold::Fixed(100_000),
             ..Default::default()
         }) {
             smj_plan = rule.optimize(smj_plan, &cfg)?;
@@ -746,6 +757,111 @@ mod tests {
             filtered_input.schema(),
         )?) as Arc<dyn ExecutionPlan>;
         assert!(!has_filter_over_aggregate(&agg_over_filter));
+        Ok(())
+    }
+
+    #[test]
+    fn test_auto_threshold_scales_with_target_partitions_and_caps_at_worker_limit() -> Result<()> {
+        // 1 GiB per-worker memory, 8 slots, non-spillable:
+        // - P = 8  (P/S = 1): threshold = max(256 MiB, 1 GiB / 5 = 204.8 MiB) = 256 MiB
+        // - P = 64 (P/S = 8): threshold = min(1.6 GiB, 3 GiB) = 1.6 GiB
+        // - P = 10_000:       threshold = min(250 GiB, 3 GiB) = 3 GiB (capped for skew safety)
+        const GIB: usize = 1024 * 1024 * 1024;
+        let rule = SelectLargeSortMergeJoin::with_threshold(SortMergeJoinThreshold::Auto {
+            executor_memory_bytes: GIB as u64,
+            worker_task_slots: Some(8),
+            enable_spillable_hash_join: false,
+        });
+
+        // 1 GiB build side: >= 256 MiB at P=8 (SMJ), < 1.6 GiB at P=64 (stays HJ).
+        let medium_join = make_join(
+            Some(GIB),
+            Some(10 * GIB),
+            PartitionMode::Partitioned,
+            JoinType::Inner,
+            None,
+            None,
+            false,
+        );
+        let mut cfg_p8 = ConfigOptions::default();
+        cfg_p8.execution.target_partitions = 8;
+        let out_p8 = rule.optimize(Arc::clone(&medium_join), &cfg_p8)?;
+        assert!(
+            out_p8.downcast_ref::<SortMergeJoinExec>().is_some(),
+            "1 GiB build with P=8 (threshold 256 MiB) should convert to SMJ"
+        );
+
+        let mut cfg_p64 = ConfigOptions::default();
+        cfg_p64.execution.target_partitions = 64;
+        let out_p64 = rule.optimize(Arc::clone(&medium_join), &cfg_p64)?;
+        assert!(
+            out_p64.downcast_ref::<HashJoinExec>().is_some(),
+            "1 GiB build with P=64 (threshold 1.6 GiB) should stay HashJoinExec"
+        );
+
+        // 4 GiB build side exceeds the 3x worker-memory skew cap (3 GiB) even with P=10_000.
+        let skewed_join = make_join(
+            Some(4 * GIB),
+            Some(10 * GIB),
+            PartitionMode::Partitioned,
+            JoinType::Inner,
+            None,
+            None,
+            false,
+        );
+        let mut cfg_huge_p = ConfigOptions::default();
+        cfg_huge_p.execution.target_partitions = 10_000;
+        let out_huge_p = rule.optimize(skewed_join, &cfg_huge_p)?;
+        assert!(
+            out_huge_p.downcast_ref::<SortMergeJoinExec>().is_some(),
+            "4 GiB build must convert to SMJ due to 3x worker-memory cap even when P=10_000"
+        );
+
+        // Single-partition execution (`target_partitions <= 1`) skips Auto conversion.
+        let mut cfg_p1 = ConfigOptions::default();
+        cfg_p1.execution.target_partitions = 1;
+        let out_p1 = rule.optimize(Arc::clone(&medium_join), &cfg_p1)?;
+        assert!(out_p1.downcast_ref::<HashJoinExec>().is_some());
+
+        // Spillable Auto rule uses the higher 2x slot / 12x cap threshold:
+        // 1 GiB worker, 8 slots, P = 64 -> min(16 GiB, 12 GiB) = 12 GiB.
+        let spillable_rule = SelectLargeSortMergeJoin::with_threshold(SortMergeJoinThreshold::Auto {
+            executor_memory_bytes: GIB as u64,
+            worker_task_slots: Some(8),
+            enable_spillable_hash_join: true,
+        });
+        let join_10g = make_join(
+            Some(10 * GIB),
+            Some(20 * GIB),
+            PartitionMode::Partitioned,
+            JoinType::Inner,
+            None,
+            None,
+            false,
+        );
+        assert!(
+            spillable_rule
+                .optimize(join_10g, &cfg_p64)?
+                .downcast_ref::<HashJoinExec>()
+                .is_some(),
+            "10 GiB build < 12 GiB spillable cap should stay HashJoinExec"
+        );
+        let join_13g = make_join(
+            Some(13 * GIB),
+            Some(20 * GIB),
+            PartitionMode::Partitioned,
+            JoinType::Inner,
+            None,
+            None,
+            false,
+        );
+        assert!(
+            spillable_rule
+                .optimize(join_13g, &cfg_p64)?
+                .downcast_ref::<SortMergeJoinExec>()
+                .is_some(),
+            "13 GiB build >= 12 GiB spillable cap should convert to SMJ"
+        );
         Ok(())
     }
 }

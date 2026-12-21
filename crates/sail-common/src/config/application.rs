@@ -118,52 +118,35 @@ impl AppConfig {
         }
     }
 
-    /// Returns the aggregate cluster memory budget in bytes across all executors.
-    pub fn effective_cluster_memory_bytes(&self) -> u64 {
-        let executor_mem = self.effective_executor_memory_bytes();
-        match self.mode {
-            ExecutionMode::Local => executor_mem,
-            ExecutionMode::LocalCluster
-            | ExecutionMode::LocalProcessCluster
-            | ExecutionMode::KubernetesCluster => {
-                let workers = self
-                    .cluster
-                    .worker_max_count
-                    .max(self.cluster.worker_initial_count)
-                    .max(1) as u64;
-                executor_mem.saturating_mul(workers)
+    /// Returns the sort-merge join threshold strategy:
+    /// - When `optimizer.sort_merge_join_threshold_bytes > 0`, returns
+    ///   [`SortMergeJoinThreshold::Fixed`] (explicit global build-side byte override).
+    /// - When `0` (default), returns [`SortMergeJoinThreshold::Auto`] anchored on single-worker
+    ///   memory ([`Self::effective_executor_memory_bytes`]) and per-worker concurrency, completely
+    ///   independent of `worker_max_count` / aggregate cluster capacity.
+    pub fn sort_merge_join_threshold(&self) -> SortMergeJoinThreshold {
+        if self.optimizer.sort_merge_join_threshold_bytes > 0 {
+            SortMergeJoinThreshold::Fixed(self.optimizer.sort_merge_join_threshold_bytes)
+        } else {
+            let worker_task_slots = match self.mode {
+                ExecutionMode::Local => None,
+                ExecutionMode::LocalCluster
+                | ExecutionMode::LocalProcessCluster
+                | ExecutionMode::KubernetesCluster => Some(self.cluster.worker_task_slots),
+            };
+            SortMergeJoinThreshold::Auto {
+                executor_memory_bytes: self.effective_executor_memory_bytes(),
+                worker_task_slots,
+                enable_spillable_hash_join: self.optimizer.enable_spillable_hash_join,
             }
         }
     }
 
-    /// Returns the effective threshold (in bytes) above which large partitioned hash joins
-    /// automatically switch to spillable `SortMergeJoinExec`.
-    ///
-    /// When `optimizer.sort_merge_join_threshold_bytes > 0`, respects the explicit override;
-    /// when `0` (default):
-    /// - If `optimizer.enable_spillable_hash_join` is enabled, derives
-    ///   `SPILLABLE_HJ_AUTO_SMJ_MEMORY_MULTIPLIER ×` [`Self::effective_cluster_memory_bytes`]
-    ///   (with a 256 MiB floor) so moderate-large joins stay on `SpillableHashJoinExec` without
-    ///   paying O(N log N) external sort overhead when runtime filters or `HAVING` shrink the
-    ///   build side, while truly gigantic unpruned joins (which would require multi-level
-    ///   recursive Grace Hash Join spill) still use external `SortMergeJoinExec`.
-    /// - Otherwise (non-spillable `HashJoinExec`), conservatively derives 25% of
-    ///   [`Self::effective_cluster_memory_bytes`] (with a 256 MiB floor) to prevent OOM.
-    pub fn effective_sort_merge_join_threshold_bytes(&self) -> u64 {
-        const MIN_AUTO_SMJ_THRESHOLD_BYTES: u64 = 256 * 1024 * 1024;
-        /// Empirically tuned on 1 TB TPC-H SF1000 (4×8 GiB FairSpillPool): keeps Q9 (47–78 GiB
-        /// builds, -6.7%) and Q18 (-31.5%) on `SpillableHashJoinExec` while keeping gigantic
-        /// unpruned builds like Q21 (~180 GiB) on external `SortMergeJoinExec`.
-        const SPILLABLE_HJ_AUTO_SMJ_MEMORY_MULTIPLIER: u64 = 3;
-        if self.optimizer.sort_merge_join_threshold_bytes > 0 {
-            self.optimizer.sort_merge_join_threshold_bytes
-        } else if self.optimizer.enable_spillable_hash_join {
-            self.effective_cluster_memory_bytes()
-                .saturating_mul(SPILLABLE_HJ_AUTO_SMJ_MEMORY_MULTIPLIER)
-                .max(MIN_AUTO_SMJ_THRESHOLD_BYTES)
-        } else {
-            (self.effective_cluster_memory_bytes() / 4).max(MIN_AUTO_SMJ_THRESHOLD_BYTES)
-        }
+    /// Resolves the effective threshold (in bytes) above which large partitioned hash joins
+    /// automatically switch to spillable `SortMergeJoinExec` for a query with
+    /// `target_partitions` partitions.
+    pub fn effective_sort_merge_join_threshold_bytes(&self, target_partitions: usize) -> u64 {
+        self.sort_merge_join_threshold().resolve(target_partitions)
     }
 
     /// Returns `(max_total_bytes, max_entry_bytes)` for a worker-level in-memory cache
@@ -179,6 +162,98 @@ impl AppConfig {
         let max_total = raw_total.clamp(MIN_CACHE_TOTAL_BYTES, MAX_CACHE_TOTAL_BYTES);
         let max_entry = (max_total / 4).max(MIN_CACHE_ENTRY_BYTES);
         (max_total, max_entry)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SortMergeJoinThreshold {
+    /// Do not convert partitioned `HashJoinExec` to `SortMergeJoinExec`.
+    #[default]
+    Disabled,
+    /// Explicit global build-side byte threshold configured by the user.
+    Fixed(u64),
+    /// Automatically derived per query from single-worker memory (`M`), per-worker
+    /// concurrency (`S`), and the query's `target_partitions` (`P`):
+    ///
+    /// `threshold = max(floor, M * min(alpha * P / S, c_max))`
+    ///
+    /// This depends only on per-worker machine capacity (never `worker_max_count` /
+    /// aggregate cluster capacity), so multi-tenant and autoscaling clusters cannot
+    /// overestimate per-job memory.
+    Auto {
+        executor_memory_bytes: u64,
+        /// `Some(slots)` in distributed modes; `None` in `Local` mode (where all `P`
+        /// partitions run concurrently inside one `MemoryPool`, so `S = P`).
+        worker_task_slots: Option<usize>,
+        enable_spillable_hash_join: bool,
+    },
+}
+
+impl SortMergeJoinThreshold {
+    /// Resolves the effective global build-side threshold in bytes for a query with
+    /// `target_partitions` partitions. Returns `0` when disabled.
+    pub fn resolve(self, target_partitions: usize) -> u64 {
+        const MAX_FLOOR_BYTES: u64 = 256 * 1024 * 1024;
+        match self {
+            Self::Disabled => 0,
+            Self::Fixed(bytes) => bytes,
+            Self::Auto {
+                executor_memory_bytes,
+                worker_task_slots,
+                enable_spillable_hash_join,
+            } => {
+                if executor_memory_bytes == 0 {
+                    // Preserve the conservative floor even if executor memory is unknown/zero
+                    // so non-spillable `HashJoinExec` never silently loses its OOM safety net.
+                    return MAX_FLOOR_BYTES;
+                }
+                let p = target_partitions.max(1) as u128;
+                // Cap distributed concurrency at `P` so inflating `worker_task_slots` for wide
+                // UNION queries never makes a distributed cluster more conservative than local mode.
+                let s = match worker_task_slots {
+                    Some(slots) => slots.max(1).min(target_partitions.max(1)) as u128,
+                    None => p,
+                };
+                let m = executor_memory_bytes as u128;
+                // Floor is at most 25% of single-worker memory so tiny test containers don't get
+                // a 256 MiB floor larger than their own RAM (for M <= 1.25 GiB with P/S = 1 and
+                // non-spillable mode, this M/4 floor intentionally dominates M/5).
+                let floor = (MAX_FLOOR_BYTES as u128).min(m / 4);
+                let (per_slot_global, cap_global) = if enable_spillable_hash_join {
+                    // Spillable (Grace Hash Join):
+                    // - alpha = 2: raw build <= 2x slot RAM => ~5x slot RAM hash table (~2.5x
+                    //   Arrow expansion), which is a cheap 1-pass Grace spill.
+                    // - c_max = 12: assumes up to ~10% hot-key skew (1.2x worker RAM raw =>
+                    //   ~3x worker RAM HT), avoiding multi-level recursive spill.
+                    (
+                        m.saturating_mul(2).saturating_mul(p) / s,
+                        m.saturating_mul(12),
+                    )
+                } else {
+                    // Non-spillable (`HashJoinExec`):
+                    // - alpha = 1/5: raw build <= 0.2x slot RAM => ~0.5x slot RAM hash table
+                    //   after ~2.5x Arrow expansion.
+                    // - c_max = 3: assumes up to ~10% hot-key skew (0.3x worker RAM raw =>
+                    //   ~0.75x worker RAM HT), surviving via shared worker MemoryPool slack.
+                    (
+                        m.saturating_mul(p) / s.saturating_mul(5),
+                        m.saturating_mul(3),
+                    )
+                };
+                per_slot_global
+                    .min(cap_global)
+                    .max(floor)
+                    .min(u64::MAX as u128) as u64
+            }
+        }
+    }
+
+    pub fn is_enabled(self) -> bool {
+        match self {
+            Self::Disabled => false,
+            Self::Fixed(bytes) => bytes > 0,
+            Self::Auto { .. } => true,
+        }
     }
 }
 
@@ -1456,47 +1531,110 @@ mod tests {
     }
 
     #[test]
-    fn auto_memory_budgets_scale_with_memory_pool_and_cluster_size()
+    fn auto_memory_budgets_scale_with_memory_pool_and_worker_capacity()
     -> Result<(), Box<dyn std::error::Error>> {
         use super::{ExecutionMode, FairMemoryPoolConfig, MemoryPoolConfig};
+
+        const GIB: u64 = 1024 * 1024 * 1024;
+        const MIB: u64 = 1024 * 1024;
 
         let mut config = AppConfig::load()?;
         config.mode = ExecutionMode::LocalProcessCluster;
         config.cluster.worker_initial_count = 4;
         config.cluster.worker_max_count = 4;
+        config.cluster.worker_task_slots = 8;
         config.runtime.memory_pool = MemoryPoolConfig::Fair(FairMemoryPoolConfig {
-            max_size: 8 * 1024 * 1024 * 1024, // 8 GiB per worker -> 32 GiB cluster
+            max_size: (8 * GIB) as usize, // 8 GiB per worker
         });
         config.optimizer.sort_merge_join_threshold_bytes = 0;
 
-        assert_eq!(
-            config.effective_executor_memory_bytes(),
-            8 * 1024 * 1024 * 1024
-        );
-        assert_eq!(
-            config.effective_cluster_memory_bytes(),
-            32 * 1024 * 1024 * 1024
-        );
-        // With SpillableHashJoin enabled (default), auto SMJ threshold = 3x 32 GiB = 96 GiB.
+        assert_eq!(config.effective_executor_memory_bytes(), 8 * GIB);
+
+        // Distributed 4 workers, 8 GiB/worker, 8 slots, P=64 -> P/S = 8:
+        // - Spillable: min(2 * 8 * 8 GiB = 128 GiB, 12 * 8 GiB = 96 GiB) = 96 GiB.
         config.optimizer.enable_spillable_hash_join = true;
-        assert_eq!(
-            config.effective_sort_merge_join_threshold_bytes(),
-            96 * 1024 * 1024 * 1024
-        );
-        // Without SpillableHashJoin, conservative auto SMJ threshold = 25% of 32 GiB = 8 GiB.
+        assert_eq!(config.effective_sort_merge_join_threshold_bytes(64), 96 * GIB);
+        // - Non-spillable: min(8 * 8 / 5 = 12.8 GiB, 3 * 8 GiB = 24 GiB) = 12.8 GiB.
         config.optimizer.enable_spillable_hash_join = false;
         assert_eq!(
-            config.effective_sort_merge_join_threshold_bytes(),
-            8 * 1024 * 1024 * 1024
+            config.effective_sort_merge_join_threshold_bytes(64),
+            (8 * GIB * 64) / (8 * 5)
         );
-        // Explicit override takes precedence.
-        config.optimizer.sort_merge_join_threshold_bytes = 12 * 1024 * 1024 * 1024;
+
+        // Regression: scaling `worker_max_count` from 4 to 100 (multi-tenant / autoscaling
+        // cluster) MUST NOT inflate the per-job threshold.
+        config.cluster.worker_max_count = 100;
         assert_eq!(
-            config.effective_sort_merge_join_threshold_bytes(),
-            12 * 1024 * 1024 * 1024
+            config.effective_sort_merge_join_threshold_bytes(64),
+            (8 * GIB * 64) / (8 * 5)
+        );
+        config.optimizer.enable_spillable_hash_join = true;
+        assert_eq!(config.effective_sort_merge_join_threshold_bytes(64), 96 * GIB);
+
+        // Misconfigured huge `target_partitions = 10_000` is capped by per-worker skew cap:
+        // 12x M (spillable) and 3x M (non-spillable).
+        assert_eq!(
+            config.effective_sort_merge_join_threshold_bytes(10_000),
+            96 * GIB
+        );
+        config.optimizer.enable_spillable_hash_join = false;
+        assert_eq!(
+            config.effective_sort_merge_join_threshold_bytes(10_000),
+            24 * GIB
+        );
+
+        // Inflated `worker_task_slots = 256` (> P=64, e.g. for wide UNION ALL) caps S at P,
+        // so P/S = 1 instead of collapsing below local mode.
+        config.cluster.worker_task_slots = 256;
+        assert_eq!(
+            config.effective_sort_merge_join_threshold_bytes(64),
+            (8 * GIB) / 5
+        );
+        config.optimizer.enable_spillable_hash_join = true;
+        assert_eq!(config.effective_sort_merge_join_threshold_bytes(64), 16 * GIB);
+
+        // Local mode: all P partitions share one MemoryPool concurrently (S = P -> P/S = 1).
+        config.mode = ExecutionMode::Local;
+        config.cluster.worker_task_slots = 8;
+        assert_eq!(config.effective_sort_merge_join_threshold_bytes(64), 16 * GIB);
+        config.optimizer.enable_spillable_hash_join = false;
+        assert_eq!(
+            config.effective_sort_merge_join_threshold_bytes(64),
+            (8 * GIB) / 5
+        );
+
+        // Tiny container (M = 64 MiB): floor clamps to min(256 MiB, M/4) = 16 MiB.
+        config.runtime.memory_pool = MemoryPoolConfig::Fair(FairMemoryPoolConfig {
+            max_size: (64 * MIB) as usize,
+        });
+        assert_eq!(config.effective_sort_merge_join_threshold_bytes(4), 16 * MIB);
+
+        // Disabled, Fixed(0), and Auto with M = 0 edge cases.
+        use super::SortMergeJoinThreshold;
+        assert!(!SortMergeJoinThreshold::Disabled.is_enabled());
+        assert_eq!(SortMergeJoinThreshold::Disabled.resolve(64), 0);
+        assert!(!SortMergeJoinThreshold::Fixed(0).is_enabled());
+        assert_eq!(SortMergeJoinThreshold::Fixed(0).resolve(64), 0);
+        let zero_mem_auto = SortMergeJoinThreshold::Auto {
+            executor_memory_bytes: 0,
+            worker_task_slots: Some(8),
+            enable_spillable_hash_join: false,
+        };
+        assert!(zero_mem_auto.is_enabled());
+        assert_eq!(zero_mem_auto.resolve(64), 256 * MIB);
+
+        // Explicit override takes precedence regardless of mode, slots, or target_partitions.
+        config.optimizer.sort_merge_join_threshold_bytes = 12 * GIB;
+        assert_eq!(config.effective_sort_merge_join_threshold_bytes(64), 12 * GIB);
+        assert_eq!(
+            config.effective_sort_merge_join_threshold_bytes(10_000),
+            12 * GIB
         );
 
         // Worker cache budget = 5% of 8 GiB = 409.6 MiB total, 25% per entry.
+        config.runtime.memory_pool = MemoryPoolConfig::Fair(FairMemoryPoolConfig {
+            max_size: (8 * GIB) as usize,
+        });
         let (total, entry) = config.effective_worker_cache_budget();
         let expected_total = ((8u128 * 1024 * 1024 * 1024) * 5 / 100) as usize;
         assert_eq!(total, expected_total);

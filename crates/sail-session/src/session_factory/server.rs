@@ -227,9 +227,7 @@ impl ServerSessionFactory {
             .with_physical_optimizer_rules(get_physical_optimizers(PhysicalOptimizerOptions {
                 enable_join_reorder: self.config.optimizer.enable_join_reorder,
                 enable_spillable_hash_join: self.config.optimizer.enable_spillable_hash_join,
-                sort_merge_join_threshold_bytes: self
-                    .config
-                    .effective_sort_merge_join_threshold_bytes(),
+                sort_merge_join_threshold: self.config.sort_merge_join_threshold(),
                 ..Default::default()
             }))
             .with_statistics_registry(sail_statistics_registry())
