@@ -849,10 +849,12 @@ fn trace_column_to_stage_input(
                     col_idx = child_col;
                     continue;
                 }
-                // `LeftSemi` / `LeftAnti` output columns strictly from `left`; filtering `left`
-                // on a column before the semi/anti join is semantically identical to filtering
-                // after (e.g. TPC-H Q21: `supplier('ARGENTINA')` prunes `l1` before `l1 ⋉ l2`).
-                if matches!(*hj.join_type(), JoinType::LeftSemi | JoinType::LeftAnti) {
+                // `Left` / `LeftSemi` / `LeftAnti`: filtering the preserved `left` side before
+                // the join on a column from `left` is semantically identical to filtering after.
+                if matches!(
+                    *hj.join_type(),
+                    JoinType::Left | JoinType::LeftSemi | JoinType::LeftAnti
+                ) {
                     let pre_proj = match hj.projection.as_deref() {
                         Some(proj) => *proj.get(col_idx)?,
                         None => col_idx,
@@ -860,6 +862,33 @@ fn trace_column_to_stage_input(
                     if pre_proj < hj.left().schema().fields().len() {
                         plan = hj.left();
                         col_idx = pre_proj;
+                        continue;
+                    }
+                }
+                // `Right` / `RightSemi` / `RightAnti`: filtering the preserved `right` side
+                // before the join on a column from `right` is semantically identical to filtering
+                // after (e.g. TPC-DS Q78: `date_dim(2001)` prunes `store_sales`/`catalog_sales`/
+                // `web_sales` BEFORE the `returns ⟖ sales` outer join and shuffle).
+                if matches!(
+                    *hj.join_type(),
+                    JoinType::Right | JoinType::RightSemi | JoinType::RightAnti
+                ) {
+                    let pre_proj = match hj.projection.as_deref() {
+                        Some(proj) => *proj.get(col_idx)?,
+                        None => col_idx,
+                    };
+                    let right_idx = if *hj.join_type() == JoinType::Right {
+                        let left_cols = hj.left().schema().fields().len();
+                        if pre_proj < left_cols {
+                            return None;
+                        }
+                        pre_proj - left_cols
+                    } else {
+                        pre_proj
+                    };
+                    if right_idx < hj.right().schema().fields().len() {
+                        plan = hj.right();
+                        col_idx = right_idx;
                         continue;
                     }
                 }
@@ -877,7 +906,10 @@ fn trace_column_to_stage_input(
                     col_idx = child_col;
                     continue;
                 }
-                if matches!(smj.join_type, JoinType::LeftSemi | JoinType::LeftAnti) {
+                if matches!(
+                    smj.join_type,
+                    JoinType::Left | JoinType::LeftSemi | JoinType::LeftAnti
+                ) {
                     let pre_proj = match smj.projection.as_deref() {
                         Some(proj) => *proj.get(col_idx)?,
                         None => col_idx,
@@ -888,10 +920,39 @@ fn trace_column_to_stage_input(
                         continue;
                     }
                 }
+                if matches!(
+                    smj.join_type,
+                    JoinType::Right | JoinType::RightSemi | JoinType::RightAnti
+                ) {
+                    let pre_proj = match smj.projection.as_deref() {
+                        Some(proj) => *proj.get(col_idx)?,
+                        None => col_idx,
+                    };
+                    let right_idx = if smj.join_type == JoinType::Right {
+                        let left_cols = smj.left.schema().fields().len();
+                        if pre_proj < left_cols {
+                            return None;
+                        }
+                        pre_proj - left_cols
+                    } else {
+                        pre_proj
+                    };
+                    if right_idx < smj.right.schema().fields().len() {
+                        plan = &smj.right;
+                        col_idx = right_idx;
+                        continue;
+                    }
+                }
             }
         }
+        if let Some(filter) = plan.downcast_ref::<FilterExec>() {
+            if let Some(proj) = filter.projection() {
+                col_idx = *proj.get(col_idx)?;
+            }
+            plan = filter.input();
+            continue;
+        }
         if plan.downcast_ref::<CoalescePartitionsExec>().is_some()
-            || plan.downcast_ref::<FilterExec>().is_some()
             || plan.downcast_ref::<RepartitionExec>().is_some()
             || plan.downcast_ref::<SortExec>().is_some()
             || plan.downcast_ref::<RuntimeFilterCollectExec>().is_some()
@@ -5449,6 +5510,125 @@ mod tests {
         assert!(
             !edges_filtered.is_empty(),
             "filtered build must still plan cross-stage Bloom filter"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn blocking_semi_join_pushes_bloom_filter_through_right_outer_join_and_projected_filter()
+    -> ExecutionResult<()> {
+        use datafusion::datasource::listing::PartitionedFile;
+        use datafusion::datasource::object_store::ObjectStoreUrl;
+        use datafusion::datasource::physical_plan::FileScanConfigBuilder;
+        use datafusion::physical_plan::Partitioning;
+        use datafusion::physical_plan::joins::PartitionMode;
+
+        // Mirrors TPC-DS Q78: `date_dim(d_year = 2001)` ⋈ `Filter(ret_id IS NULL, projection=[...])`
+        //   -> `RightOuterJoin(returns, sales)` — Bloom filter must trace through both the
+        // projected `FilterExec` and the preserved `right` side of `RightOuterJoin` into `sales`.
+        let date_schema = Arc::new(Schema::new(vec![Field::new(
+            "d_date_sk",
+            DataType::Int64,
+            false,
+        )]));
+        let ret_schema = Arc::new(Schema::new(vec![Field::new(
+            "ret_key",
+            DataType::Int64,
+            true,
+        )]));
+        let sales_schema = Arc::new(Schema::new(vec![
+            Field::new("s_key", DataType::Int64, false),
+            Field::new("s_date_sk", DataType::Int64, false),
+        ]));
+
+        let date_pq = ParquetSource::new(Arc::clone(&date_schema)).with_predicate(Arc::new(
+            BinaryExpr::new(
+                Arc::new(Column::new("d_date_sk", 0)),
+                Operator::Gt,
+                lit(0i64),
+            ),
+        ));
+        let date_cfg =
+            FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), Arc::new(date_pq))
+                .with_file(PartitionedFile::new("date.parquet".to_string(), 1024))
+                .build();
+        let date_repart: Arc<dyn ExecutionPlan> = Arc::new(RepartitionExec::try_new(
+            DataSourceExec::from_data_source(date_cfg),
+            Partitioning::Hash(vec![Arc::new(Column::new("d_date_sk", 0))], 2),
+        )?);
+
+        let ret_cfg = FileScanConfigBuilder::new(
+            ObjectStoreUrl::local_filesystem(),
+            Arc::new(ParquetSource::new(Arc::clone(&ret_schema))),
+        )
+        .with_file(PartitionedFile::new("returns.parquet".to_string(), 4096))
+        .build();
+        let ret_repart: Arc<dyn ExecutionPlan> = Arc::new(RepartitionExec::try_new(
+            DataSourceExec::from_data_source(ret_cfg),
+            Partitioning::Hash(vec![Arc::new(Column::new("ret_key", 0))], 2),
+        )?);
+
+        let sales_cfg = FileScanConfigBuilder::new(
+            ObjectStoreUrl::local_filesystem(),
+            Arc::new(ParquetSource::new(Arc::clone(&sales_schema))),
+        )
+        .with_file(PartitionedFile::new(
+            "sales.parquet".to_string(),
+            1024 * 1024,
+        ))
+        .build();
+        let sales_repart: Arc<dyn ExecutionPlan> = Arc::new(RepartitionExec::try_new(
+            DataSourceExec::from_data_source(sales_cfg),
+            Partitioning::Hash(vec![Arc::new(Column::new("s_key", 0))], 2),
+        )?);
+
+        // RightOuterJoin(returns [col 0], sales [col 1 = s_key, col 2 = s_date_sk])
+        let outer: Arc<dyn ExecutionPlan> = Arc::new(HashJoinExec::try_new(
+            ret_repart,
+            sales_repart,
+            vec![(
+                Arc::new(Column::new("ret_key", 0)),
+                Arc::new(Column::new("s_key", 0)),
+            )],
+            None,
+            &JoinType::Right,
+            None,
+            PartitionMode::Partitioned,
+            NullEquality::NullEqualsNothing,
+            false,
+        )?);
+        // Projected FilterExec dropping `ret_key` (col 0) so `s_date_sk` shifts from col 2 -> col 1.
+        let filtered_outer: Arc<dyn ExecutionPlan> = Arc::new(
+            FilterExec::try_new(
+                Arc::new(BinaryExpr::new(
+                    Arc::new(Column::new("s_date_sk", 2)),
+                    Operator::Gt,
+                    lit(0i64),
+                )),
+                outer,
+            )?
+            .with_projection(Some(vec![1, 2]))?,
+        );
+        let top_join: Arc<dyn ExecutionPlan> = Arc::new(HashJoinExec::try_new(
+            date_repart,
+            filtered_outer,
+            vec![(
+                Arc::new(Column::new("d_date_sk", 0)),
+                Arc::new(Column::new("s_date_sk", 1)),
+            )],
+            None,
+            &JoinType::Inner,
+            None,
+            PartitionMode::Partitioned,
+            NullEquality::NullEqualsNothing,
+            false,
+        )?);
+
+        let mut graph = JobGraph::try_new(top_join, blocking_storage_graph_options())?;
+        let edges = plan_blocking_semi_join_filters(&mut graph, 1024);
+        assert!(
+            !edges.is_empty(),
+            "expected date_dim Bloom filter pushed through projected FilterExec + RightOuterJoin into sales"
         );
         Ok(())
     }
