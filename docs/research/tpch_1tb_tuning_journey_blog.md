@@ -17,7 +17,7 @@
 1. **敌人一：内存失控（OOM）**。分布式引擎把一条 SQL 拆成几十个并发任务（Task），同一台机器上同时跑着几十路排序、哈希表、网络/磁盘缓冲。只要任何一环“偷偷吃内存不记账”，或者哈希表装不下却不会写磁盘，Linux 内核的 OOM Killer 就会直接把整个 Worker 进程一刀秒杀。
 2. **敌人二：无效 I/O 与放大（Shuffle / Read Amplification）**。大数据查询 80% 的时间不是花在算加减乘除，而是花在**把几十亿行本来匹配不上的废数据读出来、序列化、写磁盘、跨网络洗牌（Shuffle）、排完序，最后再扔掉 99%**。
 
-我们的 1 TB 调优长征，就是围绕打倒这两个敌人展开的六幕实战。
+我们的 1 TB 调优长征，就是围绕打倒这两个敌人展开的八幕实战。
 
 ---
 
@@ -199,25 +199,90 @@ Sail 原本在每个 Task 启动前有一段“巡检改写”代码，专门沿
 
 ---
 
-## 尾声：1 TB 终极成绩单与 5 条硬核调优心法
+## 第七幕：向物理磁盘极限冲锋——“消除二次扫表”与“打破包装层魔咒”
 
-经过这六幕环环相扣的实战演进，在 **4 Worker × 256 Slots、64 GiB 物理内存硬限、0 Swap、零手工 SMJ 阈值**下，Sail 交出了 **1 TB TPC-H SF1000 全量 22/22（100% 通过，全线跑进 267 秒内！）** 的硬核成绩单：
+压进 267 秒之后，我们并没有停手，而是把显微镜对准了剩余 Top-5 重型查询（`q18`、`q15`、`q17`、`q9`、`q21`）的 Stage 级剖析，结果又挖出了一整批价值数百秒的深层冗余：
 
-| 明星查询 | 初始状态 | 最终耗时 *(含 Late Mat)* | 累计提升 | 关键破局技术 |
+### 7.1 `q18` 再腰斩（192.7s → 112.3s）：凭什么把 60 亿行 `lineitem` 扫两遍？
+`q18` 虽然已经从 600s 超时压进了 192 秒，可打开 Stage 图一看还是吓了一跳：**400+ GiB 的 60 亿行 `lineitem` 竟然被完整扫描了两遍！**
+- 第一遍：在 `IN (SELECT l_orderkey FROM lineitem GROUP BY l_orderkey HAVING SUM(l_quantity) > 313)` 子查询里扫了 60 亿行，算出每个订单的总数量；
+- 第二遍：主查询为了在 `SELECT` 里输出同一个 `SUM(l_quantity)`，又把 60 亿行 `lineitem` 重新扫了一遍！
+
+针对 `q18`，我们连续打出三记组合拳：
+1. **利用 Parquet RowGroup 互不重叠直接折叠两阶段聚合（`192s → 179s`）**：Parquet 文件的元数据里记录着每个 RowGroup 的 `[min, max]` 边界。如果各分区的 `l_orderkey` 区间互不重叠，说明同一个订单的所有明细都在同一个分片里——直接在本地一步做完 `GROUP BY + HAVING`，彻底省掉 60 亿行的跨网络 Shuffle！同时给稀疏 Bloom Filter 加上**无损对折压缩（`shrink_to_fit`）**，减少网络广播开销。
+2. **`ReuseSemiJoinAggregate` 直接删掉外层二次扫表（`179s → 117s`，单招狂省 62 秒！）**：既然 `LeftSemi` 子查询已经把每个命中订单的 `SUM(l_quantity)` 算好了，我们直接新增逻辑优化规则，把 `LeftSemi` 改写成 `Inner Join`，把预聚合列原样透传给外层 `Aggregate`，**整棵外层 60 亿行 `lineitem` 扫描直接从计划树里消失！**
+   - *(跨模型审查惊险排雷)*：Claude Opus 5.5 审查时敏锐指出——如果外层对另一张表（如 `orders`）写了 `COUNT(*)` 或 `SUM(o_totalprice)`，消除 1:N 连接会改变行数倍数导致结果出错！我们立刻加上铁律：外层不引用被消除表的聚合只允许倍数不敏感的 `MIN`/`MAX`/`DISTINCT`，并严格校验 `TableSource` 身份与 `Decimal128` 精度，彻底堵死语义漏洞。
+3. **跳过超大未过滤表的无用 Bloom Filter（`117s → 109s`）**：如果 Build 侧是一张 >64 MiB / >100 万行的未过滤大表，建出来的布隆过滤器必然饱和失效，直接跳过不建，省掉无意义的串行等待与探测开销。
+
+### 7.2 同一张表，一份落盘数据大家一起吃：`q15` 腰斩（`196.8s → 99.9s`）、`q17` / `q21` 各省 65s
+在 Storage Shuffle 模式下，上游落盘的中间文件会保留到整个 Job 结束，天然就像一张**“公共自助餐桌”**——可此前 `JobGraph` 对 SQL 里重复出现的 CTE 或同表子查询，都会傻傻地重扫、重洗牌一遍！
+- **精确 Stage 复用（`pr/reuse-blocking-shuffle-stage`，对标 Spark `ReuseExchange`）**：给每个确定性 Blocking Stage 生成结构化签名，结构完全一致的直接共享同一份落盘输出，消费者侧只插一个极轻量的重命名投影。
+  - *(精彩排雷)*：上线后发现 `q15` 的两个一模一样的 `revenue` CTE 居然没合上！一查发现 Sail 给 `DataSourceExec` 投影生成的内部匿名列名叫 `#16`、`#26`，每次引用编号都不一样，导致签名对不上。补上 `DataSourceExec` 匿名别名归一化后，**`q15` 直接从 `196.8s` 砸到 `99.9s`（-49.2%，1.97×）**！
+- **包含关系合并与局部聚合复用**：`q21` 里 `l1`/`l2`/`l3` 都在扫同一张 60 亿行 `lineitem` 且过滤条件呈包含关系，合并成一次扫盘直省 **64.8s**；`q17` 的 `Partial + FinalPartitioned` 聚合直接复用已按 `l_partkey` 分区的 Parquet Blocking Shuffle，再省 **65s**。
+
+### 7.3 给 Shuffle 集装箱“瘦身”：`PushDownProjectionExpressionsThroughJoin`（`q9` `278s → 254s`）
+`q9` 在 Join 上方才计算 `amount = l_extendedprice * (1 - l_discount) - ps_supplycost * l_quantity` 和 `EXTRACT(YEAR FROM o_orderdate)`——相当于把 4 个沉重的 `Decimal128` 列原封不动拖过 Shuffle 和 Join，到了终点才合成 1 个数字。
+我们新增 `PushDownProjectionExpressionsThroughJoin` 逻辑规则：凡是安全、确定、不抛错、且能**严格减宽列数（如 4 列压成 1 列）或把日期压成低基数年份整数便于 Zstd 压缩**的标量表达式，全部提前下推到 Join 下方算完再洗牌（并经跨模型审查拦截可能抛错的 `CAST(utf8 AS INT)` 窄化/字符串强转，仅放行无损数值拓宽）。`q9` 立竿见影再砍 **24 秒**！
+
+### 7.4 治本不治标：打破“透明包装层”魔咒（`EnsureCooperative` 后置）
+一路调优下来，我们反复遇到同一个令人抓狂的现象：一条优化规则逻辑完全正确，却死活匹配不上执行计划——掀开一看，原来 DataFusion 在算子中间悄悄包了一层透明的 `CooperativeExec`（协作式让出 CPU 的包装节点），把原本相邻的父子算子硬生生隔开了！
+
+与其在几十条规则里到处打补丁“手动穿透 `CooperativeExec`”，我们干脆做了个彻底的架构清理（`pr/defer-ensure-cooperative`）：**把 `EnsureCooperative` 的包装推迟到所有自定义物理优化规则全部跑完之后（以及 Worker 执行任务前）统一包裹**——从此前面每一条物理优化规则看到的都是干净纯粹的算子树！
+
+### 7.5 触碰硬件天花板
+做到这里，我们顺手测了一下 GCP 宿主机的磁盘物理上限：这块 4 TB PersistentDisk 的顺序读带宽被平台限死在 **~245 MB/s**。此时 1 TB TPC-H（`LTO=on`）最重的 5 条查询已经全部压到 **`q15=103.5s`、`q17=108.3s`、`q18=112.3s`、`q9=275.0s`、`q21=293.9s`**——单表 400+ GiB 的扫描时间几乎已经顶到了物理磁盘读带宽的理论下限！
+
+---
+
+## 第八幕：杀回 TPC-DS SF100——等值约束传导 + 外连接穿透，总耗时再砍 21.7%！
+
+1 TB TPC-H 撞到磁盘物理天花板后，我们把火力转回 **TPC-DS SF100 全量 99 条复杂分析查询**。当时开启全部优化后的 `LTO=on` 总耗时为 **`532.09s`**（几何平均 `2.44s`）。
+
+把最慢的几条查询拉出来一解剖，**`q78` (`33.6s`)** 和 **`q80` (`27.4s`)** 立刻暴露了两个极具普遍性的“外连接盲区”：
+1. **等值连接的常量约束没“传话”**：SQL 里明明写着 `ss_sold_date_sk = sr_returned_date_sk` 且左表限定了 `ss_sold_date_sk BETWEEN 2451545 AND 2451910`，但优化器只过滤了左表，**压根没把这条日期范围推导给右表**——右边的 `store_returns` 只能老老实实全表扫几十年的数据！
+2. **Bloom Filter 一撞到 `LEFT JOIN` 就掉头离开**：分布式动态过滤器沿着算子树向上追溯源头表时，遇到外连接就直接放弃。其实数学上，**外连接的“保留侧”（比如 `LeftJoin` 的左表）提前做半连接过滤与在 Join 后过滤完全等价**；此外还修补了 `FilterExec::projection()` 导致的列索引偏移。
+
+于是我们祭出收官双响炮：
+- **逻辑层（`pr/infer-join-filters`）**：对标 Spark Catalyst 的 `InferFiltersFromConstraints`，实现 `InferEquijoinConstantFilters` 规则——在 `Inner` / `Left` / `Right` / `LeftSemi` / `RightSemi` 等值连接间自动传导常量、范围（`BETWEEN` / `<` / `>`）与 `IN (...)` 列表谓词，再交由 `PushDownFilter` 一路推到 Parquet 扫描。严守外连接方向（`Left` 只由左推右、`Right` 只由右推左、`Full` 与 `NullEqualsNull` 严禁推导），并经 Claude Opus 5.5 审查补齐 `Sort`/`Repartition`/`Limit`/`Distinct` 透传、`Union` 交集（防止与 `PushDownFilter` 互相推来推去导致固定点不收敛）及 `IN` 列表长度上限保护。
+- **执行层**：打通 `dynamic_filter` 穿透外连接保留侧与 `FilterExec` 投影重映射。
+
+**重跑 `LTO=on` TPC-DS SF100 全量 99 / 99（0 行数偏差）——结果堪称核爆级收官**：
+- **总耗时**：**`532.09s` → `416.68s`（净省 115.41s / -21.7% / 1.28×）**！
+- **几何平均（Geomean）**：**`2442.2ms` → `1984.0ms`（-18.8%，首次跌破 2 秒大关！）**
+- **单条查询暴击榜**：
+  - **`q80`**：`27.37s` → **`3.53s`**（**7.76× 提速！**）
+  - **`q40`**：`5.29s` → **`0.62s`**（**8.52× 提速！**）
+  - **`q78`**：`33.58s` → **`12.89s`**（**2.60× 提速！**）
+  - **`q25`**：`7.04s` → **`2.24s`**（**3.14× 提速！**）
+  - **`q68`**：`4.57s` → **`1.67s`**（**2.73× 提速！**）
+  - **`q82`**：`4.29s` → **`1.71s`**（**2.51× 提速！**）
+  - **`q17`**：`36.64s` → **`23.19s`**（**1.58× 提速！**）
+  - **`q23`**：`44.84s` → **`35.03s`**（**1.28× 提速！**）
+
+最后我们又检查了剩余最慢的 Top-3：`q23` (`35.0s`，两条语句各已触发 6 个 Stage 复用)、`q50` (`34.5s`)、`q67` (`33.4s`，8 列 `ROLLUP` 将 5,700 万行展开 9× 成 5.13 亿行纯计算)——执行计划均已近乎最优，没有任何漏掉的剪枝或重复扫表。至此，从 1 TB TPC-H 到 TPC-DS 99q 的所有高价值优化已全部收官。
+
+---
+
+## 尾声：终极成绩单与 6 条硬核调优心法
+
+经过这八幕环环相扣的实战演进，在 **4 Worker、物理内存硬限 + 0 Swap、零手工 SMJ 阈值**下，Sail 交出了这份终极成绩单：
+
+| 明星查询 / 套件 | 初始状态 | 最终耗时 | 累计提升 | 关键破局技术 |
 | :--- | ---: | ---: | :--- | :--- |
-| **`q18`** | **600s 超时** | **`192.7 s`** | **超时 → 3 分钟（省 >407s）** | `PushLeftSemiLeftAntiThroughJoin` + `HAVING` 免 SMJ 豁免 |
-| **`q3`** | **600s 超时** | **`185.0 s`** | **超时 → 3 分钟** | 跨 Blocking Bloom Filter + `ParquetSource` 延迟物化 + `await_on_eof` |
-| **`q8`** | 537.8 s | **`178.4 s`** | **3.01×（写盘 -97%）** | 跨 Blocking Split-Block Bloom Filter + `ParquetSource` 延迟物化 |
-| **`q5`** | 485.1 s | **`150.5 s`** | **3.22×（写盘 -76%）** | Multipart 流式 Shuffle + 跨 Blocking Bloom Filter + 延迟物化 |
-| **`q9`** | 537.2 s *(单机 80G OOM)* | **`255.6 s`** | **2.10×（峰值内存降 >10×）** | `SpillableHashJoinExec` + 传递 Bloom 剪枝 `partsupp` + 延迟物化 |
-| **`q17`** | 230.0 s | **`101.2 s`** | **2.27×（-56.0%）** | Bloom Filter 穿透 `GROUP BY` 聚合 + `ParquetSource` 延迟物化 |
-| **`q6`** | 97.9 s | **`80.4 s`** | **-17.9%** | `parquet.pushdown_filters` + `reorder_filters` 延迟物化 |
-| **`q21`** | 279.6 s | **`266.7 s`** | **-12.9 s** | Bloom Filter 穿透 `LeftSemiJoin` 25× 剪枝 `l1` |
-| **TPC-DS SF100 (99q)** | 92/99 (`q14` 死锁) | **99 / 99（0 偏差）** | **总耗时再降 8.5%** | 死锁修复 + Broadcast Cache + Shared Build + 选择性半连接下推 |
+| **TPC-H 1TB `q18`** | **600s 超时** | **`112.3 s`** *(LTO)* | **超时 → 不到 2 分钟（省 >487s）** | `PushLeftSemiLeftAntiThroughJoin` + `ReuseSemiJoinAggregate` + RowGroup 折叠聚合 |
+| **TPC-H 1TB `q15`** | 196.8 s | **`99.9 s`** | **1.97×（-49.2%）** | 分布式 Blocking Stage 复用 + `DataSourceExec` 匿名别名归一化 |
+| **TPC-H 1TB `q3`** | **600s 超时** | **`185.0 s`** | **超时 → 3 分钟** | 跨 Blocking Bloom Filter + `ParquetSource` 延迟物化 + `await_on_eof` |
+| **TPC-H 1TB `q8`** | 537.8 s | **`178.4 s`** | **3.01×（写盘 -97%）** | 跨 Blocking Split-Block Bloom Filter + `ParquetSource` 延迟物化 |
+| **TPC-H 1TB `q5`** | 485.1 s | **`150.5 s`** | **3.22×（写盘 -76%）** | Multipart 流式 Shuffle + 跨 Blocking Bloom Filter + 延迟物化 |
+| **TPC-H 1TB `q9`** | 537.2 s *(单机 80G OOM)* | **`253.7 s`** | **2.12×（峰值内存降 >10×）** | `SpillableHashJoinExec` + 传递 Bloom + `PushDownProjectionExpressionsThroughJoin` |
+| **TPC-H 1TB `q17`** | 230.0 s | **`101.2 s`** | **2.27×（-56.0%）** | Bloom 穿透 `GROUP BY` + 延迟物化 + Blocking Shuffle 局部聚合复用 |
+| **TPC-H 1TB `q21`** | 307.4 s | **`242.6 s`** | **-64.8 s（已逼近磁盘极限）** | 包含关系 Parquet Stage 合并 + Bloom 穿透 `LeftSemiJoin` |
+| **TPC-DS SF100 (99q)** | 92/99 (`q14` 死锁) / 585s | **99/99 · `416.68 s`** *(LTO)* | **再砍 21.7%，geomean 1.98s** | `InferEquijoinConstantFilters` + 外连接 Bloom 穿透（`q80` 7.76× / `q40` 8.52× / `q78` 2.60×） |
 
-回望整段旅程，真正能跨引擎迁移的，其实是这 **5 条工程心法**：
-1. **先抓计划图，永远不要猜瓶颈**：15 秒抓一份 `JobGraph`，比盲调三天参数更有用——`q18` 悬顶的半连接、`q9` 漏剪枝的 47 GiB `partsupp`、`q17` 隔着聚合的 60 亿行扫描，全是在计划图里一眼看穿的。
+回望整段旅程，真正能跨引擎迁移的，其实是这 **6 条工程心法**：
+1. **先抓计划图，永远不要猜瓶颈**：15 秒抓一份 `JobGraph`，比盲调三天参数更有用——`q18` 悬顶的半连接与二次扫表、`q9` 漏剪枝的 47 GiB `partsupp`、`q80`/`q78` 外连接漏传的日期范围，全是在计划图里一眼看穿的。
 2. **任何优化都有“反作用面”，必须用大套基准做负向检验**：没有 TPC-DS 99q，我们抓不到 `q16`/`q94`/`q95` 的自连接下推回退；没有跑完 `q21`，我们抓不到反向 Bloom 串行化 `orders` 和 180 GiB Build 侧 2 级 Grace Spill 的代价边界。
 3. **把“保命机制”和“提速机制”解耦**：用 `SpillableHashJoinExec` 和 `MemoryPool` 记账兜住 OOM 底线，优化器才能放开手脚追求极致性能，而不必为了怕死而处处保守排序。
-4. **尽量消灭魔数，让系统感知自己的运行环境**：用户永远不知道该填 `2 GiB` 还是 `20 GiB`；读 cgroup / `MemoryPool` 自动推导预算，才是面向生产环境的正确姿势。
-5. **用流式与共享对抗放大**：写端 5 MiB Multipart + 读端零拷贝 `StreamDecoder` 治“单流放大”，Worker 级 Broadcast Cache + Shared Hash Build 治“多任务并发放大”，Bloom Filter 治“全表扫描放大”——三层放大逐一击破，1 TB 数据也能在 64 GiB 内存里优雅起舞。
+4. **尽量消灭魔数与透明包装干扰**：用单 Worker 内存自动推导阈值代替拍脑袋魔数；把 `EnsureCooperative` 这类透明包装算子推迟到优化流水线末尾，从根源上消除规则失配。
+5. **用流式与共享对抗放大**：写端 5 MiB Multipart + 读端零拷贝 `StreamDecoder` 治“单流放大”，Worker 级 Broadcast Cache + Shared Hash Build 治“多任务并发放大”，Blocking Stage 复用治“重复扫表放大”，Bloom Filter + 等值约束传导治“全表扫描放大”——四层放大逐一击破，1 TB 数据也能在 64 GiB 内存里优雅起舞。
+6. **用跨模型对抗审查守住优化器的语义红线**：性能规则里最致命的不是慢，而是“默默算错”。每次落地新规则都用独立模型逐行找茬，先后拦截了 1:N 聚合消除的 `COUNT(*)` 倍数陷阱、可能抛错的 `CAST` 下推、嵌套 Schema 下 Parquet 列索引错位、以及 `Union`/`Sort` 固定点不收敛——**快且绝对正确，才是查询优化器的尊严。**
