@@ -68,22 +68,27 @@ SQL / Spark Connect 请求
 
 ---
 
-## 全景状态总览（更新至 2026-12-21）
+## 全景状态总览（更新至 2026-12-22）
 
 | 编号 | 主题 | 状态 | 分支 / Commit / PR | 改动规模 |
 |---|---|---|---|---|
 | **1** | Storage Shuffle 写缓冲纳入 `MemoryPool` | **已发 PR（CI 全绿 + Copilot 🟢 Approval）** | `lakehq/sail#3323` (`10fbc61`) | 1 file, `+326 / -29` |
-| **2** | Storage Shuffle 流式读写（Multipart + `StreamDecoder`） | **已发 PR + 三模型瘦身并 force-push** | `lakehq/sail#3360` (`f7218211`) | 1 file, `+1005 / -105` |
-| **3** | Worker 级 Storage Broadcast Cache | **已发 PR + 三模型瘦身并 force-push** | `lakehq/sail#3375` (`0ab6e00f`) | 5 files, `+571 / -5` |
-| **4** | `PushLeftSemiLeftAntiThroughJoin`（攻克 SF1000 Q18） | **已发 PR + 本地新增 `PushDownFilter` 顺序修复待 push** | `lakehq/sail#3376` (`ee521b93` 本地增量) | 17 files（本次 `+64`） |
-| **5** | 超大 Partitioned Join 自动切 SMJ（`SelectLargeSortMergeJoin`） | **已发 PR（三模型瘦身）** | `lakehq/sail#3381` (`03231f0c`) | 5 files, `+653` |
-| **6** | `SpillableHashJoinExec`：可落盘 Grace Hash Join + SMJ 倾斜兜底 | **已发 PR（三模型瘦身）** | `lakehq/sail#3382` (`e8e6f108`) | 11 files, `+1751` |
-| **7** | Worker 级共享 `PreparedHashJoinBuild` | **已发 PR（三模型瘦身）** | `lakehq/sail#3383` (`6a9b3591`) | 20 files, `+1072 / -9` |
-| **8** | `join_reorder` 支持 `SortMergeJoinExec` | **已发 PR（三模型瘦身）** | `lakehq/sail#3384` (`d40e29b7`) | 3 files, `+443 / -132` |
-| **9** | **分布式 CTE/子查询 Blocking Stage 复用** | **三模型复核修复 + 瘦身就绪，待确认发 PR** | `pr/reuse-blocking-shuffle-stage` (`1b7aaad2`) | 3 files, `+1036 / -3` |
-| **10** | **单 Worker 内存自动推导 SMJ 阈值（Hybrid Option C）** | **三模型复核修复 + 瘦身就绪（依赖 #3381）** | `pr/auto-smj-threshold` (`d0579e28`) | 5 files, `+292 / -27` |
-| **11** | 跨 Blocking Shuffle 分布式 Semi-Join Bloom Filter + `ParquetSource` 下推 + Min/Max 剪枝 | **保留在 `dev`**（6,300+ 行底座，待与上游对齐 RFC） | `ca34e670` → `a05ec43c` → `8624c127` → `5741cb3d` | SF1000 `q5 -43%`/`q8 -65%`/`q17 -52.6%`/`q21 -26.7s` |
-| **12** | AQE 运行时自适配（`SMJ ↔ HJ` 双向切换 + Build/Probe 翻转 + `SMJ → BHJ` + 槽位封顶） | **保留在 `dev`**（2,945 行 `adaptive.rs` 底座，待与上游对齐 RFC） | `9206e334` → `4ade70ac` → `5741cb3d` → `6932928e` | TPC-DS 99q `-21.9%`；Q18 Stage 8 `4.5 GB → 345 KB` |
+| **2** | Storage Shuffle 流式读写（Multipart + `StreamDecoder`） | **已发 PR（三模型瘦身，CI 全绿）** | `lakehq/sail#3360` (`f7218211`) | 1 file, `+1005 / -105` |
+| **3** | Worker 级 Storage Broadcast Cache | **已发 PR（三模型瘦身，CI 全绿）** | `lakehq/sail#3375` (`0ab6e00f`) | 5 files, `+571 / -5` |
+| **4** | `PushLeftSemiLeftAntiThroughJoin`（攻克 SF1000 Q18） | **已发 PR（16/16 CI 全绿）** | `lakehq/sail#3376` (`ce76a69d`) | 17 files（含全量 snapshot 刷新） |
+| **5** | 超大 Partitioned Join 自动切 SMJ（`SelectLargeSortMergeJoin`） | **已发 PR（三模型瘦身，CI 全绿）** | `lakehq/sail#3381` (`03231f0c`) | 5 files, `+653` |
+| **6** | `SpillableHashJoinExec`：可落盘 Grace Hash Join + SMJ 倾斜兜底 | **已发 PR（三模型瘦身，CI 全绿）** | `lakehq/sail#3382` (`a7d2301d`) | 11 files, `+1751` |
+| **7** | Worker 级共享 `PreparedHashJoinBuild` | **已发 PR（三模型瘦身，CI 全绿）** | `lakehq/sail#3383` (`6a9b3591`) | 20 files, `+1072 / -9` |
+| **8** | `join_reorder` 支持 `SortMergeJoinExec` | **已发 PR（三模型瘦身，CI 全绿）** | `lakehq/sail#3384` (`d40e29b7`) | 3 files, `+443 / -132` |
+| **9** | **分布式 CTE/子查询 Blocking Stage 复用（含 Q15 匿名别名修复）** | **本地独立分支就绪（未 push）** | `pr/reuse-blocking-shuffle-stage` (`948ba9e4`) | Q15 `196.8s → 99.9s` (**1.97×**) |
+| **10** | **`ReuseSemiJoinAggregate` 消除自连接重扫** | **Claude 复核加固，本地独立分支就绪（未 push）** | `pr/reuse-semi-join-aggregate` (`c16b8ec0`) | Q18 `179.2s → 117.1s` (**-62.1s**) |
+| **11** | **`PushDownProjectionExpressionsThroughJoin` 减宽/降基数下推** | **Claude 复核加固，本地独立分支就绪（未 push）** | `pr/push-down-projection-expr` (`83445cd1`) | Q9 `277.9s → 253.7s` (**-24.2s**) |
+| **12** | **`InferEquijoinConstantFilters` 等值连接常量过滤推导** | **Claude 复核加固，本地独立分支就绪（未 push）** | `pr/infer-join-filters` (`99748a9a`) | 2 files, `+574`；TPC-DS 99q `532s → 417s` |
+| **13** | **小表字符串等值选择性估计** | **本地独立分支就绪（未 push）** | `pr/small-table-string-selectivity` (`1dc17ce2`) | 改善小维度表 Join 顺序选择 |
+| **14** | **延迟 `EnsureCooperative` 至物理优化末尾** | **本地独立分支就绪（未 push）** | `pr/defer-ensure-cooperative` (`abd25459`) | 避免包装层阻断物理规则匹配 |
+| **15** | **单 Worker 内存自动推导 SMJ 阈值（Hybrid Option C）** | **三模型复核就绪（依赖 #3381，未 push）** | `pr/auto-smj-threshold` (`d0579e28`) | 5 files, `+292 / -27` |
+| **16** | 跨 Blocking Shuffle 分布式 Semi-Join Bloom Filter + `ParquetSource` 下推 + 外连接穿透 | **保留在 `dev`**（含 `21e942f2` 外连接保留侧穿透） | `ca34e670` → `a05ec43c` → `06bceecd` → `21e942f2` | SF1000 `q17 -52.6%`；TPC-DS `q80 7.76×` / `q78 2.60×` |
+| **17** | AQE 运行时自适配（`SMJ ↔ HJ` 双向切换 + Build/Probe 翻转 + `SMJ → BHJ` + 槽位封顶） | **保留在 `dev`**（2,945 行 `adaptive.rs` 底座，待与上游对齐 RFC） | `9206e334` → `4ade70ac` → `5741cb3d` → `6932928e` | TPC-DS 99q `-21.9%`；Q18 Stage 8 `4.5 GB → 345 KB` |
 
 ### 上游可提交性分级（维护者视角需求体检）
 
@@ -1548,8 +1553,8 @@ AppConfig::effective_cluster_memory_bytes()
 - **PR Title**：`perf: add worker-level broadcast cache for replicated storage shuffle streams`
 - **PR Description**：在 Worker 内为 replicated（广播）Storage Shuffle 流新增基于单调 `u64` generation ID 的并发单飞缓存（消除 `Arc` 循环引用及陈旧失败误删问题），避免同 Worker 上 64 个并发 Task 对同一广播流重复发起 `LIST/GET` 和重复解码。
 
-#### A4. PR #3376 — `PushLeftSemiLeftAntiThroughJoin`（已推 `PushDownFilter` 顺序修复 + 全量 snapshot 刷新）
-- **PR 链接**：`https://github.com/lakehq/sail/pull/3376` | **最新 Commit**：`git show e75ef02e`（含 `ee521b93` 顺序修复 + `20f77ad8` + `e75ef02e` `_dev/spark` snapshot 刷新，已 push） | **依赖**：独立
+#### A4. PR #3376 — `PushLeftSemiLeftAntiThroughJoin`（16/16 CI ALL GREEN）
+- **PR 链接**：`https://github.com/lakehq/sail/pull/3376` | **最新 Commit**：`git show ce76a69d`（含 `PushDownFilter` 顺序修复 + `_dev/spark` 与 Spark 4.3 `scalar_subquery.yaml` 全量 snapshot 刷新，16/16 CI 全绿） | **依赖**：独立
 - **PR Title**：`perf: add PushLeftSemiLeftAntiThroughJoin logical optimizer rule`
 - **PR Description**：对标 Spark Catalyst 经典规则，将只引用 Join 单侧列的 `LeftSemi`/`LeftAnti` 下推到目标子表，把 1 TB TPC-H Q18 从 600s 超时拉进 281s。增量更新将规则调整到 `PushDownFilter` 之后执行，确保选择性维度过滤先下推到扫描节点，并同步刷新了 `spark/` 与 `_dev/spark/` 全部 plan snapshot。
 
@@ -1575,7 +1580,7 @@ AppConfig::effective_cluster_memory_bytes()
 
 ---
 
-### B. 新增已复核瘦身、待确认发 PR（4 个本地独立/堆叠分支，均未 push）
+### B. 新增已复核瘦身、待确认发 PR（7 个本地独立/堆叠分支，均未 push）
 
 #### B1. `pr/reuse-blocking-shuffle-stage` — 分布式 CTE / 子查询相同 Blocking Stage 复用（含 Q15 `DataSourceExec` 别名修复）
 - **分支 / Commit**：`pr/reuse-blocking-shuffle-stage` (`git show 0824d8ef` + `git show 948ba9e4`) | **依赖**：完全独立（基于 `upstream/main`）
@@ -1608,28 +1613,76 @@ AppConfig::effective_cluster_memory_bytes()
   - **严谨性保护（经 Claude Opus 5.5 交叉 review 加固）**：拦截可能抛错的窄化/字符串 `Cast`（如 `CAST(utf8 AS INT)`）、除法/取模、共享列及歧义/未解析列。
   - **验证**：1 TB TPC-H SF1000 **`q9` 从 `277.9s` 降至 `253.7s`（-24.2s）**；`sail-logical-optimizer` 126/126 全绿 + `clippy` 0 警告。
 
+#### B5. `pr/infer-join-filters` — `InferEquijoinConstantFilters` 等值连接常量过滤推导（攻克 TPC-DS `q80` / `q78` / `q40` / `q25`）
+- **分支 / Commit**：`pr/infer-join-filters` (`git show 99748a9a`) | **依赖**：完全独立（基于 `upstream/main`）
+- **PR Title（英文）**：`perf: add InferEquijoinConstantFilters logical optimizer rule`
+- **PR Description（中文，英文版对应提交）**：
+  - **做什么**：对标 Spark Catalyst `InferFiltersFromConstraints`，当 `Inner` / `Left` / `Right` / `LeftSemi` / `RightSemi` 等值连接（`a = b`）的一侧存在常量/范围/列表谓词（`=`, `<`, `<=`, `>`, `>=`, `BETWEEN`, `IN (...)`）且对侧尚未覆盖相同约束时，自动向对侧注入等价 `Filter`（再由 `PushDownFilter` 下推到 Parquet 扫描与外连接保留侧）。
+  - **严谨性保护（经 Claude Opus 5.5 交叉 review 加固）**：严格遵守外连接语义（`Left` 仅由左推右、`Right` 仅由右推左、`Full` 与 `NullEqualsNull` 禁止推导）；补齐 `Sort` / `Repartition` / `Limit` / `Distinct` 透传与 `Union` 交集，彻底消除固定点不收敛风险；增加 `MAX_INFERRED_IN_LIST_LEN` 上限保护；注册在 `PushLeftSemiLeftAntiThroughJoin` 之后满足规则顺序不变量。
+  - **验证**：`sail-logical-optimizer` **129/129 全绿 + `clippy` 0 警告**；叠加 `dev` 外连接保留侧 Bloom Filter 穿透后，TPC-DS SF100 全量 99/99（`LTO=on`）总耗时从 **`532.09s` 降至 `416.68s`（-115.41s / -21.7%）**，几何平均 **`2442.2ms → 1984.0ms`（-18.8%）**，0 行数偏差。
+
+#### B6. `pr/small-table-string-selectivity` — 小表字符串等值选择性估计
+- **分支 / Commit**：`pr/small-table-string-selectivity` (`git show 1dc17ce2`) | **依赖**：完全独立（基于 `upstream/main`）
+- **PR Title（英文）**：`perf: estimate equality selectivity on small string dimension tables`
+- **PR Description（中文，英文版对应提交）**：改善低基数/小维度表上字符串等值谓词（如 `n_name = 'ARGENTINA'`）的基数估算，让 `JoinReorder` 与 `JoinSelection` 更准确地把过滤后的小维度表排到最内层做 Build 侧。
+
+#### B7. `pr/defer-ensure-cooperative` — 延迟 `EnsureCooperative` 至物理优化末尾
+- **分支 / Commit**：`pr/defer-ensure-cooperative` (`git show abd25459`) | **依赖**：完全独立（基于 `upstream/main`）
+- **PR Title（英文）**：`perf: defer EnsureCooperative wrapping until the end of physical optimization`
+- **PR Description（中文，英文版对应提交）**：将 DataFusion 透明包装算子 `CooperativeExec` 的插入延迟到所有自定义物理优化规则完成之后，彻底消除透明包装节点阻断上游规则模式匹配的问题。
+
+---
+
+### C. 最新全量基准实测汇总（2026-12-22，`dev` @ `2c69f459`）
+
+#### C1. TPC-DS SF100 全量 99/99（`LTO=on`，4 Worker × 128 Slots，`FairSpillPool=8 GiB/worker`，0 行数偏差）
+- **上一轮 `LTO=on`（含 Stage 复用 + Bloom Filter + AQE）**：`99/99 PASS`，总耗时 **`532.09s`**，geomean **`2442.2ms`**
+- **本轮 `LTO=on`（新增 `InferEquijoinConstantFilters` + 外连接保留侧 Bloom Filter 穿透）**：`99/99 PASS`，总耗时 **`416.68s`（-115.41s / -21.7% / 1.28×）**，geomean **`1984.0ms`（-18.8%，首次跌破 2 秒！）**
+
+| Query | 之前 (`LTO=on`) | 现在 (`LTO=on`) | 提速 |
+| :--- | ---: | ---: | ---: |
+| **q80** | 27.37 s | **3.53 s** | **-23.85 s (7.76×)** |
+| **q40** | 5.29 s | **0.62 s** | **-4.67 s (8.52×)** |
+| **q78** | 33.58 s | **12.89 s** | **-20.69 s (2.60×)** |
+| **q25** | 7.04 s | **2.24 s** | **-4.80 s (3.14×)** |
+| **q68** | 4.57 s | **1.67 s** | **-2.90 s (2.73×)** |
+| **q82** | 4.29 s | **1.71 s** | **-2.58 s (2.51×)** |
+| **q18** | 3.02 s | **1.27 s** | **-1.75 s (2.38×)** |
+| **q22** | 11.25 s | **5.85 s** | **-5.40 s (1.92×)** |
+| **q17** | 36.64 s | **23.19 s** | **-13.45 s (1.58×)** |
+| **q23** | 44.84 s | **35.03 s** | **-9.81 s (1.28×)** |
+
+- **剩余 Top-3 最慢查询剖析**：`q23` (`35.03s`，2 条语句各触发 6 个 Stage 复用)、`q50` (`34.45s`)、`q67` (`33.42s`，8 列 `ROLLUP` 9× 展开 57M→513M 行)，均已无遗漏的裁剪或重复扫描。
+
+#### C2. 1 TB TPC-H SF1000（4 Worker，`MemoryMax=64G` + `MemorySwapMax=0`）
+- **全量 22/22（`LTO=off`）**：**22/22 PASS, 0 failed**，总耗时 **`~2879.6s`**（含 Q15 `196.8s → 99.9s` 修复）。
+- **Top-5 重型查询（`LTO=on`）**：**5/5 PASS**，合计 **`893.01s`**——`q15=103.5s`、`q17=108.3s`、`q18=112.3s`、`q9=275.0s`、`q21=293.9s`（已逼近宿主机 PersistentDisk ~245 MB/s 物理读带宽极限）。
+
 ---
 
 ## 第五部分：终端审阅 Diff 命令速查
 
 ```bash
-# 已发 PR（#3323/#3360/#3375/#3381/#3382/#3383/#3384 均已全绿，#3376 最新 snapshot CI 运行中）
+# 已发 PR（8/8 全部 CI ALL GREEN）
 git show 10fbc61   # PR #3323: Storage Shuffle 写缓冲纳入 MemoryPool
 git show f7218211  # PR #3360: Storage Shuffle 流式读写 (Multipart + StreamDecoder)
 git show 0ab6e00f  # PR #3375: Worker 级 Storage Broadcast Cache
-git show e75ef02e  # PR #3376: PushLeftSemiLeftAntiThroughJoin（含 PushDownFilter 顺序修复 + _dev/spark snapshot）
+git show ce76a69d  # PR #3376: PushLeftSemiLeftAntiThroughJoin（含 PushDownFilter 顺序修复 + 全量 snapshot，16/16 CI 全绿）
 git show 03231f0c  # PR #3381: SelectLargeSortMergeJoin
 git show a7d2301d  # PR #3382: SpillableHashJoinExec (Grace Hash Join + SMJ 倾斜兜底)
 git show 6a9b3591  # PR #3383: Worker 级共享 PreparedHashJoinBuild
 git show d40e29b7  # PR #3384: join_reorder 支持 SortMergeJoinExec
 
-# 本地已交叉复核就绪、待确认发 PR（均未 push）
+# 本地已交叉复核就绪、待确认发 PR（7 个分支，均未 push）
 git show 948ba9e4  # pr/reuse-blocking-shuffle-stage: 分布式 CTE/子查询 Blocking Stage 复用 + Q15 别名修复（独立）
-git show d0579e28  # pr/auto-smj-threshold: 单 Worker 内存自动推导 SMJ 阈值（依赖 #3381）
 git show c16b8ec0  # pr/reuse-semi-join-aggregate: 复用 LeftSemi 聚合消除自连接重扫（独立，Q18 -62s）
 git show 83445cd1  # pr/push-down-projection-expr: 减宽/降基数投影表达式下推 Join 下方（独立，Q9 -24s）
+git show 99748a9a  # pr/infer-join-filters: InferEquijoinConstantFilters 等值连接常量过滤推导（独立，TPC-DS 99q -21.7%）
+git show 1dc17ce2  # pr/small-table-string-selectivity: 小表字符串等值选择性估计（独立）
+git show abd25459  # pr/defer-ensure-cooperative: 延迟 EnsureCooperative 至物理优化末尾（独立）
+git show d0579e28  # pr/auto-smj-threshold: 单 Worker 内存自动推导 SMJ 阈值（依赖 #3381）
 
-# dev 上最新优化 commit（含 1 TB TPC-H 22/22 全量通关 2879.6s LTO=off）
+# dev 上最新优化 commit（HEAD 2c69f459）
 git show 5c1d9415  # 合并包含关系 Parquet Blocking Stage（Q21 307.4s -> 242.6s）+ 小表等值选择性
 git show 08c18119  # 延迟 EnsureCooperative 到物理优化末尾 / Worker 任务执行前
 git show 03ed6177  # 不重叠 RowGroup 折叠 HAVING 聚合 + 稀疏 Bloom Filter 无损对折（Q18 257.5s -> 179.2s）
@@ -1639,4 +1692,6 @@ git show bf547b5a  # PushDownProjectionExpressionsThroughJoin（Q9 277.9s -> 253
 git show d46236b4  # 复用匹配 Parquet Blocking Shuffle 消除 Partial+FinalPartitioned 重扫（Q17 175.0s -> 109.4s）
 git show 5c9a9a0f  # 修复 DataSourceExec 匿名别名收集（Q15 196.8s -> 99.9s）
 git show 616ee442  # Claude Opus 5.5 交叉 review 边界 bug 加固（全量单测 + clippy 0 警告）
+git show 21e942f2  # InferEquijoinConstantFilters + 外连接保留侧 Bloom Filter 穿透 + FilterExec 投影重映射
+git show 2c69f459  # Claude Opus 5.5 交叉 review 加固 InferEquijoinConstantFilters（129/129 单测 + 0 clippy 警告）
 ```
