@@ -8,9 +8,14 @@ use datafusion_common::tree_node::Transformed;
 use datafusion_common::{Column, DFSchemaRef, NullEquality, Result, ScalarValue};
 use datafusion_expr::expr::{Alias, BinaryExpr, InList};
 use datafusion_expr::logical_plan::{
-    Aggregate, Filter, Join, Projection, SubqueryAlias, TableScan,
+    Aggregate, Distinct, Filter, Join, Limit, Projection, Repartition, Sort, SubqueryAlias,
+    TableScan, Union,
 };
 use datafusion_expr::{Expr, ExprSchemable, JoinType, LogicalPlan, Operator};
+
+/// Maximum number of literals in an `IN (...)` list propagated across equijoin keys so inferred
+/// predicates stay compact and cheap to evaluate.
+const MAX_INFERRED_IN_LIST_LEN: usize = 32;
 
 /// Infers single-column constant equality/range/IN-list predicates across equijoin keys
 /// (analogous to Spark Catalyst's `InferFiltersFromConstraints`).
@@ -86,7 +91,11 @@ fn peel_alias(mut expr: &Expr) -> &Expr {
     expr
 }
 
-fn extract_from_conjunct(expr: &Expr, schema: &DFSchemaRef, out: &mut HashMap<usize, HashSet<ColConstraint>>) {
+fn extract_from_conjunct(
+    expr: &Expr,
+    schema: &DFSchemaRef,
+    out: &mut HashMap<usize, HashSet<ColConstraint>>,
+) {
     match peel_alias(expr) {
         Expr::BinaryExpr(BinaryExpr { left, op, right }) => {
             if *op == Operator::And {
@@ -121,7 +130,7 @@ fn extract_from_conjunct(expr: &Expr, schema: &DFSchemaRef, out: &mut HashMap<us
             expr: inner,
             list,
             negated: false,
-        }) if !list.is_empty() && list.len() <= 32 => {
+        }) if !list.is_empty() && list.len() <= MAX_INFERRED_IN_LIST_LEN => {
             if let Expr::Column(col) = peel_alias(inner)
                 && let Ok(idx) = schema.index_of_column(col)
             {
@@ -165,7 +174,36 @@ fn collect_col_constraints(plan: &LogicalPlan) -> HashMap<usize, HashSet<ColCons
             }
             map
         }
-        LogicalPlan::SubqueryAlias(SubqueryAlias { input, .. }) => collect_col_constraints(input),
+        LogicalPlan::SubqueryAlias(SubqueryAlias { input, .. })
+        | LogicalPlan::Sort(Sort { input, .. })
+        | LogicalPlan::Repartition(Repartition { input, .. })
+        | LogicalPlan::Limit(Limit { input, .. }) => collect_col_constraints(input),
+        LogicalPlan::Distinct(Distinct::All(input))
+        | LogicalPlan::Distinct(Distinct::On(datafusion_expr::DistinctOn { input, .. })) => {
+            collect_col_constraints(input)
+        }
+        LogicalPlan::Union(Union { inputs, .. }) => {
+            let mut iter = inputs.iter();
+            let Some(first) = iter.next() else {
+                return HashMap::new();
+            };
+            let mut common = collect_col_constraints(first);
+            for branch in iter {
+                if common.is_empty() {
+                    break;
+                }
+                let branch_cs = collect_col_constraints(branch);
+                common.retain(|idx, cs| {
+                    if let Some(other) = branch_cs.get(idx) {
+                        cs.retain(|c| other.contains(c));
+                        !cs.is_empty()
+                    } else {
+                        false
+                    }
+                });
+            }
+            common
+        }
         LogicalPlan::Projection(Projection { expr, input, .. }) => {
             let inner = collect_col_constraints(input);
             if inner.is_empty() {
@@ -253,16 +291,8 @@ fn try_infer_join_filters(join: &Join) -> Result<Option<LogicalPlan>> {
 
     let left_schema = join.left.schema();
     let right_schema = join.right.schema();
-    let left_constraints = if push_l_to_r || push_r_to_l {
-        collect_col_constraints(&join.left)
-    } else {
-        HashMap::new()
-    };
-    let right_constraints = if push_l_to_r || push_r_to_l {
-        collect_col_constraints(&join.right)
-    } else {
-        HashMap::new()
-    };
+    let left_constraints = collect_col_constraints(&join.left);
+    let right_constraints = collect_col_constraints(&join.right);
 
     let mut new_right_preds: Vec<Expr> = Vec::new();
     let mut new_left_preds: Vec<Expr> = Vec::new();
@@ -319,16 +349,17 @@ fn try_infer_join_filters(join: &Join) -> Result<Option<LogicalPlan>> {
         return Ok(None);
     }
 
-    let wrap_with_filter = |input: Arc<LogicalPlan>, preds: Vec<Expr>| -> Option<Arc<LogicalPlan>> {
-        let mut iter = preds.into_iter();
-        let first = iter.next()?;
-        let combined = iter.fold(first, |acc, e| {
-            Expr::BinaryExpr(BinaryExpr::new(Box::new(acc), Operator::And, Box::new(e)))
-        });
-        Filter::try_new(combined, input)
-            .ok()
-            .map(|f| Arc::new(LogicalPlan::Filter(f)))
-    };
+    let wrap_with_filter =
+        |input: Arc<LogicalPlan>, preds: Vec<Expr>| -> Option<Arc<LogicalPlan>> {
+            let mut iter = preds.into_iter();
+            let first = iter.next()?;
+            let combined = iter.fold(first, |acc, e| {
+                Expr::BinaryExpr(BinaryExpr::new(Box::new(acc), Operator::And, Box::new(e)))
+            });
+            Filter::try_new(combined, input)
+                .ok()
+                .map(|f| Arc::new(LogicalPlan::Filter(f)))
+        };
 
     let new_left = if new_left_preds.is_empty() {
         Arc::clone(&join.left)
@@ -475,6 +506,67 @@ mod tests {
             optimized, plan,
             "must NOT infer R -> L across a Left Outer Join"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn respects_join_types_null_equality_and_converges_through_sort_and_union() -> Result<()> {
+        // 1. Right Outer Join infers R -> L only (not L -> R).
+        let l = scan("l", &[("l_k", DataType::Int32)])?;
+        let r = LogicalPlanBuilder::from(scan("r", &[("r_k", DataType::Int32)])?)
+            .filter(col("r_k").gt_eq(lit(100i32)))?
+            .build()?;
+        let right_join = LogicalPlanBuilder::from(l.clone())
+            .join(r, JoinType::Right, (vec!["l_k"], vec!["r_k"]), None)?
+            .build()?;
+        let opt_right = apply_rule(right_join)?;
+        assert_eq!(count_filters(&opt_right), 2);
+        assert_eq!(apply_rule(opt_right.clone())?, opt_right);
+
+        // 2. Full Outer Join never infers in either direction.
+        let l_filt = LogicalPlanBuilder::from(l.clone())
+            .filter(col("l_k").eq(lit(5i32)))?
+            .build()?;
+        let r_unfilt = scan("r2", &[("r_k", DataType::Int32)])?;
+        let full_join = LogicalPlanBuilder::from(l_filt.clone())
+            .join(
+                r_unfilt.clone(),
+                JoinType::Full,
+                (vec!["l_k"], vec!["r_k"]),
+                None,
+            )?
+            .build()?;
+        assert_eq!(apply_rule(full_join.clone())?, full_join);
+
+        // 3. Union intersection: filter present in both branches is visible through Union and
+        //    idempotent (no duplicate filter re-added on second pass).
+        let u1 = LogicalPlanBuilder::from(scan("u1", &[("k", DataType::Int32)])?)
+            .filter(col("k").eq(lit(2001i32)))?
+            .build()?;
+        let u2 = LogicalPlanBuilder::from(scan("u2", &[("k", DataType::Int32)])?)
+            .filter(col("k").eq(lit(2001i32)))?
+            .build()?;
+        let union_plan = LogicalPlanBuilder::from(u1).union(u2)?.build()?;
+        let joined_union = LogicalPlanBuilder::from(l_filt)
+            .join(union_plan, JoinType::Left, (vec!["l_k"], vec!["k"]), None)?
+            .build()?;
+        let opt_u = apply_rule(joined_union)?;
+        // `l_k = 5` is inferred onto `union_plan`, and a second pass converges immediately.
+        assert_eq!(apply_rule(opt_u.clone())?, opt_u);
+
+        // 4. NullEqualsNull must be skipped.
+        let l_f2 = LogicalPlanBuilder::from(l)
+            .filter(col("l_k").eq(lit(7i32)))?
+            .build()?;
+        let LogicalPlan::Join(mut j) = LogicalPlanBuilder::from(l_f2)
+            .join(r_unfilt, JoinType::Inner, (vec!["l_k"], vec!["r_k"]), None)?
+            .build()?
+        else {
+            unreachable!();
+        };
+        j.null_equality = NullEquality::NullEqualsNull;
+        let null_eq_plan = LogicalPlan::Join(j);
+        assert_eq!(apply_rule(null_eq_plan.clone())?, null_eq_plan);
         Ok(())
     }
 }

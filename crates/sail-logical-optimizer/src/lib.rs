@@ -116,11 +116,11 @@ pub fn default_optimizer_rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
         }
         if rule.name() == PushDownFilter::new().name() {
             custom.push(rule);
-            custom.push(Arc::new(InferEquijoinConstantFilters));
             // Run after `PushDownFilter` so sibling table filters (e.g. `nation('ARGENTINA')`
             // and `orders('F')` in TPC-H Q21) are already attached to their scan subtrees before
             // `PushLeftSemiLeftAntiThroughJoin` evaluates its filtered-sibling selectivity guard.
             custom.push(Arc::new(PushLeftSemiLeftAntiThroughJoin));
+            custom.push(Arc::new(InferEquijoinConstantFilters));
             custom.push(Arc::new(ReuseSemiJoinAggregate));
             custom.push(Arc::new(PushDownProjectionExpressionsThroughJoin));
             continue;
